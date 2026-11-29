@@ -78,6 +78,14 @@ private:
   // Instructions already materialized as `v<N>` temporaries (bound through
   // FrontendContext::bindTemp). value() resolves to the VarDecl ref.
   llvm::SmallPtrSet<llvm::Instruction *, 32> Materialized;
+  // Single-use values that still get a local at their definition: calls
+  // with side effects (C leaves the order of calls inside one expression
+  // unspecified) and memory reads a write separates from where the inline
+  // spelling would print.
+  llvm::SmallPtrSet<llvm::Instruction *, 32> OrderedTemps;
+  void collectOrderedTemps(llvm::Function &F);
+  // The detached CallInst an invoke is spelled through while it is built.
+  const llvm::CallInst *DetachedCall = nullptr;
   // AllocaInst -> DILocalVariable for the current function, from
   // llvm.dbg.declare records.
   llvm::DenseMap<const llvm::Value *, const llvm::DIType *> DebugTypes;
@@ -106,6 +114,9 @@ private:
   clang::Expr *buildIntegerLiteral(const llvm::APInt &V, clang::QualType Ty);
   clang::Expr *buildConstant(llvm::Constant *C, ExprScope &Scope);
   clang::Expr *buildBinary(llvm::Instruction &I, ExprScope &Scope);
+  /// `E` (the C spelling of `I`) cast back to its narrow type when C's
+  /// promotion to int would leave LLVM's wrapping range.
+  clang::Expr *wrapNarrow(llvm::Instruction &I, clang::Expr *E);
   clang::Expr *buildCmp(llvm::CmpInst &I, ExprScope &Scope);
   clang::Expr *buildCast(llvm::CastInst &I, ExprScope &Scope);
   clang::Expr *buildLoadValue(llvm::LoadInst &I, ExprScope &Scope);
@@ -116,6 +127,12 @@ private:
                             llvm::ArrayRef<llvm::Value *> Idxs,
                             ExprScope &Scope);
   clang::Expr *buildCallValue(llvm::CallInst &I, ExprScope &Scope);
+  // `atomicrmw` as a call of the preamble's `revenant_atomic_rmw<W>`
+  // (returns the old value); nullptr for operations it has no helper for.
+  clang::Expr *buildAtomicRMW(llvm::AtomicRMWInst &I, ExprScope &Scope);
+  // `cmpxchg` as a call of the preamble's `revenant_cmpxchg<W>` returning
+  // the old value; extractvalue reads the success bit as `old == expected`.
+  clang::Expr *buildCmpXchg(llvm::AtomicCmpXchgInst &I, ExprScope &Scope);
   // Cast the callee to the function type the call instruction itself
   // carries. Used when a prototype that returns void shadows the import
   // (system headers, recovered signatures), which would otherwise make
@@ -126,6 +143,7 @@ private:
   clang::Stmt *buildStore(llvm::StoreInst &I, ExprScope &Scope);
   clang::Stmt *buildCallStmt(llvm::CallInst &I, ExprScope &Scope);
   clang::Expr *decayToPointer(clang::Expr *E, clang::QualType Pointee);
+  clang::Expr *signedIndex(clang::Expr *E);
   clang::Expr *derefPointer(clang::Expr *Ptr, clang::QualType Pointee);
   clang::Expr *makeCStyleCast(clang::QualType T, clang::CastKind K,
                               clang::Expr *Op);

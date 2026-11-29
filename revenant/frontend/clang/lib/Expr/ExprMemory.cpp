@@ -15,6 +15,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -78,6 +79,11 @@ Expr *ExprBuilderImpl::decayToPointer(Expr *E, QualType Pointee) {
 }
 
 Expr *ExprBuilderImpl::derefPointer(Expr *Ptr, QualType Pointee) {
+  // `*&x` is `x` when the access type is the variable's own type.
+  if (auto *AddrOf = llvm::dyn_cast<clang::UnaryOperator>(Ptr);
+      AddrOf && AddrOf->getOpcode() == UO_AddrOf &&
+      AST->hasSameType(AddrOf->getSubExpr()->getType(), Pointee))
+    return AddrOf->getSubExpr();
   Expr *P = decayToPointer(Ptr, Pointee);
   // A byte-array global read as i64 decays to `unsigned char *`: view it as a
   // pointer to the accessed type instead of reading one element.
@@ -137,7 +143,18 @@ FieldDecl *ExprBuilderImpl::fieldAtOffset(RecordDecl *Rec, uint64_t BitOff) {
 
 Expr *ExprBuilderImpl::buildLoadValue(llvm::LoadInst &I, ExprScope &Scope) {
   Expr *Ptr = value(I.getPointerOperand(), Scope);
+  // A scalar alloca's value is `&x`; a load through it reads `x`.
+  if (auto *AddrOf = llvm::dyn_cast<clang::UnaryOperator>(Ptr);
+      AddrOf && AddrOf->getOpcode() == UO_AddrOf &&
+      llvm::isa<llvm::AllocaInst>(I.getPointerOperand()))
+    Ptr = AddrOf->getSubExpr();
   QualType Pointee = Types.typeOf(I.getType(), debugTypeOf(&I));
+  // A recovered type of another width (`int` for an i64 copy) would read
+  // the wrong number of bytes: the IR width decides.
+  if (I.getType()->isIntegerTy() && Pointee->isIntegerType() &&
+      !Pointee->isBooleanType() &&
+      AST->getTypeSize(Pointee) != I.getType()->getIntegerBitWidth())
+    Pointee = Types.typeOf(I.getType(), nullptr);
   // `this`-relative or struct GEP pointers already build clang::MemberExpr /
   // subscript shapes via buildGEPValue; a load through them is just the
   // lvalue itself (implicit lvalue-to-rvalue on use). The same holds for
@@ -154,6 +171,17 @@ Expr *ExprBuilderImpl::buildLoadValue(llvm::LoadInst &I, ExprScope &Scope) {
       if (PT && !PT->getPointeeType()->isVoidType())
         UseType = Ptr->getType();
     }
+    // The variable's own type is what the printed name reads; an integer
+    // load typed otherwise (an `unsigned char` load of a `signed char`
+    // local) converts explicitly, or a later widening would sign-extend
+    // where the IR zero-extends.
+    QualType VarType = Ptr->getType();
+    if (UseType->isIntegerType() && VarType->isIntegerType() &&
+        !AST->hasSameType(UseType, VarType)) {
+      Expr *Read = makeImplicit(VarType, CK_LValueToRValue, Ptr);
+      return ensureTemp(&I, Scope,
+                        makeCStyleCast(UseType, CK_IntegralCast, Read));
+    }
     Expr *Use = makeImplicit(UseType, CK_LValueToRValue, Ptr);
     return ensureTemp(&I, Scope, Use);
   }
@@ -164,8 +192,17 @@ Expr *ExprBuilderImpl::buildLoadValue(llvm::LoadInst &I, ExprScope &Scope) {
 
 Stmt *ExprBuilderImpl::buildStore(llvm::StoreInst &I, ExprScope &Scope) {
   Expr *Ptr = value(I.getPointerOperand(), Scope);
+  if (auto *AddrOf = llvm::dyn_cast<clang::UnaryOperator>(Ptr);
+      AddrOf && AddrOf->getOpcode() == UO_AddrOf &&
+      llvm::isa<llvm::AllocaInst>(I.getPointerOperand()))
+    Ptr = AddrOf->getSubExpr();
   QualType Pointee = Types.typeOf(I.getValueOperand()->getType(),
                                   debugTypeOf(I.getValueOperand()));
+  if (I.getValueOperand()->getType()->isIntegerTy() &&
+      Pointee->isIntegerType() && !Pointee->isBooleanType() &&
+      AST->getTypeSize(Pointee) !=
+          I.getValueOperand()->getType()->getIntegerBitWidth())
+    Pointee = Types.typeOf(I.getValueOperand()->getType(), nullptr);
   Expr *Dst;
   if (llvm::isa<clang::ArraySubscriptExpr>(Ptr) ||
       llvm::isa<clang::MemberExpr>(Ptr) ||
@@ -208,6 +245,8 @@ Stmt *ExprBuilderImpl::buildStore(llvm::StoreInst &I, ExprScope &Scope) {
       Update->getOperand(0)->getType() == I.getValueOperand()->getType() &&
       Update->getOperand(1)->getType() == I.getValueOperand()->getType() &&
       SameDestinationType && !Dst->HasSideEffects(*AST) &&
+      // A wide record has no compound operators: `x = helper(x, y)`.
+      !isWideIntRecord(DestType) &&
       isOrderIndependentCompoundRHS(UpdateRHS);
   if (CanCompound) {
     switch (Update->getOpcode()) {
@@ -340,6 +379,24 @@ Stmt *ExprBuilderImpl::buildStore(llvm::StoreInst &I, ExprScope &Scope) {
                                 FPOptionsOverride());
 }
 
+/// A GEP index is a signed byte or element count. Clang lowers `p + u` and
+/// `p[u]` with an unsigned `u` to `getelementptr inbounds nuw`, so an
+/// offset printed as `18446744073709551615ULL` (a lifted -1) becomes
+/// poison: print it signed.
+Expr *ExprBuilderImpl::signedIndex(Expr *E) {
+  QualType T = E->getType();
+  if (!T->isIntegerType() || T->isSignedIntegerType() || T->isBooleanType() ||
+      isWideIntRecord(T))
+    return E;
+  QualType S = AST->getTypeSize(T) <= 32 ? AST->IntTy : AST->LongLongTy;
+  if (auto *Lit = dyn_cast<IntegerLiteral>(E->IgnoreParenImpCasts())) {
+    llvm::APInt V = Lit->getValue().zextOrTrunc(AST->getTypeSize(S));
+    if (!V.isMinSignedValue())
+      return IntegerLiteral::Create(*AST, V, S, SourceLocation());
+  }
+  return makeCStyleCast(S, CK_IntegralCast, parenIfNeeded(E, Prec::Unary));
+}
+
 Expr *ExprBuilderImpl::buildGEPValue(llvm::GetElementPtrInst &I, ExprScope &Scope) {
   llvm::SmallVector<llvm::Value *, 4> Idxs(I.indices());
   llvm::Type *ElemTy = I.getSourceElementType();
@@ -372,7 +429,7 @@ Expr *ExprBuilderImpl::buildGEPValue(llvm::GetElementPtrInst &I, ExprScope &Scop
           QualType WantPointer = AST->getPointerType(AccessType);
           if (!AST->hasSameType(TypedBase->getType(), WantPointer))
             TypedBase = makeCStyleCast(WantPointer, CK_BitCast, TypedBase);
-          Expr *Index = value(Idxs[0], Scope);
+          Expr *Index = signedIndex(value(Idxs[0], Scope));
           return new (*AST) clang::ArraySubscriptExpr(
               parenIfNeeded(TypedBase, Prec::Postfix),
               parenIfNeeded(Index, Prec::Ternary), AccessType, VK_LValue,
@@ -398,6 +455,36 @@ Expr *ExprBuilderImpl::buildGEPFrom(Expr *Base, llvm::Type *SrcElem, llvm::Value
   if (RecDI)
     Rec = Types.recordFor(RecDI);
 
+  // A base that is a constant integer turned into a pointer (`vector<bool>`
+  // index math folded by LLVM into `gep (inttoptr 0xE000000000000000), ...`)
+  // relies on 64-bit wraparound. C pointer arithmetic that leaves an object
+  // is undefined and clang lowers it to `getelementptr inbounds`, so it
+  // adds in unsigned integers instead.
+  bool IntegerBase = false;
+  {
+    const llvm::Value *U = llvm::getUnderlyingObject(PtrOp, 0);
+    if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(U))
+      IntegerBase = CE->getOpcode() == llvm::Instruction::IntToPtr;
+    else if (auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(U))
+      IntegerBase = llvm::isa<llvm::Constant>(ITP->getOperand(0));
+  }
+  auto addBytes = [&](Expr *B, Expr *Off) -> Expr * {
+    QualType BytePtr = AST->getPointerType(AST->UnsignedCharTy);
+    if (!IntegerBase)
+      return BinaryOperator::Create(*AST, B, parenIfNeeded(Off, Prec::Add),
+                                    BO_Add, BytePtr, VK_PRValue, OK_Ordinary,
+                                    SourceLocation(), FPOptionsOverride());
+    QualType U64 = AST->UnsignedLongLongTy;
+    Expr *L = makeCStyleCast(U64, CK_PointerToIntegral, B);
+    Expr *R = makeCStyleCast(U64, CK_IntegralCast, parenIfNeeded(Off, Prec::Unary));
+    Expr *Sum = BinaryOperator::Create(*AST, L, R, BO_Add, U64, VK_PRValue,
+                                       OK_Ordinary, SourceLocation(),
+                                       FPOptionsOverride());
+    return makeCStyleCast(BytePtr, CK_IntegralToPointer,
+                          new (*AST) ParenExpr(SourceLocation(),
+                                               SourceLocation(), Sum));
+  };
+
   // Walk indices: first index steps over the source element (folded for
   // inbounds pointer arithmetic), struct indices pick fields, array
   // indices subscript.
@@ -415,37 +502,33 @@ Expr *ExprBuilderImpl::buildGEPFrom(Expr *Base, llvm::Type *SrcElem, llvm::Value
         uint64_t ElemSize = DL.getTypeAllocSize(CurTy);
         Expr *Off;
         if (ElemSize == 1) {
-          Off = value(Idx, Scope);
+          Off = signedIndex(value(Idx, Scope));
         } else {
-          Expr *N = value(Idx, Scope);
+          Expr *N = signedIndex(value(Idx, Scope));
           Expr *Sz = IntegerLiteral::Create(*AST, llvm::APInt(64, ElemSize),
-                                            AST->UnsignedLongLongTy,
+                                            AST->LongLongTy,
                                             SourceLocation());
           Off = BinaryOperator::Create(
               *AST, parenIfNeeded(N, Prec::Mul), Sz, BO_Mul,
-              AST->UnsignedLongLongTy, VK_PRValue, OK_Ordinary,
+              AST->LongLongTy, VK_PRValue, OK_Ordinary,
               SourceLocation(), FPOptionsOverride());
         }
         QualType BytePtr = AST->getPointerType(AST->UnsignedCharTy);
         Expr *B = decayToPointer(Cur, AST->UnsignedCharTy);
         if (B->getType() != BytePtr)
           B = makeCStyleCast(BytePtr, CK_BitCast, B);
-        Expr *O = parenIfNeeded(Off, Prec::Add);
-        Expr *P = BinaryOperator::Create(
-            *AST, B, O, BO_Add, BytePtr, VK_PRValue, OK_Ordinary,
-            SourceLocation(), FPOptionsOverride());
-        Cur = P;
+        Cur = addBytes(B, Off);
         continue;
       }
       // Dynamic first index: p + i (elements). Scale folded like above.
       uint64_t ElemSize = DL.getTypeAllocSize(CurTy);
-      Expr *N = value(Idx, Scope);
+      Expr *N = signedIndex(value(Idx, Scope));
       if (ElemSize != 1) {
         Expr *Sz = IntegerLiteral::Create(*AST, llvm::APInt(64, ElemSize),
-                                          AST->UnsignedLongLongTy,
+                                          AST->LongLongTy,
                                           SourceLocation());
         N = BinaryOperator::Create(*AST, parenIfNeeded(N, Prec::Mul), Sz,
-                                   BO_Mul, AST->UnsignedLongLongTy,
+                                   BO_Mul, AST->LongLongTy,
                                    VK_PRValue, OK_Ordinary, SourceLocation(),
                                    FPOptionsOverride());
       }
@@ -453,9 +536,7 @@ Expr *ExprBuilderImpl::buildGEPFrom(Expr *Base, llvm::Type *SrcElem, llvm::Value
       Expr *B = decayToPointer(Cur, AST->UnsignedCharTy);
       if (B->getType() != BytePtr)
         B = makeCStyleCast(BytePtr, CK_BitCast, B);
-      Cur = BinaryOperator::Create(*AST, B, parenIfNeeded(N, Prec::Add),
-                                   BO_Add, BytePtr, VK_PRValue, OK_Ordinary,
-                                   SourceLocation(), FPOptionsOverride());
+      Cur = addBytes(B, N);
       continue;
     }
     if (auto *ST = llvm::dyn_cast<llvm::StructType>(CurTy)) {
@@ -520,7 +601,7 @@ Expr *ExprBuilderImpl::buildGEPFrom(Expr *Base, llvm::Type *SrcElem, llvm::Value
     if (CurTy->isArrayTy() || CurTy->isVectorTy() || CurTy->isPointerTy()) {
       // Array subscript. The base must be an lvalue array/pointer;
       // pointer-arithmetic temporaries decay first.
-      Expr *Index = value(Idx, Scope);
+      Expr *Index = signedIndex(value(Idx, Scope));
       llvm::Type *ElemTy = nullptr;
       if (CurTy->isArrayTy())
         ElemTy = CurTy->getArrayElementType();
@@ -548,7 +629,7 @@ Expr *ExprBuilderImpl::buildGEPFrom(Expr *Base, llvm::Type *SrcElem, llvm::Value
     }
     // Scalar step (should not happen for well-formed GEPs): treat as
     // pointer arithmetic.
-    Expr *Index = value(Idx, Scope);
+    Expr *Index = signedIndex(value(Idx, Scope));
     QualType P = Cur->getType();
     if (!P->isPointerType())
       P = AST->getPointerType(AST->UnsignedCharTy);

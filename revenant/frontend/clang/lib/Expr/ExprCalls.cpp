@@ -23,6 +23,7 @@
 #include "clang/AST/RecordLayout.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
 
 
 namespace revenant::clangx {
@@ -37,6 +38,14 @@ clang::FunctionDecl *intrinsicDecl(clang::ASTContext &AST,
                                    FrontendContext &Ctx, const char *Name,
                                    clang::QualType FT) {
   clang::IdentifierInfo *Id = Ctx.ident(Name);
+  // MSVC compilers expand these only with <intrin.h> in scope; a bare
+  // prototype does not link (LNK2019). That header (or the C++ preamble
+  // standing in for it) declares them, so the declaration here stays
+  // unprinted: a second one with another exception specification is C2382.
+  const bool Msvc = llvm::Triple(Ctx.module().getTargetTriple())
+                        .isKnownWindowsMSVCEnvironment();
+  if (Msvc)
+    Ctx.requireInclude("intrin.h");
   for (clang::NamedDecl *D : AST.getTranslationUnitDecl()->lookup(Id))
     if (auto *FD = llvm::dyn_cast<clang::FunctionDecl>(D))
       if (FD->getType() == FT && !FD->doesThisDeclarationHaveABody())
@@ -58,11 +67,38 @@ clang::FunctionDecl *intrinsicDecl(clang::ASTContext &AST,
     }
     FD->setParams(Params);
   }
+  FD->setImplicit(Msvc);
+  AST.getTranslationUnitDecl()->addDecl(FD);
+  return FD;
+}
+
+// Declaration for a helper the translation unit's preamble defines
+// (`revenant_atomic_rmw32`): never printed, the preamble's static
+// definition is the only spelling.
+clang::FunctionDecl *preambleDecl(clang::ASTContext &AST, FrontendContext &Ctx,
+                                  llvm::StringRef Name, clang::QualType FT) {
+  clang::IdentifierInfo *Id = Ctx.ident(Name);
+  for (clang::NamedDecl *D : AST.getTranslationUnitDecl()->lookup(Id))
+    if (auto *FD = llvm::dyn_cast<clang::FunctionDecl>(D))
+      if (FD->getType() == FT)
+        return FD;
+  clang::FunctionDecl *FD = clang::FunctionDecl::Create(
+      AST, AST.getTranslationUnitDecl(), clang::SourceLocation(),
+      clang::SourceLocation(), Id, FT, AST.getTrivialTypeSourceInfo(FT),
+      clang::SC_Static);
+  llvm::SmallVector<clang::ParmVarDecl *, 3> Params;
+  for (clang::QualType PT : FT->castAs<clang::FunctionProtoType>()->param_types())
+    Params.push_back(clang::ParmVarDecl::Create(
+        AST, FD, clang::SourceLocation(), clang::SourceLocation(), nullptr, PT,
+        AST.getTrivialTypeSourceInfo(PT), clang::SC_None, nullptr));
+  FD->setParams(Params);
+  FD->setImplicit(true);
   AST.getTranslationUnitDecl()->addDecl(FD);
   return FD;
 }
 
 } // namespace
+
 
 // ---- select / phi / extractvalue -------------------------------------------
 
@@ -125,6 +161,27 @@ Expr *ExprBuilderImpl::buildPHIValue(llvm::PHINode &I, ExprScope &Scope) {
 }
 
 Expr *ExprBuilderImpl::buildExtractValue(llvm::ExtractValueInst &I, ExprScope &Scope) {
+  // `cmpxchg` prints as the preamble call returning the old value: field 0
+  // is that value, field 1 whether it matched the expected one.
+  if (auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(I.getAggregateOperand());
+      CX && I.getNumIndices() == 1) {
+    Expr *Old = value(CX, Scope);
+    if (*I.idx_begin() == 0)
+      return Old;
+    Expr *Expected = value(CX->getCompareOperand(), Scope);
+    if (Expected->getType() != Old->getType())
+      Expected = makeCStyleCast(Old->getType(),
+                                Expected->getType()->isPointerType()
+                                    ? CK_PointerToIntegral
+                                    : CK_IntegralCast,
+                                Expected);
+    QualType BoolTy = Ctx.isCPlusPlus() ? AST->BoolTy : AST->UnsignedCharTy;
+    Expr *Eq = BinaryOperator::Create(
+        *AST, parenIfNeeded(Old, Prec::Eq), parenIfNeeded(Expected, Prec::Eq, true),
+        BO_EQ, BoolTy, VK_PRValue, OK_Ordinary, SourceLocation(),
+        FPOptionsOverride());
+    return ensureTemp(&I, Scope, Eq);
+  }
   Expr *Agg = value(I.getAggregateOperand(), Scope);
   // Single-index struct extract with a known record becomes member
   // access; anything else falls back to the temporary (StmtBuilder
@@ -254,8 +311,23 @@ Expr *ExprBuilderImpl::castCallArg(Expr *E, QualType Want) {
   QualType Have = E->getType();
   if (Have == Want)
     return E;
+  // A wide value against an integer parameter (or the reverse) converts
+  // through the model: `.lo`, or a record built from the integer.
+  if ((isWideIntRecord(Have) && (Want->isIntegerType() || isWideIntRecord(Want))) ||
+      (isWideIntRecord(Want) && Have->isIntegerType()))
+    return wideIntConvert(*AST, Want, E, CK_IntegralCast);
   if (Have->isArrayType() && Want->isPointerType())
     return makeCStyleCast(Want, CK_BitCast, E);
+  // A function passed where the parameter is a data pointer or an integer
+  // (a callback typed `unsigned char *`): C++ converts neither implicitly.
+  if (Have->isFunctionType() && (Want->isPointerType() || Want->isIntegerType())) {
+    Expr *Decayed = makeImplicit(AST->getPointerType(Have),
+                                 CK_FunctionToPointerDecay, E);
+    return makeCStyleCast(Want,
+                          Want->isPointerType() ? CK_BitCast
+                                                : CK_PointerToIntegral,
+                          Decayed);
+  }
   if (Have->isPointerType() && Want->isPointerType())
     return makeCStyleCast(Want, CK_BitCast, E);
   if (Have->isPointerType() && Want->isIntegerType())
@@ -340,9 +412,29 @@ Expr *ExprBuilderImpl::buildCallExpr(llvm::CallInst &I, ExprScope &Scope,
       Want = Types.typeOf(FTy->getParamType(A), nullptr);
     Args.push_back(castCallArg(E, Want));
   }
+  // The call's static type is what the callee returns; the value's
+  // recovered type can differ (a record pointer the callee returns as
+  // `void *`), and converts explicitly.
+  QualType Returns = RetTy;
+  QualType CalleeTy = Callee->getType();
+  if (const auto *PT = CalleeTy->getAs<clang::PointerType>())
+    CalleeTy = PT->getPointeeType();
+  if (const auto *FT = CalleeTy->getAs<clang::FunctionType>())
+    Returns = FT->getReturnType();
   clang::CallExpr *Call =
-      CallExpr::Create(*AST, Callee, Args, RetTy, VK_PRValue,
+      CallExpr::Create(*AST, Callee, Args, Returns, VK_PRValue,
                        SourceLocation(), FPOptionsOverride());
+  if (RetTy.isNull() || AST->hasSameUnqualifiedType(Returns, RetTy) ||
+      RetTy->isVoidType())
+    return Call;
+  if (RetTy->isPointerType() && Returns->isPointerType())
+    return makeCStyleCast(RetTy, CK_BitCast, Call);
+  if (RetTy->isPointerType() && Returns->isIntegerType())
+    return makeCStyleCast(RetTy, CK_IntegralToPointer, Call);
+  if (RetTy->isIntegerType() && Returns->isPointerType())
+    return makeCStyleCast(RetTy, CK_PointerToIntegral, Call);
+  if (RetTy->isIntegerType() && Returns->isIntegerType())
+    return makeCStyleCast(RetTy, CK_IntegralCast, Call);
   return Call;
 }
 
@@ -362,6 +454,20 @@ bool matchesCallShape(llvm::Function &F, llvm::CallInst &I) {
     if (FT->getParamType(K) != CT->getParamType(K))
       return false;
   return true;
+}
+
+/// True when the clang declaration the callee names takes the call's
+/// argument count. A name bound to a system header's declaration (the CRT's
+/// five-parameter `_invoke_watson`) can disagree with the lifted call.
+bool declaredArityFits(clang::Expr *Callee, llvm::CallInst &I) {
+  clang::QualType T = Callee->getType();
+  if (const auto *PT = T->getAs<clang::PointerType>())
+    T = PT->getPointeeType();
+  const auto *FPT = T->getAs<clang::FunctionProtoType>();
+  if (!FPT)
+    return true;
+  return FPT->isVariadic() ? I.arg_size() >= FPT->getNumParams()
+                           : I.arg_size() == FPT->getNumParams();
 }
 } // namespace
 
@@ -402,6 +508,17 @@ Expr *ExprBuilderImpl::buildCallValue(llvm::CallInst &I, ExprScope &Scope) {
                              SourceLocation(), FPOptionsOverride());
         return Call;
       }
+      // int 3 and int 0x2c are the MSVC intrinsics `__debugbreak` and
+      // `__int2c`.
+      if (Vector && (Vector->getZExtValue() == 3 ||
+                     Vector->getZExtValue() == 0x2c)) {
+        clang::QualType FT = AST->getFunctionType(AST->VoidTy, {}, {});
+        Expr *Ref = declRef(intrinsicDecl(
+            *AST, Ctx, Vector->getZExtValue() == 3 ? "__debugbreak" : "__int2c",
+            FT));
+        return CallExpr::Create(*AST, Ref, {}, AST->VoidTy, VK_PRValue,
+                                SourceLocation(), FPOptionsOverride());
+      }
     }
     if (N == "llvm.trap") {
       // `__debugbreak()` in MSVC terms; call it so the output compiles.
@@ -410,6 +527,24 @@ Expr *ExprBuilderImpl::buildCallValue(llvm::CallInst &I, ExprScope &Scope) {
       clang::CallExpr *Call =
           CallExpr::Create(*AST, Ref, {}, AST->VoidTy, VK_PRValue,
                            SourceLocation(), FPOptionsOverride());
+      return ensureTemp(&I, Scope, Call);
+    }
+    // The gs segment base on x64 Windows is the TEB, whose `Self` field at
+    // gs:[0x30] holds that same address.
+    if (N == "revenant.segbase.gs" && I.arg_size() == 0) {
+      clang::QualType FT = AST->getFunctionType(
+          AST->UnsignedLongLongTy, {AST->UnsignedLongTy}, {});
+      Expr *Ref = declRef(intrinsicDecl(*AST, Ctx, "__readgsqword", FT));
+      Expr *Offset = IntegerLiteral::Create(
+          *AST, llvm::APInt(32, 0x30), AST->UnsignedLongTy, SourceLocation());
+      Expr *Call = CallExpr::Create(*AST, Ref, {Offset},
+                                    AST->UnsignedLongLongTy, VK_PRValue,
+                                    SourceLocation(), FPOptionsOverride());
+      QualType Want = exprTypeOf(&I);
+      if (Want->isPointerType())
+        Call = makeCStyleCast(Want, CK_IntegralToPointer, Call);
+      else if (Want != Call->getType())
+        Call = makeCStyleCast(Want, CK_IntegralCast, Call);
       return ensureTemp(&I, Scope, Call);
     }
     // llvm.memset/memcpy/memmove are the CRT's own calls, so emit them as
@@ -511,14 +646,16 @@ Expr *ExprBuilderImpl::buildCallValue(llvm::CallInst &I, ExprScope &Scope) {
       // `((T (*)(args))f)(args)` and not `(T) f(args)`.
       Callee = new (*AST) clang::ParenExpr(SourceLocation(),
                                            SourceLocation(), Callee);
-    } else if (!matchesCallShape(*DF, I)) {
+    } else if (!matchesCallShape(*DF, I) || !declaredArityFits(Callee, I)) {
       // A re-targeted direct call can keep a call shape its recovered
       // declaration does not have (an indirect call the lifter folded onto
       // one candidate target still carries the register/pointer arity, and an
       // import recovered with the wrong arity stays at its own). Calling the
       // name then violates the prototype: spell the callee through a cast to
       // the call's own function type, which keeps the arguments legal.
-      Callee = makeCStyleCast(WantedPtr, CK_BitCast, Callee);
+      Callee = new (*AST) clang::ParenExpr(
+          SourceLocation(), SourceLocation(),
+          makeCStyleCast(WantedPtr, CK_BitCast, Callee));
     }
     Expr *Call = buildCallExpr(I, Scope, Callee, RetTy);
     if (I.getType()->isVoidTy())
@@ -563,6 +700,96 @@ Stmt *ExprBuilderImpl::buildCallStmt(llvm::CallInst &I, ExprScope &Scope) {
   // temp whose DeclStmt StmtBuilder emits from PendingTemps.
   (void)value(&I, Scope);
   return nullptr;
+}
+
+Expr *ExprBuilderImpl::buildAtomicRMW(llvm::AtomicRMWInst &I, ExprScope &Scope) {
+  // The helper's `op` is the LLVM operation number; the preamble covers
+  // the integer ones (xchg .. umin).
+  if (I.getOperation() > llvm::AtomicRMWInst::UMin)
+    return nullptr;
+  llvm::Type *VT = I.getValOperand()->getType();
+  unsigned W = VT->isPointerTy() ? 64 : VT->isIntegerTy() ? VT->getIntegerBitWidth() : 0;
+  QualType UT;
+  switch (W) {
+  case 8: UT = AST->UnsignedCharTy; break;
+  case 16: UT = AST->UnsignedShortTy; break;
+  case 32: UT = AST->UnsignedIntTy; break;
+  case 64: UT = AST->UnsignedLongLongTy; break;
+  default: return nullptr;
+  }
+  QualType FT = AST->getFunctionType(UT, {AST->VoidPtrTy, AST->IntTy, UT}, {});
+  Expr *Ref = declRef(
+      preambleDecl(*AST, Ctx, "revenant_atomic_rmw" + std::to_string(W), FT));
+  Expr *Ptr = value(I.getPointerOperand(), Scope);
+  if (Ptr->getType() != AST->VoidPtrTy)
+    Ptr = makeCStyleCast(AST->VoidPtrTy,
+                         Ptr->getType()->isPointerType() ? CK_BitCast
+                                                         : CK_IntegralToPointer,
+                         Ptr);
+  Expr *Op = IntegerLiteral::Create(
+      *AST, llvm::APInt(32, static_cast<unsigned>(I.getOperation())),
+      AST->IntTy, SourceLocation());
+  Expr *Val = value(I.getValOperand(), Scope);
+  if (Val->getType() != UT)
+    Val = makeCStyleCast(UT,
+                         Val->getType()->isPointerType() ? CK_PointerToIntegral
+                                                         : CK_IntegralCast,
+                         Val);
+  Expr *Call = CallExpr::Create(*AST, Ref, {Ptr, Op, Val}, UT, VK_PRValue,
+                                SourceLocation(), FPOptionsOverride());
+  if (I.use_empty())
+    return Call;
+  QualType Want = exprTypeOf(&I);
+  if (Want != UT)
+    Call = makeCStyleCast(Want,
+                          Want->isPointerType() ? CK_IntegralToPointer
+                                                : CK_IntegralCast,
+                          Call);
+  return ensureTemp(&I, Scope, Call);
+}
+
+Expr *ExprBuilderImpl::buildCmpXchg(llvm::AtomicCmpXchgInst &I, ExprScope &Scope) {
+  llvm::Type *VT = I.getNewValOperand()->getType();
+  unsigned W = VT->isPointerTy() ? 64 : VT->isIntegerTy() ? VT->getIntegerBitWidth() : 0;
+  QualType UT;
+  switch (W) {
+  case 8: UT = AST->UnsignedCharTy; break;
+  case 16: UT = AST->UnsignedShortTy; break;
+  case 32: UT = AST->UnsignedIntTy; break;
+  case 64: UT = AST->UnsignedLongLongTy; break;
+  default:
+    // cmpxchg16b has no portable C spelling; the undefined name stops the
+    // build instead of running a non-atomic exchange.
+    UT = AST->UnsignedLongLongTy;
+    break;
+  }
+  std::string Name = W == 8 || W == 16 || W == 32 || W == 64
+                         ? "revenant_cmpxchg" + std::to_string(W)
+                         : "revenant_cmpxchg_unsupported_width_" + std::to_string(W);
+  QualType FT = AST->getFunctionType(UT, {AST->VoidPtrTy, UT, UT}, {});
+  Expr *Ref = declRef(preambleDecl(*AST, Ctx, Name, FT));
+  Expr *Ptr = value(I.getPointerOperand(), Scope);
+  if (Ptr->getType() != AST->VoidPtrTy)
+    Ptr = makeCStyleCast(AST->VoidPtrTy,
+                         Ptr->getType()->isPointerType() ? CK_BitCast
+                                                         : CK_IntegralToPointer,
+                         Ptr);
+  auto Operand = [&](llvm::Value *V) {
+    Expr *E = value(V, Scope);
+    if (E->getType() != UT)
+      E = makeCStyleCast(UT,
+                         E->getType()->isPointerType() ? CK_PointerToIntegral
+                                                       : CK_IntegralCast,
+                         E);
+    return E;
+  };
+  Expr *Expected = Operand(I.getCompareOperand());
+  Expr *New = Operand(I.getNewValOperand());
+  Expr *Call = CallExpr::Create(*AST, Ref, {Ptr, Expected, New}, UT, VK_PRValue,
+                                SourceLocation(), FPOptionsOverride());
+  if (I.use_empty())
+    return Call;
+  return ensureTemp(&I, Scope, Call);
 }
 
 } // namespace revenant::clangx

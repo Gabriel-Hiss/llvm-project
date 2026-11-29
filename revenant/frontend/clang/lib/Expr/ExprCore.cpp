@@ -143,18 +143,6 @@ const llvm::DIType *ExprBuilderImpl::debugTypeOf(const llvm::Value *V) const {
       }
     }
   }
-  if (auto *I = llvm::dyn_cast<llvm::Instruction>(V)) {
-    // DbgVariableRecords attached to this instruction (new debug format)
-    // carry the llvm::DILocalVariable whose type describes the value.
-    for (llvm::DbgRecord &R : I->getDbgRecordRange()) {
-      if (auto *VR = llvm::dyn_cast<llvm::DbgVariableRecord>(&R)) {
-        if (llvm::DILocalVariable *LV = VR->getVariable()) {
-          if (LV->getType())
-            return LV->getType();
-        }
-      }
-    }
-  }
   return nullptr;
 }
 
@@ -471,12 +459,27 @@ Expr *ExprBuilderImpl::buildConstant(llvm::Constant *C, ExprScope &Scope) {
         }
       }
     }
-    if (ValueDecl *D = Ctx.lookupDecl(GV))
-      return declRef(D);
+    // The global's value is its address: arrays decay, a scalar needs `&`
+    // (derefPointer folds `*&g` back to `g` for loads and stores).
+    if (ValueDecl *D = Ctx.lookupDecl(GV)) {
+      if (D->getType()->isArrayType())
+        return declRef(D);
+      return clang::UnaryOperator::Create(
+          *AST, declRef(D), clang::UO_AddrOf,
+          AST->getPointerType(D->getType()), VK_PRValue, OK_Ordinary,
+          SourceLocation(), false, FPOptionsOverride());
+    }
     // Unbound global: fall back to a uintptr constant of its address.
     // (Core binds all globals before bodies build; this is defensive.)
     return IntegerLiteral::Create(*AST, llvm::APInt(64, 0u), uintptrTy(),
                                   SourceLocation());
+  }
+  if (auto *GA = llvm::dyn_cast<llvm::GlobalAlias>(C)) {
+    // Image data names (see the source stage's image model): the alias
+    // holds the address, so its use is the pointer itself.
+    if (ValueDecl *D = Ctx.lookupDecl(GA))
+      return declRef(D);
+    return value(GA->getAliasee(), Scope);
   }
   if (auto *F = llvm::dyn_cast<llvm::Function>(C)) {
     if (ValueDecl *D = Ctx.lookupDecl(F))
@@ -550,8 +553,19 @@ Expr *ExprBuilderImpl::ensureTemp(llvm::Instruction *I, ExprScope &Scope,
   // Values with multiple uses need a local. Core emits the declaration;
   // instr() emits the cached initializer at this instruction's position.
   // PHIs have no inline spelling and remain declaration-only here.
-  bool NeedsTemp = !I->hasOneUse() && !I->use_empty();
-  if (I->getOpcode() == llvm::Instruction::PHI)
+  // The detached call an invoke prints through adds a use to each operand
+  // that the IR does not have.
+  unsigned Uses = 0;
+  for (const llvm::User *U : I->users())
+    Uses += U != DetachedCall;
+  bool NeedsTemp = Uses > 1;
+  if (OrderedTemps.contains(I) && Uses != 0)
+    NeedsTemp = true;
+  // A PHI has no inline spelling; an atomic must run where it stands, not
+  // at its use.
+  if (I->getOpcode() == llvm::Instruction::PHI ||
+      ((llvm::isa<llvm::AtomicRMWInst>(I) || llvm::isa<llvm::AtomicCmpXchgInst>(I)) &&
+       Uses != 0))
     NeedsTemp = true;
   if (!NeedsTemp)
     return Inline;
@@ -568,8 +582,93 @@ Expr *ExprBuilderImpl::ensureTemp(llvm::Instruction *I, ExprScope &Scope,
                                   Inline->getType(), TSI, SC_None);
     Ctx.bindTemp(I, VD);
   }
+  auto *D = llvm::cast<ValueDecl>(Ctx.lookupDecl(I));
+  // The temp's type can come from elsewhere (a recovered record type) than
+  // the value it holds: pointers convert explicitly in C++. Every place
+  // that assigns the initializer reads it from here.
+  QualType Want = D->getType();
+  if (Inline->getType() != Want) {
+    if (Want->isPointerType() && Inline->getType()->isPointerType())
+      Inline = makeCStyleCast(Want, CK_BitCast, Inline);
+    else if (Want->isPointerType() && Inline->getType()->isIntegerType())
+      Inline = makeCStyleCast(Want, CK_IntegralToPointer, Inline);
+    else if (Want->isIntegerType() && Inline->getType()->isPointerType())
+      Inline = makeCStyleCast(Want, CK_PointerToIntegral, Inline);
+  }
   Scope.PendingInitializers[I] = Inline;
-  return declRef(llvm::cast<ValueDecl>(Ctx.lookupDecl(I)));
+  return declRef(D);
+}
+
+void ExprBuilderImpl::collectOrderedTemps(llvm::Function &F) {
+  OrderedTemps.clear();
+  auto writes = [](const llvm::Instruction &I) {
+    return I.mayWriteToMemory() || I.mayHaveSideEffects();
+  };
+  // Calls that change state print where they run.
+  for (llvm::BasicBlock &BB : F)
+    for (llvm::Instruction &I : BB)
+      if (llvm::isa<llvm::CallBase>(I) && !I.getType()->isVoidTy() &&
+          writes(I) && !llvm::isa<llvm::DbgInfoIntrinsic>(I))
+        OrderedTemps.insert(&I);
+  // A memory read prints where its single-use chain ends. Any write
+  // between the read and that point, or a different block, means the
+  // inline spelling would read later state.
+  for (llvm::BasicBlock &BB : F) {
+    for (llvm::Instruction &I : BB) {
+      if (!I.mayReadFromMemory() || OrderedTemps.contains(&I) ||
+          !I.hasOneUse() || llvm::isa<llvm::PHINode>(I))
+        continue;
+      llvm::Instruction *Root = &I;
+      while (Root->hasOneUse() && !OrderedTemps.contains(Root) &&
+             (Root == &I || !llvm::isa<llvm::PHINode>(Root))) {
+        auto *U = llvm::dyn_cast<llvm::Instruction>(*Root->user_begin());
+        if (!U || U->getParent() != &BB || llvm::isa<llvm::PHINode>(U)) {
+          Root = nullptr;
+          break;
+        }
+        Root = U;
+        if (U->getType()->isVoidTy() || U->isTerminator())
+          break;
+      }
+      bool Safe = Root != nullptr;
+      for (llvm::Instruction *J = I.getNextNode(); Safe && J && J != Root;
+           J = J->getNextNode())
+        if (writes(*J))
+          Safe = false;
+      // A chain that ends in a value with several uses (zlib's `here =
+      // lcode + (hold & lmask)`, a GEP each use respells) reads memory at
+      // every use: a use after a write (the store that updates `hold`
+      // first) sees later state. A use in a direct successor is still safe
+      // when nothing writes on the way there.
+      if (Safe && !Root->getType()->isVoidTy() && !Root->isTerminator() &&
+          !Root->hasOneUse()) {
+        auto writesBetween = [&](llvm::Instruction *From,
+                                 llvm::Instruction *To) {
+          for (llvm::Instruction *J = From; J && J != To; J = J->getNextNode())
+            if (writes(*J))
+              return true;
+          return false;
+        };
+        for (llvm::User *RU : Root->users()) {
+          auto *U = llvm::dyn_cast<llvm::Instruction>(RU);
+          if (!U || llvm::isa<llvm::PHINode>(U)) {
+            Safe = false;
+          } else if (U->getParent() == &BB) {
+            Safe = !writesBetween(Root->getNextNode(), U);
+          } else {
+            llvm::BasicBlock *UB = U->getParent();
+            Safe = UB->getSinglePredecessor() == &BB &&
+                   !writesBetween(Root->getNextNode(), nullptr) &&
+                   !writesBetween(&UB->front(), U);
+          }
+          if (!Safe)
+            break;
+        }
+      }
+      if (!Safe)
+        OrderedTemps.insert(&I);
+    }
+  }
 }
 
 // ---- entry points -----------------------------------------------------------
@@ -580,6 +679,7 @@ void ExprBuilderImpl::beginFunction(llvm::Function &F, FunctionDecl *FD,
   CurFD = FD;
   AST = &Ctx.ast();
   Materialized.clear();
+  collectOrderedTemps(F);
   DebugTypes.clear();
   Scope.PendingTemps.clear();
   Scope.PendingInitializers.clear();
@@ -638,8 +738,18 @@ Expr *ExprBuilderImpl::value(llvm::Value *V, ExprScope &Scope) {
   assert(AST && "beginFunction must run before value()");
   if (auto *C = llvm::dyn_cast<llvm::Constant>(V))
     return buildConstant(C, Scope);
-  if (ValueDecl *D = Ctx.lookupDecl(V))
+  if (ValueDecl *D = Ctx.lookupDecl(V)) {
+    // An alloca's value is its address. Arrays decay on use; a scalar
+    // variable needs `&` (derefPointer folds `*&x` back to `x`).
+    if (llvm::isa<llvm::AllocaInst>(V) && !D->getType()->isArrayType()) {
+      Expr *Ref = declRef(D);
+      return clang::UnaryOperator::Create(
+          *AST, Ref, clang::UO_AddrOf, AST->getPointerType(D->getType()),
+          VK_PRValue, OK_Ordinary, SourceLocation(), false,
+          FPOptionsOverride());
+    }
     return declRef(D);
+  }
   if (auto *I = llvm::dyn_cast<llvm::Instruction>(V)) {
     switch (I->getOpcode()) {
     case llvm::Instruction::Add:
@@ -661,6 +771,15 @@ Expr *ExprBuilderImpl::value(llvm::Value *V, ExprScope &Scope) {
     case llvm::Instruction::FDiv:
     case llvm::Instruction::FRem:
       return buildBinary(*I, Scope);
+    case llvm::Instruction::Freeze:
+      // C has no poison: the frozen value is the value.
+      return value(I->getOperand(0), Scope);
+    case llvm::Instruction::FNeg: {
+      Expr *Op = value(I->getOperand(0), Scope);
+      return clang::UnaryOperator::Create(
+          *AST, Op, clang::UO_Minus, Op->getType(), VK_PRValue, OK_Ordinary,
+          SourceLocation(), /*CanOverflow=*/false, FPOptionsOverride());
+    }
     case llvm::Instruction::ICmp:
     case llvm::Instruction::FCmp:
       return buildCmp(llvm::cast<llvm::CmpInst>(*I), Scope);
@@ -697,6 +816,13 @@ Expr *ExprBuilderImpl::value(llvm::Value *V, ExprScope &Scope) {
     case llvm::Instruction::Alloca:
       // Allocas are bound by Core; unbound means the declare ran late.
       return tempFor(I, Scope);
+    case llvm::Instruction::AtomicRMW:
+      if (Expr *E = buildAtomicRMW(llvm::cast<llvm::AtomicRMWInst>(*I), Scope))
+        return E;
+      return IntegerLiteral::Create(*AST, llvm::APInt(64, 0u), uintptrTy(),
+                                    SourceLocation());
+    case llvm::Instruction::AtomicCmpXchg:
+      return buildCmpXchg(llvm::cast<llvm::AtomicCmpXchgInst>(*I), Scope);
     default:
       // Opaque `revenant.asm.*` calls and anything unhandled: zero of
       // uintptr type. Never null.
@@ -737,6 +863,23 @@ Stmt *ExprBuilderImpl::instr(llvm::Instruction &I, ExprScope &Scope) {
     if (Stmt *S = buildCallStmt(llvm::cast<llvm::CallInst>(I), Scope))
       return S;
     return EmitTemp();
+  case llvm::Instruction::Invoke: {
+    // The call an invoke makes, spelled through a detached CallInst (the
+    // builders take CallInst). The statement builder wraps it in try.
+    auto &II = llvm::cast<llvm::InvokeInst>(I);
+    llvm::SmallVector<llvm::Value *, 8> Args(II.args());
+    std::unique_ptr<llvm::CallInst> Scratch(llvm::CallInst::Create(
+        II.getFunctionType(), II.getCalledOperand(), Args));
+    Scratch->setCallingConv(II.getCallingConv());
+    Scratch->setAttributes(II.getAttributes());
+    DetachedCall = Scratch.get();
+    Expr *Call = buildCallValue(*Scratch, Scope);
+    DetachedCall = nullptr;
+    if (II.use_empty() || !Call)
+      return Call;
+    ensureTemp(&II, Scope, Call);
+    return EmitTemp();
+  }
   case llvm::Instruction::Alloca:
   case llvm::Instruction::PHI:
     // Alloca declarations and PHI edge copies are handled separately.
@@ -744,6 +887,17 @@ Stmt *ExprBuilderImpl::instr(llvm::Instruction &I, ExprScope &Scope) {
     return nullptr;
   case llvm::Instruction::Fence:
     return nullptr;
+  case llvm::Instruction::AtomicRMW:
+    // A dead result is the statement itself; a live one binds its temp here.
+    if (I.use_empty())
+      return buildAtomicRMW(llvm::cast<llvm::AtomicRMWInst>(I), Scope);
+    (void)value(&I, Scope);
+    return EmitTemp();
+  case llvm::Instruction::AtomicCmpXchg:
+    if (I.use_empty())
+      return buildCmpXchg(llvm::cast<llvm::AtomicCmpXchgInst>(I), Scope);
+    (void)value(&I, Scope);
+    return EmitTemp();
   default:
     if (!I.getType()->isVoidTy())
       (void)value(&I, Scope);

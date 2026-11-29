@@ -23,6 +23,8 @@
 #include "clang/AST/RecordLayout.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/Analysis/ValueTracking.h"
 
 
 namespace revenant::clangx {
@@ -138,9 +140,12 @@ Expr *ExprBuilderImpl::buildBinary(llvm::Instruction &I, ExprScope &Scope) {
     BOp = BO_Xor;
     P = Prec::Xor;
     break;
+  // Floating add and multiply round at each step, so `a + (b + c)` keeps
+  // its parentheses (u64-to-double builds an exact sum before adding).
   case llvm::Instruction::FAdd:
     BOp = BO_Add;
     P = Prec::Add;
+    NonAssocRight = true;
     break;
   case llvm::Instruction::FSub:
     BOp = BO_Sub;
@@ -150,6 +155,7 @@ Expr *ExprBuilderImpl::buildBinary(llvm::Instruction &I, ExprScope &Scope) {
   case llvm::Instruction::FMul:
     BOp = BO_Mul;
     P = Prec::Mul;
+    NonAssocRight = true;
     break;
   case llvm::Instruction::FDiv:
     BOp = BO_Div;
@@ -215,7 +221,8 @@ Expr *ExprBuilderImpl::buildBinary(llvm::Instruction &I, ExprScope &Scope) {
         clang::BinaryOperator *B = BinaryOperator::Create(
             *AST, Lp, Rp, BO_Sub, exprTypeOf(&I), VK_PRValue, OK_Ordinary,
             SourceLocation(), FPOptionsOverride());
-        return ensureTemp(llvm::cast<llvm::Instruction>(&I), Scope, B);
+        return ensureTemp(llvm::cast<llvm::Instruction>(&I), Scope,
+                          wrapNarrow(I, B));
       }
     }
   }
@@ -284,7 +291,30 @@ Expr *ExprBuilderImpl::buildBinary(llvm::Instruction &I, ExprScope &Scope) {
   clang::BinaryOperator *B = BinaryOperator::Create(
       *AST, Lp, Rp, BOp, ResTy, VK_PRValue, OK_Ordinary, SourceLocation(),
       FPOptionsOverride());
-  return ensureTemp(llvm::cast<llvm::Instruction>(&I), Scope, B);
+  return ensureTemp(llvm::cast<llvm::Instruction>(&I), Scope,
+                    wrapNarrow(I, B));
+}
+
+// C computes `unsigned char` arithmetic in int: `x - 48` on an i8 is -16,
+// not 240, so `x - 48 < 10` holds for a space. Add, sub, mul and shl can
+// leave the narrow range; the cast back keeps LLVM's wrapping result.
+Expr *ExprBuilderImpl::wrapNarrow(llvm::Instruction &I, Expr *E) {
+  unsigned Op = I.getOpcode();
+  if ((Op != llvm::Instruction::Add && Op != llvm::Instruction::Sub &&
+       Op != llvm::Instruction::Mul && Op != llvm::Instruction::Shl) ||
+      !I.getType()->isIntegerTy() || I.getType()->getIntegerBitWidth() <= 1 ||
+      I.getType()->getIntegerBitWidth() >= 32 ||
+      !E->getType()->isIntegerType() ||
+      AST->getTypeSize(E->getType()) >= AST->getTypeSize(AST->IntTy))
+    return E;
+  // The node already claims the narrow type (the IR's), so makeCStyleCast
+  // would elide the conversion C needs.
+  QualType T = E->getType();
+  return CStyleCastExpr::Create(*AST, T, VK_PRValue, CK_IntegralCast,
+                                parenIfNeeded(E, Prec::Unary), nullptr,
+                                FPOptionsOverride(),
+                                AST->getTrivialTypeSourceInfo(T),
+                                SourceLocation(), SourceLocation());
 }
 
 Expr *ExprBuilderImpl::buildCmp(llvm::CmpInst &I, ExprScope &Scope) {
@@ -297,10 +327,13 @@ Expr *ExprBuilderImpl::buildCmp(llvm::CmpInst &I, ExprScope &Scope) {
   // The lifter can leave `icmp <pred> ptr` (invalid LLVM IR); printing two
   // struct* operands of different types does not compile in C++ (C2446).
   // Compare the addresses as integers instead.
+  // Relational pointer compares (a sign test on a pointer is `icmp slt p,
+  // null`) have no C++ spelling against `nullptr` and no signedness in C.
   if (llvm::isa<llvm::ICmpInst>(&I) &&
       (I.getOperand(0)->getType()->isPointerTy() ||
        I.getOperand(1)->getType()->isPointerTy()) &&
-      L->getType() != R->getType()) {
+      (L->getType() != R->getType() ||
+       llvm::cast<llvm::ICmpInst>(&I)->isRelational())) {
     bool Unsigned =
         !llvm::cast<llvm::ICmpInst>(&I)->isSigned();
     clang::QualType IntTy =
@@ -369,6 +402,15 @@ Expr *ExprBuilderImpl::buildCmp(llvm::CmpInst &I, ExprScope &Scope) {
       }
       }
     }
+    // Equality promotes too: an `unsigned char` against a `signed char`
+    // literal compares 239 with -17. Both sides take the left's type.
+    if (!IsRelational && L->getType()->isIntegerType() &&
+        R->getType()->isIntegerType() &&
+        !AST->hasSameType(L->getType(), R->getType()) &&
+        AST->getTypeSize(L->getType()) == AST->getTypeSize(R->getType()) &&
+        AST->getTypeSize(L->getType()) < AST->getTypeSize(AST->IntTy) &&
+        !L->getType()->isBooleanType() && !R->getType()->isBooleanType())
+      R = makeCStyleCast(L->getType(), CK_IntegralCast, R);
   } else if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(&I)) {
     switch (FC->getPredicate()) {
     case llvm::CmpInst::FCMP_OEQ:
@@ -433,14 +475,48 @@ Expr *ExprBuilderImpl::buildCast(llvm::CastInst &I, ExprScope &Scope) {
   QualType Dst = exprTypeOf(&I);
   llvm::Type *SrcTy = I.getOperand(0)->getType();
   llvm::Type *DstTy = I.getType();
+  // A recovered type narrower or wider than the IR result (a 64-bit
+  // pointer's bits typed `int` from a 32-bit view elsewhere) would change
+  // the value: keep the IR width.
+  if (DstTy->isIntegerTy() && Dst->isIntegerType() &&
+      !Dst->isBooleanType() &&
+      AST->getTypeSize(Dst) != DstTy->getIntegerBitWidth())
+    Dst = Types.typeOf(DstTy, nullptr);
   CastKind K = CK_NoOp;
   switch (I.getOpcode()) {
   case llvm::Instruction::Trunc:
     K = DstTy->isIntegerTy(1) ? CK_IntegralToBoolean : CK_IntegralCast;
+    // `trunc to i1` keeps bit 0; a C conversion to bool tests the whole
+    // value (`(bool)(b ^ -1)` would be true for b == 1).
+    if (DstTy->isIntegerTy(1) && !Op->getType()->isBooleanType() &&
+        !llvm::MaskedValueIsZero(
+            I.getOperand(0),
+            llvm::APInt::getHighBitsSet(SrcTy->getIntegerBitWidth(),
+                                        SrcTy->getIntegerBitWidth() - 1),
+            llvm::SimplifyQuery(I.getModule()->getDataLayout())))
+      Op = clang::BinaryOperator::Create(
+          *AST, parenIfNeeded(Op, Prec::And),
+          clang::IntegerLiteral::Create(*AST, llvm::APInt(32, 1), AST->IntTy,
+                                        SourceLocation()),
+          BO_And, AST->IntTy, VK_PRValue, OK_Ordinary, SourceLocation(),
+          FPOptionsOverride());
     break;
   case llvm::Instruction::ZExt:
     K = Op->getType()->isBooleanType() ? CK_BooleanToSignedIntegral
                                        : CK_IntegralCast;
+    // Zero-extend through the unsigned narrow type: a signed-typed operand
+    // cast straight to the wide type would sign-extend.
+    if (SrcTy->isIntegerTy() && DstTy->isIntegerTy() &&
+        !SrcTy->isIntegerTy(1) && !Op->getType()->isBooleanType()) {
+      QualType Narrow = Types.typeOf(SrcTy, nullptr);
+      if (Narrow->isIntegerType() && !isWideIntRecord(Narrow)) {
+        QualType UnsignedNarrow = Narrow->isSignedIntegerType()
+                                      ? AST->getCorrespondingUnsignedType(Narrow)
+                                      : Narrow;
+        if (Op->getType() != UnsignedNarrow)
+          Op = makeCStyleCast(UnsignedNarrow, CK_IntegralCast, Op);
+      }
+    }
     break;
   case llvm::Instruction::SExt: {
     K = CK_IntegralCast;
@@ -499,9 +575,21 @@ Expr *ExprBuilderImpl::buildCast(llvm::CastInst &I, ExprScope &Scope) {
     K = CK_FloatingToIntegral;
     break;
   case llvm::Instruction::UIToFP:
-  case llvm::Instruction::SIToFP:
+  case llvm::Instruction::SIToFP: {
     K = CK_IntegralToFloating;
+    // The conversion's signedness is the instruction's, not the operand's
+    // recovered type (`cvtsi2sd` of an `unsigned int` local).
+    bool Signed = I.getOpcode() == llvm::Instruction::SIToFP;
+    QualType OpTy = Op->getType();
+    if (OpTy->isIntegerType() && !OpTy->isBooleanType() &&
+        !isWideIntRecord(OpTy) && OpTy->isSignedIntegerType() != Signed) {
+      QualType Want = Signed ? AST->getCorrespondingSignedType(OpTy)
+                             : AST->getCorrespondingUnsignedType(OpTy);
+      Op = makeCStyleCast(Want, CK_IntegralCast,
+                          parenIfNeeded(Op, Prec::Unary));
+    }
     break;
+  }
   case llvm::Instruction::PtrToInt:
     K = CK_PointerToIntegral;
     break;
@@ -511,10 +599,45 @@ Expr *ExprBuilderImpl::buildCast(llvm::CastInst &I, ExprScope &Scope) {
   case llvm::Instruction::BitCast:
     if (DstTy->isPointerTy() && SrcTy->isPointerTy())
       K = CK_BitCast;
-    else if (DstTy->isIntegerTy() && SrcTy->isFloatingPointTy())
-      K = CK_FloatingToIntegral;
-    else if (DstTy->isFloatingPointTy() && SrcTy->isIntegerTy())
-      K = CK_IntegralToFloating;
+    else if ((DstTy->isIntegerTy() && SrcTy->isFloatingPointTy()) ||
+             (DstTy->isFloatingPointTy() && SrcTy->isIntegerTy())) {
+      // Same bits, other type: the preamble's union helpers.
+      bool ToFloat = DstTy->isFloatingPointTy();
+      unsigned Bits = (ToFloat ? DstTy : SrcTy)->getPrimitiveSizeInBits();
+      if (Bits == 32 || Bits == 64) {
+        const char *Name = ToFloat ? (Bits == 64 ? "revenant_bits_f64"
+                                                 : "revenant_bits_f32")
+                                   : (Bits == 64 ? "revenant_f64_bits"
+                                                 : "revenant_f32_bits");
+        QualType ParamTy =
+            ToFloat ? (Bits == 64 ? AST->UnsignedLongLongTy : AST->UnsignedIntTy)
+                    : (Bits == 64 ? AST->DoubleTy : AST->FloatTy);
+        QualType RetTy =
+            ToFloat ? (Bits == 64 ? AST->DoubleTy : AST->FloatTy)
+                    : (Bits == 64 ? AST->UnsignedLongLongTy : AST->UnsignedIntTy);
+        QualType FnTy = AST->getFunctionType(RetTy, {ParamTy}, {});
+        FunctionDecl *FD = FunctionDecl::Create(
+            *AST, AST->getTranslationUnitDecl(), SourceLocation(),
+            SourceLocation(), Ctx.ident(Name), FnTy,
+            AST->getTrivialTypeSourceInfo(FnTy), SC_Extern);
+        FD->setImplicit(true);
+        Expr *Arg = Op->getType() == ParamTy
+                        ? Op
+                        : makeCStyleCast(ParamTy,
+                                         ToFloat ? CK_IntegralCast
+                                                 : CK_FloatingCast,
+                                         Op);
+        Expr *Call = CallExpr::Create(*AST, declRef(FD), {Arg}, RetTy,
+                                      VK_PRValue, SourceLocation(),
+                                      FPOptionsOverride());
+        if (RetTy == Dst)
+          return I.hasOneUse() ? Call : ensureTemp(&I, Scope, Call);
+        Op = Call;
+        K = ToFloat ? CK_FloatingCast : CK_IntegralCast;
+        break;
+      }
+      K = ToFloat ? CK_IntegralToFloating : CK_FloatingToIntegral;
+    }
     else
       K = CK_BitCast;
     break;

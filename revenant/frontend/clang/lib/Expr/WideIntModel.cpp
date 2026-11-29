@@ -123,12 +123,24 @@ clang::IntegerLiteral *intLiteral(ASTContext &A, uint64_t V, QualType T) {
 }
 
 
+/// The record operand of a `.lo`/`.hi` access: a member access binds
+/// tighter than a conditional or a cast, so anything but a postfix or
+/// primary expression goes in parentheses (`(c ? a : b).lo`).
+static clang::Expr *memberBase(ASTContext &A, Expr *Op) {
+  clang::Expr *Bare = Op->IgnoreImplicit();
+  if (llvm::isa<clang::DeclRefExpr, clang::CallExpr, clang::MemberExpr,
+                clang::ParenExpr, clang::ArraySubscriptExpr,
+                clang::CompoundLiteralExpr>(Bare))
+    return Op;
+  return new (A) clang::ParenExpr(SourceLocation(), SourceLocation(), Op);
+}
+
 /// Low half read as a member access: `.lo` on the value the frontend
 /// already built for the wide operand.
 clang::Expr *lowHalf(ASTContext &A, QualType Record, Expr *Op) {
   return clang::MemberExpr::CreateImplicit(
-      A, Op, /*IsArrow=*/false, halfField(A, Record, 0), Record,
-      clang::VK_LValue, clang::OK_Ordinary);
+      A, memberBase(A, Op), /*IsArrow=*/false, halfField(A, Record, 0),
+      Record, clang::VK_LValue, clang::OK_Ordinary);
 }
 
 /// `0 - (x < 0)`: -1 or 0, the sign fill for the signed record's high
@@ -293,7 +305,8 @@ clang::Expr *wideIntConvert(ASTContext &A, clang::QualType Dst, Expr *Op,
   if (DstWide && SrcWide)
     return makeWideValue(A, Dst, lowHalf(A, Src, Op),
                            clang::MemberExpr::CreateImplicit(
-                               A, Op, false, halfField(A, Src, 1), Src,
+                               A, memberBase(A, Op), false,
+                               halfField(A, Src, 1), Src,
                                clang::VK_LValue, clang::OK_Ordinary));
 
   // wide -> narrow: the low half carries the truncated value. Cast the
@@ -600,6 +613,13 @@ static double revenant_inf(void) { volatile double z = 0.0; return 1.0 / z; }
 static float revenant_inff(void) { volatile float z = 0.0f; return 1.0f / z; }
 static double revenant_nan(void) { volatile double z = 0.0; return z / z; }
 static float revenant_nanf(void) { volatile float z = 0.0f; return z / z; }
+
+/* IR bitcast between an integer and a float keeps the bits; a C cast
+   converts the value. */
+static double revenant_bits_f64(unsigned long long x) { union { unsigned long long u; double f; } v; v.u = x; return v.f; }
+static unsigned long long revenant_f64_bits(double x) { union { unsigned long long u; double f; } v; v.f = x; return v.u; }
+static float revenant_bits_f32(unsigned int x) { union { unsigned int u; float f; } v; v.u = x; return v.f; }
+static unsigned int revenant_f32_bits(float x) { union { unsigned int u; float f; } v; v.f = x; return v.u; }
 
 )CWRAP";
 
