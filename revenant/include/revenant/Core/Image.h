@@ -75,6 +75,10 @@ struct Image {
   /// not code: relocation slots, linker-emitted records like the Go
   /// build-id blob. Decoders must not start or enter these.
   std::vector<VaRange> InlineData;
+  /// Sorted VAs of every `.reloc` IMAGE_REL_BASED_DIR64 site: the u64 at
+  /// each one is an absolute pointer the loader rebases. Empty for images
+  /// without base relocations.
+  std::vector<Va> PointerSlots;
 
   /// Read `len` bytes at `va` from whichever section contains the range.
   /// Zero-fill beyond a section's raw data is honoured.

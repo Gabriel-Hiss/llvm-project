@@ -62,8 +62,12 @@ static Error buildImage(const COFFObjectFile &Obj, Va Base, Image &Img,
     Sec.Name = Nm.str();
     // SectionRef::getAddress() is already absolute for COFF objects.
     Sec.SecVa = Va(S.getAddress());
-    // Rust: `s.size().max(data.len())` — `size()` is the mapped extent.
-    Sec.Vsize = std::max<uint64_t>(S.getSize(), Contents->size());
+    // The mapped extent is VirtualSize: `SectionRef::getSize()` answers
+    // min(VirtualSize, SizeOfRawData) for an image, which cuts the
+    // zero-filled tail (`.bss` merged into `.data`) off the section, and
+    // pointers into it would stay absolute original addresses.
+    Sec.Vsize = std::max<uint64_t>(
+        {S.getSize(), Contents->size(), (uint64_t)Sh->VirtualSize});
     Sec.Data.assign(Contents->bytes_begin(), Contents->bytes_end());
     Sec.Flags = {(Ch & COFF::IMAGE_SCN_MEM_READ) != 0,
                  (Ch & COFF::IMAGE_SCN_MEM_WRITE) != 0,
@@ -294,7 +298,8 @@ static void readPdata(const Image &Img, std::vector<RuntimeFunction> &Out) {
 // candidates. The slot addresses themselves hold data, not code, so they
 // are returned separately for `Image::InlineData`.
 static void readRelocs(const COFFObjectFile &Obj, const Image &Img,
-                       std::vector<Va> &Values, std::vector<VaRange> &Slots) {
+                       std::vector<Va> &Values, std::vector<VaRange> &Slots,
+                       std::vector<Va> &Sites) {
   for (const BaseRelocRef &R : Obj.base_relocs()) {
     uint8_t Type = 0;
     if (R.getType(Type) || Type != COFF::IMAGE_REL_BASED_DIR64)
@@ -303,6 +308,7 @@ static void readRelocs(const COFFObjectFile &Obj, const Image &Img,
     if (R.getRVA(Rva))
       continue;
     Va Addr = Img.vaOfRva(Rva);
+    Sites.push_back(Addr);
     if (auto V = Img.readU64(Addr))
       Values.push_back(Va(*V));
     if (Img.isExecutable(Addr))
@@ -386,6 +392,24 @@ static std::vector<Va> readTls(const COFFObjectFile &Obj, const Image &Img,
       break;
   }
   return Out;
+}
+
+static std::optional<PeFile::TlsDirectory>
+readTlsDirectory(const COFFObjectFile &Obj, const Image &Img, Va Base) {
+  const data_directory *DD = Obj.getDataDirectory(COFF::TLS_TABLE);
+  if (!DD || DD->RelativeVirtualAddress == 0)
+    return std::nullopt;
+  auto Dir = Img.read(Va(Base.Value + DD->RelativeVirtualAddress), 40);
+  if (!Dir || Dir->size() < 40)
+    return std::nullopt;
+  PeFile::TlsDirectory T;
+  T.RawStart = Va(read64le(Dir->data()));
+  T.RawEnd = Va(read64le(Dir->data() + 8));
+  T.Index = Va(read64le(Dir->data() + 16));
+  T.ZeroFill = read32le(Dir->data() + 32);
+  if (T.RawEnd < T.RawStart)
+    return std::nullopt;
+  return T;
 }
 
 //==--------------------------------------------------------------------==//
@@ -517,6 +541,7 @@ Expected<PeFile> PeFile::parse(ArrayRef<uint8_t> Bytes) {
   Pe.Img = Img;
 
   Pe.EntryPoint = Va(Base.Value + Hdr->AddressOfEntryPoint);
+  Pe.IsDll = Obj->getCharacteristics() & COFF::IMAGE_FILE_DLL;
   Pe.HeadersSize =
       std::min<uint64_t>(Hdr->SizeOfHeaders, Pe.FileSize);
 
@@ -528,7 +553,11 @@ Expected<PeFile> PeFile::parse(ArrayRef<uint8_t> Bytes) {
   readPdata(*Img, Pe.Pdata);
 
   std::vector<VaRange> RelocSlots;
-  readRelocs(*Obj, *Img, Pe.RelocTargets, RelocSlots);
+  std::vector<Va> Sites;
+  readRelocs(*Obj, *Img, Pe.RelocTargets, RelocSlots, Sites);
+  llvm::sort(Sites);
+  Sites.erase(std::unique(Sites.begin(), Sites.end()), Sites.end());
+  Img->PointerSlots = std::move(Sites);
   Img->InlineData = std::move(RelocSlots);
   Pe.GoBuildId = goBuildId(*Img);
   if (Pe.GoBuildId)
@@ -552,6 +581,7 @@ Expected<PeFile> PeFile::parse(ArrayRef<uint8_t> Bytes) {
   }
 
   Pe.TlsCallbacks = readTls(*Obj, *Img, Base);
+  Pe.Tls = readTlsDirectory(*Obj, *Img, Base);
   Pe.Cv = readCodeView(*Obj, Bytes);
   Pe.RichHeader = readRichHeader(Bytes);
 
@@ -583,6 +613,8 @@ Expected<PeFile> PeFile::parse(ArrayRef<uint8_t> Bytes) {
           Pe.GuardCFCheckPtr = Va(Cfg->GuardCFCheckFunction);
         if (Cfg->GuardCFCheckDispatch)
           Pe.GuardCFDispatchPtr = Va(Cfg->GuardCFCheckDispatch);
+        if (Cfg->SecurityCookie)
+          Pe.SecurityCookie = Va(Cfg->SecurityCookie);
       }
     }
   }

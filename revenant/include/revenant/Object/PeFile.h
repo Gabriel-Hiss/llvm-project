@@ -107,6 +107,8 @@ struct PeFile {
   /// One copy of the mapped image, shared with `Program::Img`.
   std::shared_ptr<Image> Img;
   Va EntryPoint;
+  /// IMAGE_FILE_DLL: the image is a library, its entry is DllMain.
+  bool IsDll = false;
   std::vector<Import> Imports;
   std::vector<Export> Exports;
   std::vector<RuntimeFunction> Pdata;
@@ -115,6 +117,14 @@ struct PeFile {
   /// sections are function-pointer candidates.
   std::vector<Va> RelocTargets;
   std::vector<Va> TlsCallbacks;
+  /// IMAGE_TLS_DIRECTORY64: the per-thread data template
+  /// `[RawStart, RawEnd)` followed by `ZeroFill` zero bytes, and the VA of
+  /// the image's `_tls_index` (its slot in TEB.ThreadLocalStoragePointer).
+  struct TlsDirectory {
+    Va RawStart, RawEnd, Index;
+    uint32_t ZeroFill = 0;
+  };
+  std::optional<TlsDirectory> Tls;
   std::optional<CodeView> Cv;
   std::vector<RichEntry> RichHeader;
   std::vector<CoffSymbol> CoffSymbols;
@@ -134,6 +144,9 @@ struct PeFile {
   /// images leave both empty.
   std::optional<Va> GuardCFCheckPtr;
   std::optional<Va> GuardCFDispatchPtr;
+  /// The /GS cookie (load config `SecurityCookie`): `__security_check_cookie`
+  /// compares rcx with it first thing.
+  std::optional<Va> SecurityCookie;
   /// The Go linker's build-id blob inside `.text`, when present. Doubles
   /// as the Go-binary flag for analysis rules that only Go's codegen
   /// warrants.
