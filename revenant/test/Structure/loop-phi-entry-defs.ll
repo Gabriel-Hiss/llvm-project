@@ -83,19 +83,22 @@ done:
 ; CHECK: v1 = (unsigned long long)v0
 ; CHECK: v2 = *(unsigned long long *)v0
 ; CHECK: if (v2 == v1)
-; The condition refreshes its header temps before every test.
-; CHECK: while (v3 = rax , v4 = v3 + 32ULL , v2 - v1 + 32ULL == v4)
+; The header's temps are refreshed before every test, inside the loop.
+; CHECK: while (1)
+; CHECK: [[IV:v[0-9]+]] = rax;
+; CHECK: [[B:v[0-9]+]] = base;
 ; The loop body consumes the computed index.
-; CHECK: v5 = base
-; CHECK: v6 = *(struct revenant_i128_u *)((unsigned char *)v5 + (v3 << 2ULL))
-; CHECK: v7 = *(struct revenant_i128_u *)v5
-; CHECK: v8 = revenant_i128_u_add(revenant_i128_u_add(acc0, v6), v7)
-; CHECK: v9 = revenant_i128_u_add(revenant_i128_u_add(acc1, v6), v7)
-; The latch stores the value tested by the condition.
+; CHECK: [[A:v[0-9]+]] = *(struct revenant_i128_u *)((unsigned char *)[[B]] + ([[IV]] << 2ULL))
+; CHECK: [[C:v[0-9]+]] = *(struct revenant_i128_u *)[[B]]
+; CHECK: [[S0:v[0-9]+]] = revenant_i128_u_add(revenant_i128_u_add(acc0, [[A]]), [[C]])
+; CHECK: [[S1:v[0-9]+]] = revenant_i128_u_add(revenant_i128_u_add(acc1, [[A]]), [[C]])
+; CHECK: [[STEP:v[0-9]+]] = [[IV]] + 32ULL
+; CHECK: if (v2 - v1 + 32ULL == [[STEP]])
+; CHECK: break;
 ; The accumulator and IV backedge stores are real values.
-; CHECK: acc0 = v8
-; CHECK: acc1 = v9
+; CHECK: acc0 = [[S0]]
+; CHECK: acc1 = [[S1]]
 ; The IV backedge store is the real step, spelled as a compound update.
-; CHECK: rax{{( \+= 32ULL| = v4)}}
+; CHECK: rax{{( \+= 32ULL| = v[0-9]+)}}
 ; And nothing in the loop is reset to a zero literal.
 ; CHECK-NOT: acc0 = (struct revenant_i128_u){0ULL, 0ULL}

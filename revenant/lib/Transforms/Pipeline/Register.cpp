@@ -24,6 +24,7 @@
 
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 
 #include <string>
 #include <vector>
@@ -127,6 +128,20 @@ static std::string elementText(const PassBuilder::PipelineElement &E) {
 
 namespace revenant {
 
+namespace {
+/// `revenant-optimized-dse`: dead store elimination for the functions an
+/// optimizer compiled. Once ir-final splits a frame, the stores into an
+/// outgoing argument area nobody reads are dead; an unoptimized function's
+/// IR keeps the stores its compiler wrote.
+struct OptimizedDSEPass : PassInfoMixin<OptimizedDSEPass> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
+    if (F.hasFnAttribute("revenant.o0"))
+      return PreservedAnalyses::all();
+    return DSEPass().run(F, FAM);
+  }
+};
+} // namespace
+
 void registerRevenantPasses(PassBuilder &PB) {
   PB.registerPipelineParsingCallback(
       [](StringRef Name, FunctionPassManager &FPM,
@@ -137,6 +152,10 @@ void registerRevenantPasses(PassBuilder &PB) {
         }
         if (Name == "revenant-frame-slots") {
           FPM.addPass(FrameSlotsPass());
+          return true;
+        }
+        if (Name == "revenant-optimized-dse") {
+          FPM.addPass(OptimizedDSEPass());
           return true;
         }
         if (Name == "revenant-o0-slots") {

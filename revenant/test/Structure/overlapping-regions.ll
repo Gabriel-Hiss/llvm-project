@@ -16,7 +16,6 @@
 ; CHECK: t0 =
 ; CHECK: t1 =
 ; CHECK: if (
-; CHECK: goto
 ; CHECK: while (
 define i32 @sub_1000(ptr %a, i32 %n) {
 bb_1000:

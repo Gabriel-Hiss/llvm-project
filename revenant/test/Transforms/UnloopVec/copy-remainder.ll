@@ -1,8 +1,9 @@
 ; Byte copy with a remainder-counted scalar tail: the tail latch counts
-; (N - resume) mod 8, the S dispatch routes on the resume phi, and the
-; resume feed passes through a trunc of n.vec. All three are accepted
-; only through resume phis (D-incoming 0, R-incomings Bound-derived).
-; Corpus shape: c-clang-o2 copy_bytes.
+; (N - resume) mod 8. Folding the vector tiers into that tail would route
+; every iteration through a loop that runs only `mod 8` times, copying
+; N mod 8 bytes instead of N. The pass must leave this shape alone.
+; Corpus shape: c-clang-o2 copy_bytes (the recompiled program copied the
+; wrong number of bytes before the bound check).
 ; RUN: %revenant-opt -passes=revenant-unloopvec -S %s | %FileCheck %s
 
 define dso_local i32 @copy_bytes(ptr noundef %0, ptr noundef readonly captures(none) %1, i32 noundef %2) local_unnamed_addr #10 {
@@ -127,10 +128,10 @@ define dso_local i32 @copy_bytes(ptr noundef %0, ptr noundef readonly captures(n
 
 ; Function Attrs: mustprogress nofree noinline norecurse nosync nounwind sspstrong willreturn memory(none) uwtable
 
-; The vector tiers are gone; the scalar remainder and epilogue remain.
+; The vector tier stays: its trip count is the only one that covers N.
 ; CHECK-LABEL: define{{.*}}i32 @copy_bytes
-; CHECK-NOT: <16 x i8>
-; CHECK-NOT: llvm.vector.reduce
+; CHECK: load <16 x i8>
+; CHECK: and i32 %{{.*}}, 7
 ; CHECK: store i8
 ; CHECK: }
 

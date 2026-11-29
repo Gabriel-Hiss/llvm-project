@@ -583,10 +583,14 @@ void rewriteSignature(Function &F, Signature &S, SmallPtrSetImpl<Function *> &To
       copyOrigin(I, *R);
     R->setOperand(0, V);
   }
+  // A call site typed differently from F (an indirect call the cleanup
+  // folded onto F, such as an import read from its IAT slot first) keeps its
+  // own type: the replace below only swaps its callee.
   SmallVector<CallBase *, 16> Calls;
   for (User *U : F.users())
     if (auto *CB = dyn_cast<CallBase>(U))
-      if (CB->getCalledOperand() == &F)
+      if (CB->getCalledOperand() == &F &&
+          CB->getFunctionType() == F.getFunctionType())
         Calls.push_back(CB);
   for (CallBase *C : Calls) {
     Touched.insert(C->getFunction());

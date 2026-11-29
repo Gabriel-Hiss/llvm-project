@@ -865,6 +865,23 @@ bool matchTierBound(BasicBlock *B, ScalarLoopInfo &V, Candidate &C,
   Value *TailBound = loopBound(C.TailLoop);
   if (!TailBound)
     return false;
+  // A tail that counts `N mod VF` (and with a low-bit mask, urem) runs
+  // only the leftover elements from the resume offset; restarted at 0 it
+  // would cover N mod VF elements, not N (c-clang-o2 sum_vec_d: an
+  // unroll-by-8 main loop and an `n & 7` tail over `a + 8 * resume`).
+  for (Value *W = TailBound; auto *I = dyn_cast<Instruction>(W);) {
+    if (isa<ZExtInst>(I) || isa<SExtInst>(I) || isa<TruncInst>(I)) {
+      W = I->getOperand(0);
+      continue;
+    }
+    auto *Mask = dyn_cast<ConstantInt>(I->getOperand(I->getNumOperands() - 1));
+    if (I->getOpcode() == Instruction::URem && Mask)
+      return false;
+    if (I->getOpcode() == Instruction::And && Mask &&
+        Mask->getValue().isMask())
+      return false;
+    break;
+  }
   Value *NTail = stripCountDerivation(TailBound, F);
   uint64_t Found = 0;
   // Try bound directly, else through a pure chain root.
@@ -1096,10 +1113,14 @@ bool matchDispatch(BasicBlock *D, Function &F, Candidate &C) {
       // S (or a multi-successor branch to S) means the scalar tail
       // resumes mid-range, so this is not a versioned candidate.
       HasRegionPredecessor |= !CondGuard;
+      // A guard edge that hands an R-defined value to an S phi resumes
+      // mid-range too (c-clang-o2 sum_vec_d: the unrolled loop's partial
+      // sum and index flow into the scalar tail).
+      for (PHINode &Phi : S->phis())
+        if (auto *In = dyn_cast<Instruction>(Phi.getIncomingValueForBlock(P)))
+          if (Cand.R.count(In->getParent()))
+            HasRegionPredecessor = true;
     }
-    // A resume edge that carries a live R-defined value into S is a
-    // real resume, not a versioned fallback (see the strict tail
-    // check below for the full rule).
     Cand.Versioned = !HasRegionPredecessor;
     // Compute the dispatch chain BEFORE the strict tail check so
     // the escape rule can see chain membership: chain blocks are

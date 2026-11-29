@@ -180,12 +180,40 @@ bool attachMissingCallLocations(Function &F, DISubprogram &SP) {
 
 } // namespace
 
+namespace {
+// A `cmpxchg` yields `{ old, success }`, which has no source spelling: the
+// frontends print the exchange as the old value and the success bit as a
+// comparison. Its extracts move right after it and take the locals, so
+// the aggregate never crosses a block or lands in a slot (it became a byte
+// array: `*(unsigned char (*)[16])tmp = old`).
+bool gatherCmpXchgExtracts(Function &F) {
+  bool Changed = false;
+  for (BasicBlock &BB : F)
+    for (Instruction &I : BB) {
+      auto *CX = dyn_cast<AtomicCmpXchgInst>(&I);
+      if (!CX)
+        continue;
+      Instruction *Pos = CX;
+      for (User *U : make_early_inc_range(CX->users())) {
+        auto *EV = dyn_cast<ExtractValueInst>(U);
+        if (!EV || EV->getPrevNode() == Pos)
+          continue;
+        EV->moveAfter(Pos);
+        Pos = EV;
+        Changed = true;
+      }
+    }
+  return Changed;
+}
+} // namespace
+
 PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
   if (F.isDeclaration() || F.empty())
     return PreservedAnalyses::all();
 
   PhiWebs Webs;
   Webs.build(F);
+  bool Changed = gatherCmpXchgExtracts(F);
   DenseMap<Value *, unsigned> Uses = collectUses(F);
   Module *M = F.getParent();
   LLVMContext &Ctx = M->getContext();
@@ -195,7 +223,7 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
   DICompileUnit *CU = nullptr;
   DIFile *File = nullptr;
   DISubprogram *SP = F.getSubprogram();
-  bool Changed = false;
+  // (Changed starts from the extract gathering above.)
   if (NamedMDNode *CUs = M->getNamedMetadata("llvm.dbg.cu")) {
     if (CUs->getNumOperands() > 0)
       CU = dyn_cast<DICompileUnit>(CUs->getOperand(0));
@@ -314,7 +342,13 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
 
   for (Instruction *I : DefOrder) {
     unsigned U = Uses.lookup(I);
-    if (inlineableByKind(I, U))
+    // The exchange's `{ old, success }` has no local of its own: its
+    // extracts, gathered right after it, carry the scalars.
+    if (isa<AtomicCmpXchgInst>(I))
+      continue;
+    auto *EV = dyn_cast<ExtractValueInst>(I);
+    bool ExchangeField = EV && isa<AtomicCmpXchgInst>(EV->getAggregateOperand());
+    if (!ExchangeField && inlineableByKind(I, U))
       continue; // stays inline for the frontend
     std::string Key;
     if (I->hasName())
