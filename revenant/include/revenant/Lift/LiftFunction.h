@@ -29,10 +29,12 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCRegister.h"
 #include "llvm/Support/Error.h"
@@ -104,6 +106,23 @@ struct Signatures {
   /// Call-site VA -> observed register-arg count (backstop for callees
   /// whose own signature came back empty).
   std::map<Va, size_t> CallsiteArgs;
+  /// Call-site VA -> stack arguments that site stores for a variadic
+  /// callee; the stack parameters past them read nothing the caller set.
+  std::map<Va, size_t> CallsiteStackArgs;
+  /// Indirect call sites whose code reads rdx after the call: the callee
+  /// returns a scalar pair in rax:rdx (rustc's `&dyn Any` from a vtable).
+  std::set<Va> IndirectPairCalls;
+  /// Function start VA -> the volatile registers a call to it may change,
+  /// its direct callees included (bits: rax rcx rdx r8 r9 r10 r11, then
+  /// xmm0-5). Absent: all of them. Empty: the lift scans the callee itself.
+  llvm::DenseMap<uint64_t, uint32_t> CallClobbers;
+  /// Import thunk start VA (`jmp [IAT slot]`) -> the IAT slot it jumps
+  /// through.
+  std::map<Va, Va> ImportThunks;
+  /// Function start VA -> (Win64 argument slot, byte count) for each
+  /// pointer parameter the function's entry copies or fills that many
+  /// bytes through (rustc -O0 `Arc::new` moving its argument).
+  std::map<Va, std::vector<std::pair<unsigned, uint64_t>>> ArgCopies;
 
   const Signature *of(Va Addr) const {
     auto It = Funcs.find(Addr);
@@ -114,6 +133,10 @@ struct Signatures {
 /// The default Win64 assumption for a callee with no signature: four
 /// integer register parameters (rcx, rdx, r8, r9) and an i64 return.
 Signature defaultCalleeSignature();
+
+/// Fill `S.CallClobbers` for every function of `P`: the registers each one
+/// writes, joined over its direct callees and tail-call targets.
+void computeCallClobbers(const Program &P, const Disasm &D, Signatures &S);
 
 /// Result of lifting one function.
 struct LiftedFunction {

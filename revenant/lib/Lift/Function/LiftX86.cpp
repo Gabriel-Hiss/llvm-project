@@ -120,11 +120,16 @@ bool GenContext::lift(const Instr &I) {
   PtrOf.clear();
 
   LiftInsnTrace Trace(I.Inst, *LS.MC.MII, I.Addr.Value);
-  // The disassembler folds an F0 prefix into the locked instruction (flag
-  // IP_HAS_LOCK) instead of decoding LOCK_PREFIX on its own, so the lock
-  // reaches the table here.
+  // The disassembler folds F0/F3/F2 prefixes into the instruction's flags
+  // (IP_HAS_LOCK, IP_HAS_REPEAT, IP_HAS_REPEAT_NE) instead of decoding the
+  // prefix on its own, so they reach the table here. Without the repeat
+  // flag `rep stosb` stores one byte (miniz's histogram clear).
   if (I.Inst.getFlags() & X86::IP_HAS_LOCK)
     prefixOp("lock", MCRegister());
+  if (I.Inst.getFlags() & X86::IP_HAS_REPEAT)
+    prefixOp("rep", MCRegister());
+  else if (I.Inst.getFlags() & X86::IP_HAS_REPEAT_NE)
+    prefixOp("repne", MCRegister());
 
   bool Handled = llvm::revenant::liftX86Inst(*this, I.Inst, I.Addr.Value,
                                              I.Size);
@@ -259,6 +264,17 @@ Value *GenContext::memAddr(const MCInst &MI, unsigned MIOpNo) {
     }
   }
   return X86LiftContext::memAddr(MI, MIOpNo);
+}
+
+Value *GenContext::memRead(const MCInst &MI, unsigned MIOpNo, Type *Ty) {
+  if (Cur && &MI == &Cur->Inst && Ty->isIntegerTy(64)) {
+    std::vector<LogOp> Ops = LS.opsOf(*Cur);
+    for (unsigned L = 0; L < Ops.size(); ++L)
+      if (Ops[L].MI == MIOpNo && Ops[L].Kind == LogOpKind::Mem)
+        if (Value *Import = LS.importSlotRead(*Cur, L))
+          return Import;
+  }
+  return X86LiftContext::memRead(MI, MIOpNo, Ty);
 }
 
 Value *GenContext::addrToPtr(Value *AddrI64) {

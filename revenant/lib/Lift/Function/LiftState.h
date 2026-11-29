@@ -250,13 +250,22 @@ public:
 
   // ---- frame / memory ----------------------------------------------------------
   llvm::Value *framePtrOff(int64_t Off);
+  /// `[rsp + Disp]` at `At`, through the realigned rsp after a dynamic
+  /// realignment.
+  llvm::Value *rspSlot(Va At, int64_t Disp);
   /// Effective address of memory operand `L` as a pointer.
   llvm::Value *memPtr(const Instr &I, unsigned L);
   llvm::Value *memRead(const Instr &I, unsigned L, unsigned Bits,
                        bool Float = false);
   void memWrite(const Instr &I, unsigned L, llvm::Value *V);
+  /// A 64-bit RIP-relative read of an IAT slot: the `ptrtoint` of the
+  /// import it binds to; null for any other operand.
+  llvm::Value *importSlotRead(const Instr &I, unsigned L);
   /// Global pointer for an absolute image VA (RIP targets, IAT slots).
   llvm::Value *globalPtr(Va Addr);
+  /// Grow every analyzer-string global to the furthest byte a load or store
+  /// at a constant offset reads through it; runs once the body is lifted.
+  void coverStringReads();
   /// rsp -= size; [rsp] = V (frame store at delta).
   void pushVal(llvm::Value *V, const Instr &I);
   /// load [rsp]; rsp += size.
@@ -285,7 +294,11 @@ public:
   /// (imports, indirect, unknown) falls back to clobberVolatile. GCC's
   /// interprocedural RA keeps a loop IV in r8/r9 across a call to a leaf
   /// that only touches eax/ecx, so an unconditional clobber would poison it.
-  void clobberCallee(llvm::Function *Callee, std::optional<Va> Target);
+  /// Through nested direct calls (`Signatures::CallClobbers`), a register
+  /// the whole call tree keeps survives only where an instruction from
+  /// `After` on reads it before writing it.
+  void clobberCallee(llvm::Function *Callee, std::optional<Va> Target,
+                     Va After);
 
   // ---- calls ---------------------------------------------------------------------
   llvm::FunctionType *fnType(const Signature *S);
@@ -305,6 +318,11 @@ public:
                                     bool Tail = false);
   void coerceArgs(llvm::Function *F, std::vector<llvm::Value *> &Args);
   llvm::Value *readCallerArg(int64_t Off);
+  /// The import a `call`/`jmp qword [IAT slot]` reaches, declared under its
+  /// name, with its signature in `Sig` (`Default` backs a synthesized one);
+  /// null when the operand is no IAT slot.
+  llvm::Function *importCallee(const Instr &I, const Signature *&Sig,
+                               Signature &Default);
   void emitCall(const Instr &I);
   void emitTailCall(Va Target);
   void emitIndirectTailCall(const Instr &I);
@@ -342,6 +360,15 @@ std::string mnemonicOf(const Instr &I, const Disasm &D);
 
 /// Sanitize a symbol name for use as an LLVM global name (Rust `sanitize`).
 std::string sanitizeName(llvm::StringRef Name);
+
+/// Records what signature analysis knows about the function at `Start` on
+/// `Fn`, its definition or a declaration, so a caller lifted apart from its
+/// body (a parallel clean shard) still knows it: `revenant.import-thunk`
+/// names the import an import thunk (`jmp [IAT slot]`) forwards to;
+/// `revenant.arg-copies` lists `<argument>:<bytes>` for each pointer
+/// argument the function copies or fills that many bytes through on entry.
+void markCalleeFacts(llvm::Function &Fn, Va Start, const Signature *Sig,
+                     const Program &P, const Signatures *Sigs);
 
 /// True for the 15 tracked GPR roots (rax..r15, no rsp).
 bool isTrackedGpr(llvm::MCRegister R);

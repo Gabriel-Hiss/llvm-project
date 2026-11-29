@@ -203,6 +203,8 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
       Dispatch = BasicBlock::Create(C, "", &Fn, Normal);
       ir::nameBlock(*Dispatch);
     }
+    // Where the invoke unwinds: the dispatch, or a cleanup chain ahead of it.
+    BasicBlock *Unwind = Dispatch;
     // Build the pad in the dispatch block per model.
     Value *Pad = nullptr;
     if (Shared) {
@@ -285,6 +287,12 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
         if (!H->TypeName.empty())
           PadI->setMetadata("revenant.catchtype",
                             MDNode::get(C, MDString::get(C, H->TypeName)));
+        // A reference catch reads the caught object through the pointer the
+        // runtime stores at this establisher-frame offset.
+        if (EH.Model == EHModel::MSVC && H->CatchObject && (H->Adjectives & 8))
+          PadI->setMetadata("revenant.catchobj",
+                            MDNode::get(C, ConstantAsMetadata::get(ConstantInt::get(
+                                               Type::getInt64Ty(C), *H->CatchObject))));
         if (!H->Continuations.empty()) {
           SmallVector<Metadata *, 2> Continuations;
           for (Va Continuation : H->Continuations)
@@ -296,6 +304,42 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
         Pad = PadI;
       }
       ir::copyInstructionVA(*CI, *SW);
+      // Before a catch runs, the runtime unwinds the frame to the try's
+      // low state (`__FrameUnwindToState`): every unwind-map action from
+      // the call's state down to it. Each becomes a cleanup pad that
+      // unwinds on to the next and the last to the catchswitch. They
+      // destroy what the try body built and carry values the catch reads
+      // (yaml's checksum, copied between spill slots on that path only).
+      if (EH.Model == EHModel::MSVC && !EH.UnwindTo.empty()) {
+        int32_t S = -1;
+        for (const EHCallSite &Site : EH.CallSites)
+          if (Site.Address.Value <= *VA)
+            S = Site.State;
+        SmallVector<const EHCleanup *, 4> Chain;
+        for (size_t Steps = 0;
+             S > T.CatchLow && S <= T.CatchHigh &&
+             static_cast<size_t>(S) < EH.UnwindTo.size() &&
+             Steps < EH.UnwindTo.size();
+             ++Steps) {
+          if (const EHCleanup *Cl = CleanupOf(S))
+            Chain.push_back(Cl);
+          S = EH.UnwindTo[S];
+        }
+        for (const EHCleanup *Cl : llvm::reverse(Chain)) {
+          BasicBlock *PadBB = BasicBlock::Create(C, "", &Fn, Normal);
+          ir::nameBlock(*PadBB);
+          auto *PadI = CleanupPadInst::Create(ConstantTokenNone::get(C), {},
+                                              "eh.cleanup", PadBB);
+          auto *Ret = CleanupReturnInst::Create(PadI, Unwind, PadBB);
+          ir::copyInstructionVA(*CI, *PadI);
+          ir::copyInstructionVA(*CI, *Ret);
+          PadI->setMetadata(
+              "revenant.handler",
+              MDNode::get(C, {ConstantAsMetadata::get(ConstantInt::get(
+                              Type::getInt64Ty(C), Cl->Address.Value))}));
+          Unwind = PadBB;
+        }
+      }
     } else if (Cleanup || Handler) {
       // Finally/cleanup handlers run only while unwinding.
       const uint64_t HandlerVA = Handler ? Handler->Address.Value
@@ -326,7 +370,7 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
     CI->getOperandBundlesAsDefs(Bundles);
     BB->getTerminator()->eraseFromParent();
     InvokeInst *II = InvokeInst::Create(
-        CI->getFunctionType(), CI->getCalledOperand(), Normal, Dispatch,
+        CI->getFunctionType(), CI->getCalledOperand(), Normal, Unwind,
         SmallVector<Value *, 8>(CI->args()), Bundles, CI->getName(), CI);
     II->setCallingConv(CI->getCallingConv());
     II->setAttributes(CI->getAttributes());

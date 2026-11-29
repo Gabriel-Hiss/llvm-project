@@ -136,18 +136,83 @@ static void emitGuardReturn(LiftState &LS, Va At) {
   ir::setInstructionVA(*RI, At.Value);
 }
 
+/// `ret` of a tail call's result in the caller's own shape. The function's
+/// own return type decides: its signature can say void where the callee
+/// shape (no signature: four registers in, rax out) returns a value, and
+/// the reverse.
+static void retTailResult(LiftState &LS, llvm::CallInst *Call) {
+  llvm::Type *Own = LS.B.GetInsertBlock()->getParent()->getReturnType();
+  llvm::Value *Result = Call;
+  // A rax:rdx pair on one side only: the first word is rax.
+  if (Result->getType()->isStructTy() && !Own->isStructTy())
+    Result = LS.B.CreateExtractValue(Result, 0);
+  if (Result->getType()->isPointerTy() && !Own->isPointerTy())
+    Result = LS.B.CreatePtrToInt(Result, LS.i64());
+  if (Own->isVoidTy()) {
+    LS.B.CreateRetVoid();
+  } else if (Result->getType() == Own) {
+    LS.B.CreateRet(Result);
+  } else if (Result->getType()->isVoidTy()) {
+    LS.B.CreateRet(llvm::UndefValue::get(Own));
+  } else if (auto *Pair = llvm::dyn_cast<llvm::StructType>(Own)) {
+    // The callee returned one word; rdx is whatever it left, unknown here.
+    llvm::Value *First = Result;
+    llvm::Type *FirstTy = Pair->getElementType(0);
+    if (First->getType()->isIntegerTy() && FirstTy->isIntegerTy())
+      First = LS.B.CreateZExtOrTrunc(First, FirstTy);
+    else
+      First = llvm::UndefValue::get(FirstTy);
+    LS.B.CreateRet(LS.B.CreateInsertValue(llvm::UndefValue::get(Own), First, 0));
+  } else if (Own->isIntegerTy() && Result->getType()->isIntegerTy()) {
+    LS.B.CreateRet(LS.B.CreateZExtOrTrunc(Result, Own));
+  } else if (Own->isPointerTy() && Result->getType()->isIntegerTy()) {
+    LS.B.CreateRet(
+        LS.B.CreateIntToPtr(LS.B.CreateZExtOrTrunc(Result, LS.i64()), Own));
+  } else if (llvm::CastInst::isBitOrNoopPointerCastable(Result->getType(), Own,
+                                                        LS.Mod.getDataLayout())) {
+    LS.B.CreateRet(LS.B.CreateBitOrPointerCast(Result, Own));
+  } else {
+    LS.B.CreateRet(llvm::UndefValue::get(Own));
+  }
+}
+
 /// Shared tail of `emitIndirectTailCall`: `jmp Target` as a tail call,
 /// returning the call's result in the caller's own shape.
 static void emitIndirectTail(LiftState &LS, llvm::Value *TV, Va At) {
-  const Signature *Sig = LS.Sigs ? LS.Sigs->of(LS.F.Start) : nullptr;
-  Signature Empty;
-  if (!Sig) {
+  // The callee receives the registers as they are at the jump. The own
+  // signature only says which slots carry arguments: its narrow integer
+  // widths (an `i8` flag parameter) and source types would truncate or
+  // retype the callee's argument, so every integer slot passes 64 bits.
+  const Signature *Own = LS.Sigs ? LS.Sigs->of(LS.F.Start) : nullptr;
+  Signature Shape;
+  if (Own) {
+    Shape = *Own;
+    for (Param &P : Shape.Params)
+      if (!P.Float) {
+        P.Bits = 64;
+        P.Type.clear();
+      }
+  } else {
     for (unsigned K = 0; K < 4; ++K)
-      Empty.Params.push_back(
+      Shape.Params.push_back(
           {ParamLoc::reg(Win64Regs[K]), 64, false, std::nullopt});
-    Empty.Ret = RetLoc{false, 64};
-    Sig = &Empty;
+    Shape.Ret = RetLoc{false, 64};
   }
+  // Registers the jump's block sets as arguments (`mov rdx, rax; xor r8d,
+  // r8d; mov r9, rdi; jmp r10` from a one-parameter function).
+  if (LS.Sigs)
+    if (auto It = LS.Sigs->IndirectArgs.find(At);
+        It != LS.Sigs->IndirectArgs.end()) {
+      size_t Regs = 0;
+      for (const Param &P : Shape.Params)
+        if (!P.Loc.IsStack)
+          ++Regs;
+      for (size_t K = Regs; K < It->second && K < 4; ++K)
+        Shape.Params.insert(Shape.Params.begin() + K,
+                            {ParamLoc::reg(Win64Regs[K]), 64, false,
+                             std::nullopt});
+    }
+  const Signature *Sig = &Shape;
   llvm::FunctionType *FT = LS.fnType(Sig);
   std::vector<llvm::Value *> Args = LS.callArgs(Sig, std::nullopt, /*Tail=*/true);
   Args.resize(std::min<size_t>(Args.size(), FT->getNumParams()));
@@ -158,10 +223,7 @@ static void emitIndirectTail(LiftState &LS, llvm::Value *TV, Va At) {
   llvm::CallInst *Call = LS.B.CreateCall(
       FT, FP, Args, FT->getReturnType()->isVoidTy() ? "" : "itc");
   ir::setInstructionVA(*Call, At.Value);
-  if (Call->getType()->isVoidTy())
-    LS.B.CreateRetVoid();
-  else
-    LS.B.CreateRet(Call);
+  retTailResult(LS, Call);
 }
 
 llvm::Function *LiftState::calleeFn(Va Target, const Signature *S) {
@@ -178,8 +240,47 @@ llvm::Function *LiftState::calleeFn(Va Target, const Signature *S) {
   const Signature *Sig = S;
   if (!Sig && Sigs)
     Sig = Sigs->of(Target);
-  return llvm::cast<llvm::Function>(
+  auto *Callee = llvm::cast<llvm::Function>(
       Mod.getOrInsertFunction(Name, fnType(Sig)).getCallee());
+  markCalleeFacts(*Callee, Target, Sig, P, Sigs);
+  return Callee;
+}
+
+void markCalleeFacts(llvm::Function &Fn, Va Start, const Signature *Sig,
+                     const Program &P, const Signatures *Sigs) {
+  if (!Sigs)
+    return;
+  if (auto Copies = Sigs->ArgCopies.find(Start);
+      Sig && Copies != Sigs->ArgCopies.end()) {
+    // `<IR argument index>:<bytes>`, comma-separated.
+    std::string Text;
+    for (auto [Slot, Bytes] : Copies->second)
+      for (size_t I = 0; I < Sig->Params.size(); ++I) {
+        const ParamLoc &L = Sig->Params[I].Loc;
+        if (L.IsStack || Sig->Params[I].Float || L.Reg != Win64Regs[Slot])
+          continue;
+        if (!Text.empty())
+          Text += ',';
+        Text += llvm::formatv("{0}:{1}", I, Bytes).str();
+      }
+    if (!Text.empty())
+      Fn.addFnAttr("revenant.arg-copies", Text);
+  }
+  if (!P.Externs)
+    return;
+  auto Slot = Sigs->ImportThunks.find(Start);
+  if (Slot == Sigs->ImportThunks.end())
+    return;
+  auto It = P.Externs->find(Slot->second);
+  if (It == P.Externs->end())
+    return;
+  // `dll!symbol#ordinal`: the bare symbol, none for an import by ordinal.
+  llvm::StringRef Sym = It->second.Name;
+  if (auto [Dll, Bare] = Sym.split('!'); !Bare.empty())
+    Sym = Bare;
+  Sym = Sym.split('#').first;
+  if (!Sym.empty())
+    Fn.addFnAttr("revenant.import-thunk", Sym);
 }
 
 llvm::Function *LiftState::calleeByName(llvm::StringRef Name,
@@ -191,6 +292,51 @@ llvm::Function *LiftState::calleeByName(llvm::StringRef Name,
       Mod.getOrInsertFunction(N, fnType(S)).getCallee());
 }
 
+llvm::Function *LiftState::importCallee(const Instr &I, const Signature *&Sig,
+                                        Signature &Default) {
+  if (!I.HasMemTarget || !P.Externs)
+    return nullptr;
+  auto It = P.Externs->find(I.MemTarget);
+  if (It == P.Externs->end())
+    return nullptr;
+  const Extern &E = It->second;
+  std::string Sym = E.Name;
+  std::string Dll;
+  if (auto Bang = Sym.find('!'); Bang != std::string::npos) {
+    Dll = Sym.substr(0, Bang);
+    Sym = Sym.substr(Bang + 1);
+  }
+  std::string Ordinal;
+  if (auto Hash = Sym.find('#'); Hash != std::string::npos) {
+    Ordinal = Sym.substr(Hash + 1);
+    Sym = Sym.substr(0, Hash);
+  }
+  // An import by ordinal has no name; sanitizeName("") would answer "f"
+  // for all of them and merge unrelated imports into one declaration.
+  if (Sym.empty()) {
+    llvm::StringRef Stem = Dll;
+    Stem.consume_back_insensitive(".dll");
+    Sym = (Stem.empty() ? std::string("import") : Stem.str()) + "_ord" +
+          (Ordinal.empty() ? llvm::formatv("{0:x}", I.MemTarget.Value).str()
+                           : Ordinal);
+  }
+  Sig = nullptr;
+  if (Sigs)
+    if (auto S2 = Sigs->Externs.find(I.MemTarget); S2 != Sigs->Externs.end())
+      Sig = &S2->second;
+  if (!Sig) {
+    Default = defaultCalleeSignature();
+    if (E.Noreturn)
+      Default.Ret.reset();
+    Sig = &Default;
+  }
+  llvm::Function *Callee = calleeByName(Sym, Sig);
+  // Imports carry the IAT slot VA per the contract.
+  Callee->addFnAttr(ir::FnAttrVA,
+                    llvm::formatv("0x{0:x}", I.MemTarget.Value).str());
+  return Callee;
+}
+
 std::vector<llvm::Value *> LiftState::callArgs(const Signature *S,
                                               std::optional<size_t> Prefix,
                                               bool Tail) {
@@ -199,8 +345,14 @@ std::vector<llvm::Value *> LiftState::callArgs(const Signature *S,
     for (const Param &P : S->Params) {
       llvm::Value *V = nullptr;
       if (P.Loc.IsStack) {
-        int64_t Off = Stack.rspOff(CurVa, Tail ? P.Loc.StackOff : P.Loc.StackOff - 8);
-        auto *Load = B.CreateAlignedLoad(i64(), framePtrOff(Off), llvm::Align(1), "sa");
+        // The caller stored the argument at [rsp + StackOff - 8]; after a
+        // dynamic realignment (`and rsp, -0x80`) that is the realigned
+        // frame, which the static offset would miss. A tail jump hands
+        // over the caller's own entry frame, which is static.
+        llvm::Value *Slot =
+            Tail ? framePtrOff(Stack.rspOff(CurVa, P.Loc.StackOff))
+                 : rspSlot(CurVa, P.Loc.StackOff - 8);
+        auto *Load = B.CreateAlignedLoad(i64(), Slot, llvm::Align(1), "sa");
         // `revenant-o0-slots` forwards the store that wrote the argument.
         Load->setMetadata("revenant.stackarg", llvm::MDNode::get(Mod.getContext(), {}));
         V = Load;
@@ -301,62 +453,23 @@ void LiftState::emitCall(const Instr &I) {
     return;
   }
   // Import through `call qword [rip+slot]`: MemTarget is the IAT slot.
-  if (I.HasMemTarget && P.Externs) {
-    if (auto It = P.Externs->find(I.MemTarget); It != P.Externs->end()) {
-      const Extern &E = It->second;
-      std::string Sym = E.Name;
-      std::string Dll;
-      if (auto Bang = Sym.find('!'); Bang != std::string::npos) {
-        Dll = Sym.substr(0, Bang);
-        Sym = Sym.substr(Bang + 1);
-      }
-      std::string Ordinal;
-      if (auto Hash = Sym.find('#'); Hash != std::string::npos) {
-        Ordinal = Sym.substr(Hash + 1);
-        Sym = Sym.substr(0, Hash);
-      }
-      // An import by ordinal has no name; sanitizeName("") would answer "f"
-      // for all of them and merge unrelated imports into one declaration.
-      if (Sym.empty()) {
-        llvm::StringRef Stem = Dll;
-        Stem.consume_back_insensitive(".dll");
-        Sym = (Stem.empty() ? std::string("import") : Stem.str()) + "_ord" +
-              (Ordinal.empty()
-                   ? llvm::formatv("{0:x}", I.MemTarget.Value).str()
-                   : Ordinal);
-      }
-      const Signature *Sig = nullptr;
-      Signature Default;
-      if (Sigs) {
-        if (auto S2 = Sigs->Externs.find(I.MemTarget);
-            S2 != Sigs->Externs.end())
-          Sig = &S2->second;
-      }
-      if (!Sig) {
-        Default = defaultCalleeSignature();
-        if (E.Noreturn)
-          Default.Ret.reset();
-        Sig = &Default;
-      }
-      llvm::Function *Callee = calleeByName(Sym, Sig);
-      // Imports carry the IAT slot VA per the contract.
-      Callee->addFnAttr(ir::FnAttrVA,
-                         llvm::formatv("0x{0:x}", I.MemTarget.Value).str());
-      std::vector<llvm::Value *> Args = callArgs(Sig, std::nullopt);
-      coerceArgs(Callee, Args);
-      llvm::CallInst *Call =
-          B.CreateCall(Callee, Args,
-                       Callee->getReturnType()->isVoidTy() ? "" : "c");
-      ir::setInstructionVA(*Call, I.Addr.Value);
-      if (llvm::StringRef(Callee->getName()) == "__security_check_cookie")
-        clobberFlags();
-      else
-        clobberVolatile();
-      writeCallResult(Call);
-      Prod.reset();
-      (void)IP;
-      return;
-    }
+  Signature ImportDefault;
+  const Signature *ImportSig = nullptr;
+  if (llvm::Function *Callee = importCallee(I, ImportSig, ImportDefault)) {
+    std::vector<llvm::Value *> Args = callArgs(ImportSig, std::nullopt);
+    coerceArgs(Callee, Args);
+    llvm::CallInst *Call =
+        B.CreateCall(Callee, Args,
+                     Callee->getReturnType()->isVoidTy() ? "" : "c");
+    ir::setInstructionVA(*Call, I.Addr.Value);
+    if (llvm::StringRef(Callee->getName()) == "__security_check_cookie")
+      clobberFlags();
+    else
+      clobberVolatile();
+    writeCallResult(Call);
+    Prod.reset();
+    (void)IP;
+    return;
   }
   if (I.HasTarget) {
     Va T = I.Target;
@@ -380,6 +493,19 @@ void LiftState::emitCall(const Instr &I) {
         Sig = &Fixed;
       }
     }
+    // A variadic callee's stack parameters cover its widest caller; this
+    // site stored only its own. The rest read whatever the frame holds, so
+    // they stay undefined.
+    Signature Trimmed;
+    if (Sig && Sig->VarArgs && Sigs)
+      if (auto It = Sigs->CallsiteStackArgs.find(IP);
+          It != Sigs->CallsiteStackArgs.end()) {
+        Trimmed = *Sig;
+        llvm::erase_if(Trimmed.Params, [&](const Param &P) {
+          return P.Loc.IsStack && P.Loc.StackOff >= 0x28 + 8 * It->second;
+        });
+        Sig = &Trimmed;
+      }
     Signature NoSig;
     if (!Sig) {
       NoSig.Ret = RetLoc{false, 64};
@@ -392,7 +518,7 @@ void LiftState::emitCall(const Instr &I) {
         B.CreateCall(Callee, Args,
                      Callee->getReturnType()->isVoidTy() ? "" : "c");
     ir::setInstructionVA(*Call, I.Addr.Value);
-    clobberCallee(Callee, I.Target);
+    clobberCallee(Callee, I.Target, I.nextVa());
     writeCallResult(Call);
     Prod.reset();
     return;
@@ -405,9 +531,110 @@ void LiftState::emitCall(const Instr &I) {
     if (auto It = Sigs->IndirectArgs.find(IP); It != Sigs->IndirectArgs.end())
       Prefix = It->second;
   Signature S;
-  for (size_t K = 0; K < Prefix && K < 4; ++K)
-    S.Params.push_back({ParamLoc::reg(Win64Regs[K]), 64, false, std::nullopt});
+  // Win64 passes argument k in rcx/rdx/r8/r9 or xmm0-3 by position. The
+  // signature analysis sees the integer registers only; a virtual call
+  // whose block loads a double into xmm k (nlohmann's sax `number_float`:
+  // `movq xmm1, [rbx + 0xe8]; lea r8, [...]; call [rax + 0x20]`) would lose
+  // it. The last write before the call (since the previous call) decides
+  // each position's register.
+  enum : uint8_t { Unset, Gpr, Xmm };
+  uint8_t Slot[4] = {Unset, Unset, Unset, Unset};
+  bool GprSeen[4] = {}, Scratch[4] = {};
+  static const llvm::MCRegister Win64Xmm[4] = {llvm::X86::XMM0, llvm::X86::XMM1,
+                                               llvm::X86::XMM2, llvm::X86::XMM3};
+  const BlockRec *BR = nullptr;
+  for (const BlockRec &Cand : F.Blocks)
+    if (Cand.InstrsBegin < Cand.InstrsEnd && Cand.InstrsEnd <= Instrs.size() &&
+        Instrs[Cand.InstrsBegin].Addr <= IP &&
+        IP <= Instrs[Cand.InstrsEnd - 1].Addr) {
+      BR = &Cand;
+      break;
+    }
+  if (BR) {
+    size_t At = BR->InstrsEnd;
+    for (size_t N = BR->InstrsBegin; N < BR->InstrsEnd && N < Instrs.size(); ++N)
+      if (Instrs[N].Addr == IP)
+        At = N;
+    // Back through the call's block, then through blocks that fall into it
+    // (the double is loaded before the `jge` that guards it), up to a
+    // previous call or a jump/return that ends the straight-line path.
+    // Blocks are laid out in discovery order: the block falling in is the
+    // one whose last instruction ends where this one starts.
+    const BlockRec *Cur = BR;
+    size_t N = At;
+    for (unsigned Steps = 0; Cur && Steps < 64; ++Steps) {
+      if (N == Cur->InstrsBegin) {
+        Va Start = Instrs[Cur->InstrsBegin].Addr;
+        const BlockRec *Prev = nullptr;
+        for (const BlockRec &Cand : F.Blocks)
+          if (Cand.InstrsBegin < Cand.InstrsEnd &&
+              Cand.InstrsEnd <= Instrs.size() &&
+              Instrs[Cand.InstrsEnd - 1].nextVa() == Start) {
+            Prev = &Cand;
+            break;
+          }
+        Cur = Prev;
+        if (!Cur)
+          break;
+        N = Cur->InstrsEnd;
+        continue;
+      }
+      const Instr &W = Instrs[--N];
+      if (W.Flow == FlowKind::Call || W.Flow == FlowKind::Branch ||
+          W.Flow == FlowKind::IndirectBranch || W.Flow == FlowKind::Return ||
+          W.Flow == FlowKind::Trap)
+        break;
+      const llvm::MCInstrDesc &D = MC.MII->get(W.Inst.getOpcode());
+      for (int K = 0; K < 4; ++K) {
+        if (D.hasDefOfPhysReg(W.Inst, Win64Regs[K], *MC.MRI))
+          GprSeen[K] = true;
+        if (Slot[K] != Unset)
+          continue;
+        if (D.hasDefOfPhysReg(W.Inst, Win64Xmm[K], *MC.MRI)) {
+          Slot[K] = Xmm;
+        } else if (D.hasDefOfPhysReg(W.Inst, Win64Regs[K], *MC.MRI)) {
+          Slot[K] = Gpr;
+        } else if (D.mayStore()) {
+          // `movaps [rsp + 0x40], xmm0` after `xorps xmm0, xmm0`: the
+          // register is a copy buffer, not an argument.
+          for (unsigned Op = D.getNumDefs(); Op < W.Inst.getNumOperands(); ++Op)
+            if (W.Inst.getOperand(Op).isReg() && W.Inst.getOperand(Op).getReg() &&
+                MC.MRI->isSubRegisterEq(Win64Xmm[K], W.Inst.getOperand(Op).getReg()))
+              Scratch[K] = true;
+        }
+      }
+    }
+  }
+  // A position counts as a double only with clean evidence: no integer
+  // register write for it on the path, and no store reading its xmm.
+  for (int K = 0; K < 4; ++K)
+    if (Slot[K] == Xmm && (GprSeen[K] || Scratch[K]))
+      Slot[K] = GprSeen[K] ? Gpr : Unset;
+  if (llvm::is_contained(Slot, Xmm)) {
+    size_t Written = 0;
+    while (Written < 4 && Slot[Written] != Unset)
+      ++Written;
+    Prefix = std::max(Prefix, Written);
+  }
+  for (size_t K = 0; K < Prefix && K < 4; ++K) {
+    if (Slot[K] == Xmm)
+      S.Params.push_back({ParamLoc::reg(Win64Xmm[K]), 64, true, std::nullopt});
+    else
+      S.Params.push_back(
+          {ParamLoc::reg(Win64Regs[K]), 64, false, std::nullopt});
+  }
+  // The outgoing stack slots the site stores (a virtual call's fifth
+  // argument and on), read as the callee will: `[rsp + 0x28 + 8k]` once
+  // the call pushes its return address.
+  if (Sigs && Prefix == 4)
+    if (auto It = Sigs->CallsiteStackArgs.find(IP);
+        It != Sigs->CallsiteStackArgs.end())
+      for (size_t K = 0; K < It->second; ++K)
+        S.Params.push_back(
+            {ParamLoc::stack(0x28 + 8 * int64_t(K)), 64, false, std::nullopt});
   S.Ret = RetLoc{false, 64};
+  if (Sigs && Sigs->IndirectPairCalls.count(IP))
+    S.Ret->Pair = true;
   llvm::FunctionType *FT = fnType(&S);
   llvm::Value *FP =
       B.CreateIntToPtr(Ptr, llvm::PointerType::getUnqual(FT), "fp");
@@ -415,7 +642,10 @@ void LiftState::emitCall(const Instr &I) {
   llvm::CallInst *Call = B.CreateCall(FT, FP, Args, "ic");
   ir::setInstructionVA(*Call, I.Addr.Value);
   clobberVolatile();
-  regWrite(llvm::X86::RAX, extTo(Call, 64));
+  if (S.Ret->Pair)
+    writeCallResult(Call);
+  else
+    regWrite(llvm::X86::RAX, extTo(Call, 64));
   Prod.reset();
 }
 
@@ -499,6 +729,19 @@ void LiftState::emitIndirectTailCall(const Instr &I) {
   }
   if (isGuardCheck(*this, I, std::nullopt)) {
     emitGuardReturn(*this, I.Addr);
+    return;
+  }
+  // `jmp qword [IAT slot]`: a tail call of the import itself.
+  Signature ImportDefault;
+  const Signature *ImportSig = nullptr;
+  if (llvm::Function *Callee = importCallee(I, ImportSig, ImportDefault)) {
+    std::vector<llvm::Value *> Args =
+        callArgs(ImportSig, std::nullopt, /*Tail=*/true);
+    coerceArgs(Callee, Args);
+    llvm::CallInst *Call = B.CreateCall(
+        Callee, Args, Callee->getReturnType()->isVoidTy() ? "" : "itc");
+    ir::setInstructionVA(*Call, I.Addr.Value);
+    retTailResult(*this, Call);
     return;
   }
   auto Ops = opsOf(I);

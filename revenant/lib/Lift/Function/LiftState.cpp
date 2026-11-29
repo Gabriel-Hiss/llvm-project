@@ -353,6 +353,8 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
   StackInfo Out;
   std::map<Va, int64_t> BlockIn;
   std::vector<std::pair<Va, int64_t>> Work = {{F.Start, 0}};
+  // The instruction that established the frame pointer, if any.
+  Va RbpSetup{};
 
   auto err = [&](Va At, int64_t Have, int64_t Want) {
     return createStringError(
@@ -417,15 +419,18 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
       // Frame-pointer detection: `mov rbp, rsp` / `lea rbp, [rsp+X]`.
       if (!Out.RbpDelta) {
         if (N.starts_with("MOV") && opIsReg(Ins, 0, X86::RBP, Ops) &&
-            opIsReg(Ins, 1, X86::RSP, Ops))
+            opIsReg(Ins, 1, X86::RSP, Ops)) {
           Out.RbpDelta = Delta;
-        else if (N.starts_with("LEA") && opIsReg(Ins, 0, X86::RBP, Ops) &&
-                 Ops.size() > 1 && Ops[1].Kind == LogOpKind::Mem) {
+          RbpSetup = Ip;
+        } else if (N.starts_with("LEA") && opIsReg(Ins, 0, X86::RBP, Ops) &&
+                   Ops.size() > 1 && Ops[1].Kind == LogOpKind::Mem) {
           MCRegister Base, Index, Seg;
           int64_t Scale, Disp;
           memParts(Ins, 1, Ops, Base, Scale, Index, Disp, Seg);
-          if (isRsp(Base) && Index == X86::NoRegister)
+          if (isRsp(Base) && Index == X86::NoRegister) {
             Out.RbpDelta = Delta - Disp;
+            RbpSetup = Ip;
+          }
         }
       }
       // `mov eax, imm` feeding a possible `call __chkstk`.
@@ -472,6 +477,18 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
           Delta -= Disp;
         else if (!Out.DynVA)
           Out.DynVA = Ip;
+      } else if (N.starts_with("SUB") && WritesRsp &&
+                 opIsReg(Ins, 1, X86::RAX, Ops) && I >= B->InstrsBegin + 2 &&
+                 Instrs[I - 1].Flow == FlowKind::Call &&
+                 Instrs[I - 1].HasTarget && !isChkstk(P, Instrs[I - 1].Target) &&
+                 opName(Instrs[I - 2], MC).starts_with("MOV") &&
+                 opIsReg(Instrs[I - 2], 0, X86::EAX,
+                         logicalOps(Instrs[I - 2].Inst,
+                                    MC.MII->get(Instrs[I - 2].Inst.getOpcode()))) &&
+                 ChkstkSize) {
+        // `mov eax, N; call probe; sub rsp, rax`: an unnamed stack probe
+        // (a static `__chkstk`) returns with rax unchanged.
+        Delta += *ChkstkSize;
       } else if (WritesRsp) {
         // Non-constant rsp write: dynamic point.
         if (!Out.DynVA)
@@ -487,6 +504,36 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
           Work.push_back({F.edgeTo(*P.Img, EdgeIdx), Delta});
       }
     }
+  }
+  // rbp is a frame pointer only while nothing else writes it: optimized
+  // code also uses rbp as a plain register that once held `rsp + X` (miniz's
+  // radix sort swaps its two buffers through `lea rbp, [rsp + 0x4d0]`, then
+  // `mov rbp, r14`). Addressing every `[rbp + d]` as a fixed frame slot
+  // would pin it to the first buffer. A `pop rbp` restores the caller's
+  // value and keeps the frame pointer.
+  if (Out.RbpDelta) {
+    bool Rewritten = false;
+    for (const BlockRec &BB : F.Blocks) {
+      for (size_t I = BB.InstrsBegin; I < BB.InstrsEnd && !Rewritten; ++I) {
+        const Instr &Ins = Instrs[I];
+        if (Ins.Addr == RbpSetup || !BlockIn.count(BB.startVa(*P.Img)))
+          continue;
+        const MCInstrDesc &Desc = MC.MII->get(Ins.Inst.getOpcode());
+        StringRef N = opName(Ins, MC);
+        if (N.starts_with("POP"))
+          continue;
+        for (unsigned K = 0; K < Desc.getNumDefs() && !Rewritten; ++K) {
+          const MCOperand &Op = Ins.Inst.getOperand(K);
+          if (Op.isReg() && Op.getReg() &&
+              MC.MRI->isSubRegisterEq(X86::RBP, Op.getReg()))
+            Rewritten = true;
+        }
+      }
+      if (Rewritten)
+        break;
+    }
+    if (Rewritten)
+      Out.RbpDelta.reset();
   }
   return Out;
 }
@@ -786,26 +833,30 @@ Value *LiftState::memPtr(const Instr &I, unsigned L) {
   Value *Idx = nullptr;
   if (M.Index != X86::NoRegister)
     Idx = extTo(regRead(M.Index), 64);
+  // A frame slot base plus `index * scale` (`[rbp + rax*4 - 0x10]`, an
+  // array local): the index stays part of the offset on every base form.
+  auto frameAt = [&](Value *Base, int64_t Off, const Twine &Name) -> Value * {
+    if (!Idx)
+      return B.CreateInBoundsGEP(iN(8), Base, {ci((uint64_t)Off)}, Name);
+    Value *Scaled = B.CreateMul(Idx, ci((uint64_t)M.Scale), "sc");
+    Value *Sum = B.CreateAdd(sextTo(Scaled, 64), ci((uint64_t)Off), "a");
+    return B.CreateInBoundsGEP(iN(8), Base, {Sum}, Name);
+  };
   if (isRsp(M.Base)) {
     if (Stack.isDynamicAt(CurVa) && DynSp) {
       Value *D = B.CreateLoad(ptrTy(), DynSp, "ds");
       int64_t Resid = M.Disp + DynDelta - Stack.deltaAt(CurVa);
-      return B.CreateInBoundsGEP(iN(8), D, {ci((uint64_t)Resid)}, "fp");
+      return frameAt(D, Resid, "fp");
     }
-    int64_t Off = Stack.rspOff(CurVa, M.Disp);
-    if (!Idx)
-      return framePtrOff(Off);
-    Value *Scaled = B.CreateMul(Idx, ci((uint64_t)M.Scale), "sc");
-    Value *Sum = B.CreateAdd(sextTo(Scaled, 64), ci((uint64_t)Off), "a");
-    return B.CreateInBoundsGEP(iN(8), Sp0, {Sum}, "fp");
+    return frameAt(Sp0, Stack.rspOff(CurVa, M.Disp), "fp");
   }
   if (isRbp(M.Base) && Stack.rbpOff(M.Disp)) {
     int64_t Off = *Stack.rbpOff(M.Disp);
     if (Fn.hasFnAttribute("revenant.msvc.funclet")) {
       Value *Base = B.CreateIntToPtr(regRead(X86::RDX), ptrTy(), "eh.frame");
-      return B.CreateInBoundsGEP(iN(8), Base, {ci((uint64_t)Off)}, "eh.fp");
+      return frameAt(Base, Off, "eh.fp");
     }
-    return framePtrOff(Off);
+    return frameAt(Sp0, Off, "fp");
   }
   // General address: base + idx*scale + disp.
   Value *Addr = M.Base == X86::NoRegister ? ci(0) : extTo(regRead(M.Base), 64);
@@ -850,8 +901,32 @@ Value *LiftState::globalPtr(Va Addr) {
   std::string Name = globalNameFor(P, Addr);
   std::optional<std::vector<uint8_t>> Init;
   if (P.Strings) {
-    if (auto It = P.Strings->find(Addr); It != P.Strings->end())
+    if (auto It = P.Strings->find(Addr); It != P.Strings->end()) {
       Init = std::vector<uint8_t>(It->second.begin(), It->second.end());
+      // The analyzer's string is decoded text: bytes that are no valid
+      // UTF-8 (a double constant the scan took for a string) come back as
+      // replacement characters. Loads read the image, so a string that is
+      // not the image's own bytes keeps the image's bytes.
+      std::optional<std::vector<uint8_t>> Raw =
+          P.Img->readAtMost(Addr, std::max<size_t>(Init->size(), 16));
+      if (Raw && !std::equal(Init->begin(), Init->end(), Raw->begin(),
+                             Raw->begin() + std::min(Raw->size(), Init->size())))
+        Init = std::move(Raw);
+      // Control bytes make a table, not text (pugixml's chartype table
+      // starts `\3\3\3...`): indexed by any byte value, it needs the
+      // image's full extent, not the 32 bytes the scan stopped at.
+      bool Text = llvm::all_of(*Init, [](uint8_t C) {
+        return C >= 0x20 || C == '\t' || C == '\n' || C == '\r';
+      });
+      if (!Text) {
+        Init.reset();
+      } else if (std::optional<std::vector<uint8_t>> Nul =
+                     P.Img->readAtMost(Addr, Init->size() + 1);
+                 Nul && Nul->size() == Init->size() + 1 && Nul->back() == 0) {
+        // A string loop reads its terminator.
+        Init->push_back(0);
+      }
+    }
   }
   // True when Init came straight from the image, i.e. the bytes are the
   // program's data, not an analyzer-recognized string.
@@ -868,8 +943,18 @@ Value *LiftState::globalPtr(Va Addr) {
   // stores to it, and a constant global lets the optimizer fold its loads to
   // the file's bytes. The IR contract keeps analyzer strings constant.
   bool Writable = FromImage && P.Img->isWritable(Addr);
+  // Bytes the loader rebases (a pointer table the scan took for a string)
+  // are no constant either: the file holds the unrelocated address, and a
+  // folded load would bake it in. The source image model relocates them.
+  // An image read spans a speculative 4 KiB, so there only a table that
+  // starts with a pointer counts.
+  const std::vector<Va> &Slots = P.Img->PointerSlots;
+  auto Slot = std::lower_bound(Slots.begin(), Slots.end(), Addr);
+  bool Rebased = Slot != Slots.end() &&
+                 (FromImage ? *Slot == Addr : Slot->Value < Addr.Value + Sz);
   auto *G = new GlobalVariable(
-      Mod, ArrayType::get(iN(8), Sz), /*isConstant=*/Init && !Writable,
+      Mod, ArrayType::get(iN(8), Sz),
+      /*isConstant=*/Init && !Writable && !Rebased,
       Init ? GlobalValue::InternalLinkage : GlobalValue::ExternalLinkage,
       nullptr, Name);
   if (Init) {
@@ -882,6 +967,87 @@ Value *LiftState::globalPtr(Va Addr) {
   ir::setGlobalVA(*G, Addr.Value);
   Globals[Addr] = G;
   return G;
+}
+
+/// Raise \p Max to the furthest byte past \p V's base that a load or store
+/// through it touches, following constant offsets. Variable offsets and
+/// escapes (call arguments) give no bound and are skipped.
+static void accessExtent(Value *V, int64_t Off, uint64_t &Max,
+                         const DataLayout &DL,
+                         SmallPtrSetImpl<Value *> &Seen) {
+  if (!Seen.insert(V).second)
+    return;
+  for (User *U : V->users()) {
+    Type *Ty = nullptr;
+    if (auto *Ld = dyn_cast<LoadInst>(U))
+      Ty = Ld->getType();
+    else if (auto *St = dyn_cast<StoreInst>(U);
+             St && St->getPointerOperand() == V)
+      Ty = St->getValueOperand()->getType();
+    if (Ty) {
+      if (Off >= 0)
+        Max = std::max<uint64_t>(Max, Off + DL.getTypeStoreSize(Ty));
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(U)) {
+      APInt Delta(64, 0);
+      if (GEP->getPointerOperand() == V &&
+          GEP->accumulateConstantOffset(DL, Delta))
+        accessExtent(GEP, Off + Delta.getSExtValue(), Max, DL, Seen);
+      continue;
+    }
+    if (isa<PtrToIntInst, IntToPtrInst, BitCastInst>(U)) {
+      accessExtent(U, Off, Max, DL, Seen);
+      continue;
+    }
+    if (auto *Add = dyn_cast<BinaryOperator>(U);
+        Add && Add->getOpcode() == Instruction::Add)
+      if (auto *C = dyn_cast<ConstantInt>(Add->getOperand(
+              Add->getOperand(0) == V ? 1 : 0)))
+        accessExtent(Add, Off + C->getSExtValue(), Max, DL, Seen);
+  }
+}
+
+void LiftState::coverStringReads() {
+  // The string scan stops at the first non-text byte, and Rust text carries
+  // no NUL, so a "string" can be the printable head of a larger constant:
+  // sha2's round-constant table holds `Ts\ne` and `paddd` reads 16 bytes
+  // there. A global shorter than the read leaves the tail undefined, and
+  // the optimizer folds it to zero. A compiler never reads past an object,
+  // so the read's extent is the object's.
+  if (!P.Strings)
+    return;
+  const DataLayout &DL = Mod.getDataLayout();
+  for (auto &[Addr, V] : Globals) {
+    auto *G = dyn_cast<GlobalVariable>(V);
+    if (!G || !G->hasInitializer() || !P.Strings->count(Addr))
+      continue;
+    uint64_t Sz = DL.getTypeAllocSize(G->getValueType());
+    uint64_t Max = 0;
+    SmallPtrSet<Value *, 16> Seen;
+    accessExtent(G, 0, Max, DL, Seen);
+    if (Max <= Sz)
+      continue;
+    std::optional<std::vector<uint8_t>> Raw = P.Img->readAtMost(Addr, Max);
+    if (!Raw || Raw->size() <= Sz)
+      continue;
+    const std::vector<Va> &Slots = P.Img->PointerSlots;
+    auto Slot = std::lower_bound(Slots.begin(), Slots.end(), Addr);
+    bool Rebased = Slot != Slots.end() && Slot->Value < Addr.Value + Raw->size();
+    SmallVector<Constant *, 16> Vals;
+    Vals.reserve(Raw->size());
+    for (uint8_t Byte : *Raw)
+      Vals.push_back(ci(Byte, 8));
+    auto *Ty = ArrayType::get(iN(8), Raw->size());
+    auto *Wide = new GlobalVariable(Mod, Ty, G->isConstant() && !Rebased,
+                                    G->getLinkage(),
+                                    ConstantArray::get(Ty, Vals));
+    Wide->takeName(G);
+    ir::setGlobalVA(*Wide, Addr.Value);
+    G->replaceAllUsesWith(Wide);
+    G->eraseFromParent();
+    V = Wide;
+  }
 }
 
 Value *LiftState::memRead(const Instr &I, unsigned L, unsigned Bits,
@@ -899,8 +1065,24 @@ Value *LiftState::memRead(const Instr &I, unsigned L, unsigned Bits,
   MemOp M = opMem(I, L);
   if (M.Seg != X86::NoRegister)
     return UndefValue::get(Ty);
+  if (!Float && Bits == 64)
+    if (Value *Import = importSlotRead(I, L))
+      return Import;
   Value *P = memPtr(I, L);
   return B.CreateAlignedLoad(Ty, P, Align(1), "m");
+}
+
+Value *LiftState::importSlotRead(const Instr &I, unsigned L) {
+  // `mov rbx, [IAT slot]` (an import called later through the register):
+  // the slot holds the import's address once the loader binds it. Its file
+  // bytes are the hint/name RVA, which a constant image global would fold
+  // into the call target.
+  if (opMem(I, L).Base != X86::RIP)
+    return nullptr;
+  const Signature *Sig = nullptr;
+  Signature Default;
+  llvm::Function *Import = importCallee(I, Sig, Default);
+  return Import ? B.CreatePtrToInt(Import, iN(64), "imp") : nullptr;
 }
 
 void LiftState::memWrite(const Instr &I, unsigned L, Value *V) {
@@ -911,15 +1093,25 @@ void LiftState::memWrite(const Instr &I, unsigned L, Value *V) {
   B.CreateAlignedStore(V, P, Align(1));
 }
 
+/// The slot `[rsp + Disp]` at instruction `At`: through the realigned rsp
+/// after a dynamic realignment (`and rsp, -0x40`), as memPtr addresses it,
+/// else the static frame.
+Value *LiftState::rspSlot(Va At, int64_t Disp) {
+  if (Stack.isDynamicAt(At) && DynSp) {
+    Value *D = B.CreateLoad(ptrTy(), DynSp, "ds");
+    int64_t Resid = Disp + DynDelta - Stack.deltaAt(At);
+    return B.CreateInBoundsGEP(iN(8), D, {ci((uint64_t)Resid)}, "fp");
+  }
+  return framePtrOff(Stack.rspOff(At, Disp));
+}
+
 void LiftState::pushVal(Value *V, const Instr &I) {
-  // New rsp = old - 8 -> frame offset at delta+8.
-  int64_t Off = -(Stack.deltaAt(I.Addr) + 8);
-  B.CreateAlignedStore(extTo(V, 64), framePtrOff(Off), Align(1));
+  // New rsp = old - 8.
+  B.CreateAlignedStore(extTo(V, 64), rspSlot(I.Addr, -8), Align(1));
 }
 
 Value *LiftState::popVal(const Instr &I) {
-  int64_t Off = -Stack.deltaAt(I.Addr);
-  return B.CreateAlignedLoad(i64(), framePtrOff(Off), Align(1), "pv");
+  return B.CreateAlignedLoad(i64(), rspSlot(I.Addr, 0), Align(1), "pv");
 }
 
 void LiftState::emitDynAlloca(const Instr &I) {
@@ -1128,12 +1320,18 @@ Value *LiftState::evalCmpOperand(const CmpOperand &Loc, Va At) {
     return extTo(regRead(MCRegister(Loc.Reg)), 64);
   Value *P;
   MCRegister Base(Loc.Base), Index(Loc.Index);
-  if (isRsp(Base)) {
-    int64_t Foff = (int64_t)Loc.Disp - Stack.deltaAt(At);
-    P = framePtrOff(Foff);
-  } else if (isRbp(Base)) {
-    int64_t Foff = Stack.rbpOff((int64_t)Loc.Disp).value_or(0);
-    P = framePtrOff(Foff);
+  if (isRsp(Base) || isRbp(Base)) {
+    // rsp after a dynamic realignment addresses the realigned frame.
+    Value *Slot = isRsp(Base)
+                      ? rspSlot(At, (int64_t)Loc.Disp)
+                      : framePtrOff(Stack.rbpOff((int64_t)Loc.Disp).value_or(0));
+    if (Index == X86::NoRegister) {
+      P = Slot;
+    } else {
+      Value *Iv = extTo(regRead(Index), 64);
+      Value *Sc = B.CreateMul(sextTo(Iv, 64), ci(Loc.Scale), "s");
+      P = B.CreateInBoundsGEP(iN(8), Slot, {Sc}, "fp");
+    }
   } else {
     Value *Addr = Base == X86::NoRegister ? ci(0)
                                           : extTo(regRead(Base), 64);
@@ -1145,7 +1343,8 @@ Value *LiftState::evalCmpOperand(const CmpOperand &Loc, Va At) {
     Addr = B.CreateAdd(Addr, ci(Loc.Disp), "d");
     P = B.CreateIntToPtr(Addr, ptrTy(), "p");
   }
-  return B.CreateAlignedLoad(i64(), P, Align(1), "sv");
+  Value *V = B.CreateAlignedLoad(iN(Loc.Size * 8), P, Align(1), "sv");
+  return Loc.Signed ? sextTo(V, 64) : extTo(V, 64);
 }
 
 void LiftState::clobberFlags() {
@@ -1162,7 +1361,131 @@ void LiftState::clobberVolatile() {
   clobberFlags();
 }
 
-void LiftState::clobberCallee(llvm::Function *Callee, std::optional<Va> Target) {
+namespace {
+/// Call clobber bits: rax rcx rdx r8 r9 r10 r11, then xmm0-5.
+constexpr uint32_t AllCallClobbers = (1u << 13) - 1;
+
+/// The volatile registers one function body writes (explicit outs and
+/// implicit defs), and the functions it hands control to directly.
+struct OwnWrites {
+  uint32_t Mask = 0;
+  /// Control can leave the known functions: an import, an indirect call or
+  /// jump, a trap.
+  bool Unknown = false;
+  /// Direct callees and tail-call targets other than the function itself.
+  SmallVector<Va, 4> Next;
+};
+
+OwnWrites ownWrites(const Program &P, const Disasm &D, const FuncRecord &F) {
+  const X86MCTools &MC = X86MCTools::get();
+  OwnWrites W;
+  auto Mark = [&](MCRegister R) {
+    switch (rootRegOf(R, *MC.MRI)) {
+    case X86::RAX: W.Mask |= 1u << 0; break;
+    case X86::RCX: W.Mask |= 1u << 1; break;
+    case X86::RDX: W.Mask |= 1u << 2; break;
+    case X86::R8: W.Mask |= 1u << 3; break;
+    case X86::R9: W.Mask |= 1u << 4; break;
+    case X86::R10: W.Mask |= 1u << 5; break;
+    case X86::R11: W.Mask |= 1u << 6; break;
+    default: break;
+    }
+    if (auto S = LiftState::xmmSlot(R); S && *S < 6)
+      W.Mask |= 1u << (7 + *S);
+  };
+  for (Rva R : F.InstrRvas) {
+    auto DI = D.decodeOne(P.Img->vaOfRva(R));
+    if (!DI) {
+      W.Unknown = true;
+      return W;
+    }
+    const MCInstrDesc &Desc = MC.MII->get(DI->Inst.getOpcode());
+    // A recursive call adds nothing beyond this body (c-gcc-o2 fib
+    // preserves edx across its self-call).
+    bool Leaves = DI->HasTarget && !F.instrIndex(*P.Img, DI->Target);
+    if ((Desc.isCall() || Leaves) && DI->HasTarget &&
+        DI->Flow != FlowKind::IndirectBranch) {
+      if (DI->Target != F.Start) {
+        if (!P.Functions.count(DI->Target)) {
+          W.Unknown = true;
+          return W;
+        }
+        W.Next.push_back(DI->Target);
+      }
+    } else if (Desc.isCall() || DI->Flow == FlowKind::IndirectBranch ||
+               DI->Flow == FlowKind::Trap) {
+      W.Unknown = true;
+      return W;
+    }
+    auto Ops = logicalOps(DI->Inst, Desc);
+    for (unsigned K = 0; K < Desc.getNumDefs() && K < Ops.size(); ++K)
+      if (Ops[K].Kind == LogOpKind::Reg)
+        Mark(DI->Inst.getOperand(Ops[K].MI).getReg());
+    for (MCPhysReg Def : Desc.implicit_defs())
+      Mark(Def);
+  }
+  return W;
+}
+
+/// The call clobbers of `F` from at most 64 reachable functions, for a
+/// lift without a precomputed table.
+uint32_t boundedCallClobbers(const Program &P, const Disasm &D,
+                             const FuncRecord &F) {
+  constexpr size_t MaxFunctions = 64;
+  SmallVector<const FuncRecord *, 16> Work{&F};
+  DenseSet<uint64_t> Queued{F.Start.Value};
+  uint32_t Mask = 0;
+  while (!Work.empty()) {
+    OwnWrites W = ownWrites(P, D, *Work.pop_back_val());
+    if (W.Unknown)
+      return AllCallClobbers;
+    Mask |= W.Mask;
+    for (Va T : W.Next)
+      if (Queued.insert(T.Value).second) {
+        if (Queued.size() > MaxFunctions)
+          return AllCallClobbers;
+        Work.push_back(&P.Functions.find(T)->second);
+      }
+  }
+  return Mask;
+}
+} // namespace
+
+void computeCallClobbers(const Program &P, const Disasm &D, Signatures &S) {
+  DenseMap<uint64_t, uint32_t> &Mask = S.CallClobbers;
+  Mask.clear();
+  DenseMap<uint64_t, SmallVector<uint64_t, 4>> Callers;
+  for (const auto &[Start, Rec] : P.Functions) {
+    OwnWrites W = ownWrites(P, D, Rec);
+    Mask[Start.Value] = W.Unknown ? AllCallClobbers : W.Mask;
+    if (!W.Unknown)
+      for (Va T : W.Next)
+        Callers[T.Value].push_back(Start.Value);
+  }
+  // A caller may change whatever its callees change.
+  std::vector<uint64_t> Work;
+  Work.reserve(Mask.size());
+  for (const auto &[Start, Rec] : P.Functions)
+    Work.push_back(Start.Value);
+  while (!Work.empty()) {
+    uint64_t Callee = Work.back();
+    Work.pop_back();
+    auto It = Callers.find(Callee);
+    if (It == Callers.end())
+      continue;
+    const uint32_t Bits = Mask[Callee];
+    for (uint64_t Caller : It->second) {
+      uint32_t &Have = Mask[Caller];
+      if ((Have | Bits) != Have) {
+        Have |= Bits;
+        Work.push_back(Caller);
+      }
+    }
+  }
+}
+
+void LiftState::clobberCallee(llvm::Function *Callee, std::optional<Va> Target,
+                              Va After) {
   // Only a local function we can decode has a bounded clobber set; everything
   // else (imports, indirect calls, the CFG dispatch stubs) keeps the
   // conservative Win64 volatile set.
@@ -1174,90 +1497,72 @@ void LiftState::clobberCallee(llvm::Function *Callee, std::optional<Va> Target) 
     clobberVolatile();
     return;
   }
-  // Walk the callee's decoded instructions collecting every register it
-  // defines (explicit outs + implicit defs), mapped to a tracked root.
-  bool Writes[16] = {}; // rax rcx rdx rbx rsi rdi rbp rsp r8..r15
-  auto Mark = [&](MCRegister R) {
-    MCRegister Root = rootRegOf(R, *MC.MRI);
-    switch (Root) {
-    case X86::RAX: Writes[0] = true; break;
-    case X86::RCX: Writes[1] = true; break;
-    case X86::RDX: Writes[2] = true; break;
-    case X86::RBX: Writes[3] = true; break;
-    case X86::RSI: Writes[4] = true; break;
-    case X86::RDI: Writes[5] = true; break;
-    case X86::RBP: Writes[6] = true; break;
-    case X86::RSP: Writes[7] = true; break;
-    case X86::R8: Writes[8] = true; break;
-    case X86::R9: Writes[9] = true; break;
-    case X86::R10: Writes[10] = true; break;
-    case X86::R11: Writes[11] = true; break;
-    case X86::R12: Writes[12] = true; break;
-    case X86::R13: Writes[13] = true; break;
-    case X86::R14: Writes[14] = true; break;
-    case X86::R15: Writes[15] = true; break;
-    default: break;
+  // `__security_check_cookie` compares rcx with the /GS cookie first and
+  // either returns having touched only rcx and the flags or never returns
+  // (`__report_gsfailure`): the return value the caller computed before it
+  // stays in rax.
+  if (P.SecurityCookie)
+    if (auto First = D.decodeOne(Rec->Start);
+        First && First->HasMemTarget && First->MemTarget == *P.SecurityCookie &&
+        MC.MII->getName(First->Inst.getOpcode()).starts_with("CMP")) {
+      clobberFlags();
+      return;
     }
+  static const MCRegister Vol[13] = {
+      X86::RAX,  X86::RCX,  X86::RDX,  X86::R8,   X86::R9,
+      X86::R10,  X86::R11,  X86::XMM0, X86::XMM1, X86::XMM2,
+      X86::XMM3, X86::XMM4, X86::XMM5};
+  // Whether an instruction after the call reads `R` before writing it, up
+  // to the next control transfer.
+  auto readAfter = [&](MCRegister R) {
+    Va At = After;
+    for (unsigned N = 0; N < 32 && F.instrIndex(*P.Img, At); ++N) {
+      auto DI = D.decodeOne(At);
+      if (!DI)
+        return false;
+      const MCInstrDesc &Desc = MC.MII->get(DI->Inst.getOpcode());
+      for (unsigned K = Desc.getNumDefs(); K < DI->Inst.getNumOperands(); ++K)
+        if (const MCOperand &Op = DI->Inst.getOperand(K);
+            Op.isReg() && Op.getReg() && MC.MRI->regsOverlap(Op.getReg(), R))
+          return true;
+      for (MCPhysReg U : Desc.implicit_uses())
+        if (MC.MRI->regsOverlap(U, R))
+          return true;
+      if (Desc.hasDefOfPhysReg(DI->Inst, R, *MC.MRI) ||
+          DI->Flow != FlowKind::None)
+        return false;
+      At = DI->nextVa();
+    }
+    return false;
   };
-  bool WritesXmm[6] = {};
-  bool Unknown = false;
-  for (Rva R : Rec->InstrRvas) {
-    auto DI = D.decodeOne(P.Img->vaOfRva(R));
-    if (!DI) {
-      Unknown = true;
-      break;
+  // A callee without calls changes exactly what it writes (gcc's fib keeps
+  // edx and r8d for the next call's arguments). Through nested calls the
+  // registers it keeps stay only where the caller reads them right after
+  // the call: SQLite's `sqlite3RowSetTest`, built by MSVC, stores through
+  // r11 after calling the static `rowSetListToTree`. Values no instruction
+  // reads would only reach later calls as stale extra arguments.
+  uint32_t Mask = AllCallClobbers;
+  if (OwnWrites Own = ownWrites(P, D, *Rec); !Own.Unknown && Own.Next.empty()) {
+    Mask = Own.Mask;
+  } else {
+    uint32_t Kept = AllCallClobbers;
+    if (Sigs && !Sigs->CallClobbers.empty()) {
+      if (auto It = Sigs->CallClobbers.find(Rec->Start.Value);
+          It != Sigs->CallClobbers.end())
+        Kept = It->second;
+    } else {
+      Kept = boundedCallClobbers(P, D, *Rec);
     }
-    const MCInstrDesc &Desc = MC.MII->get(DI->Inst.getOpcode());
-    // A direct recursive call adds no writes beyond this same body scan
-    // (whatever the recursion disturbs is collected here), so it is
-    // skipped instead of bailing to the conservative set. This keeps
-    // caller registers that a recursive leaf preserves (c-gcc-o2 fib
-    // preserves edx across its self-call).
-    if (Desc.isCall() && DI->HasTarget && DI->Target == Rec->Start)
-      continue;
-    // A nested call, an indirect jump, a trap, or a direct jump whose target
-    // is another function (a tail call) can transfer to code outside this
-    // record, whose register effects are unknown: stay conservative.
-    if (Desc.isCall() || DI->Flow == FlowKind::IndirectBranch ||
-        DI->Flow == FlowKind::Trap ||
-        (DI->HasTarget && DI->Target != Rec->Start &&
-         !Rec->instrIndex(*P.Img, DI->Target))) {
-      Unknown = true;
-      break;
-    }
-    auto Ops = logicalOps(DI->Inst, Desc);
-    for (unsigned K = 0; K < Desc.getNumDefs() && K < Ops.size(); ++K)
-      if (Ops[K].Kind == LogOpKind::Reg)
-        Mark(DI->Inst.getOperand(Ops[K].MI).getReg());
-    for (MCPhysReg Def : Desc.implicit_defs())
-      Mark(Def);
-    // Any vector def that lands in xmm0-5 also clobbers the tracked slot.
-    for (unsigned K = 0; K < Desc.getNumDefs() && K < Ops.size(); ++K)
-      if (Ops[K].Kind == LogOpKind::Reg)
-        if (auto S = xmmSlot(DI->Inst.getOperand(Ops[K].MI).getReg()))
-          if (*S < 6)
-            WritesXmm[*S] = true;
-    for (MCPhysReg Def : Desc.implicit_defs())
-      if (auto S = xmmSlot(Def))
-        if (*S < 6)
-          WritesXmm[*S] = true;
+    for (unsigned K = 0; K < 13; ++K)
+      if (!(Kept >> K & 1) && readAfter(Vol[K]))
+        Mask &= ~(1u << K);
   }
-  if (Unknown) {
-    clobberVolatile();
-    return;
-  }
-  // The callee may also be reached through the CFG dispatch stub or a tail
-  // call; those are outside Rec and would be missed, so also treat a call
-  // target that is not the record start conservatively.
   (void)Callee;
-  static const MCRegister Vol[7] = {X86::RAX, X86::RCX, X86::RDX, X86::R8,
-                                    X86::R9, X86::R10, X86::R11};
-  static const unsigned VolIdx[7] = {0, 1, 2, 8, 9, 10, 11};
   for (unsigned K = 0; K < 7; ++K)
-    if (Writes[VolIdx[K]])
+    if (Mask >> K & 1)
       B.CreateStore(UndefValue::get(i64()), Gpr[Vol[K]]);
   for (unsigned K = 0; K < 6; ++K)
-    if (WritesXmm[K])
+    if (Mask >> (7 + K) & 1)
       B.CreateStore(UndefValue::get(iN(128)), Xmm[K]);
   // Flags are always dead across a call in the modeled semantics.
   clobberFlags();

@@ -34,6 +34,8 @@ public:
   OpKind opKind(const llvm::MCInst &MI, unsigned MIOpNo) const override;
   void regWrite(llvm::MCRegister Reg, llvm::Value *V) override;
   llvm::Value *memAddr(const llvm::MCInst &MI, unsigned MIOpNo) override;
+  llvm::Value *memRead(const llvm::MCInst &MI, unsigned MIOpNo,
+                       llvm::Type *Ty) override;
   llvm::Value *addrToPtr(llvm::Value *AddrI64) override;
   void emitOpaque(const llvm::MCInst &MI, llvm::StringRef Name) override;
 

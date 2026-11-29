@@ -185,10 +185,17 @@ static std::pair<CmpOperand, int64_t> switchLoc(const FuncRecord &F,
 
 /// The last instruction of a dispatch block (before its indirect jump) that
 /// loads through a scaled index, `mov[sxd] reg, [base + 4*idx]`, with the
-/// index register. That load reads the jump table.
+/// index register. That load reads the jump table. With `jmp reg` the
+/// scaled load that writes `reg` wins, so other loads scheduled between it
+/// and the jump (`movzx ecx, word [rbx + 0x24]`) are skipped; a relative
+/// table writes the entry elsewhere (`movsxd rcx, [rax + 4*rcx]; add rax,
+/// rcx; jmp rax`), and then the last scaled load is the table load.
 static std::optional<std::pair<size_t, unsigned>>
 tableLoadIndex(llvm::ArrayRef<Instr> Instrs, const BlockRec &BR,
-               const llvm::MCInstrInfo &MII) {
+               const llvm::MCInstrInfo &MII, const llvm::MCRegisterInfo &MRI) {
+  const llvm::MCInst &Jmp = Instrs[BR.InstrsEnd - 1].Inst;
+  const bool JmpReg = Jmp.getNumOperands() == 1 && Jmp.getOperand(0).isReg();
+  std::optional<std::pair<size_t, unsigned>> LastScaled;
   for (size_t N = BR.InstrsEnd - 1; N-- > BR.InstrsBegin;) {
     const llvm::MCInst &Inst = Instrs[N].Inst;
     const llvm::MCInstrDesc &Desc = MII.get(Inst.getOpcode());
@@ -200,12 +207,23 @@ tableLoadIndex(llvm::ArrayRef<Instr> Instrs, const BlockRec &BR,
     Mem += llvm::X86II::getOperandBias(Desc);
     const llvm::MCOperand &Scale = Inst.getOperand(Mem + llvm::X86::AddrScaleAmt);
     const llvm::MCOperand &Index = Inst.getOperand(Mem + llvm::X86::AddrIndexReg);
-    if (Scale.isImm() && (Scale.getImm() == 4 || Scale.getImm() == 8) &&
-        Index.isReg() && Index.getReg())
+    const bool Scaled = Scale.isImm() &&
+                        (Scale.getImm() == 4 || Scale.getImm() == 8) &&
+                        Index.isReg() && Index.getReg();
+    if (JmpReg) {
+      if (!Scaled)
+        continue;
+      if (Desc.hasDefOfPhysReg(Inst, Jmp.getOperand(0).getReg(), MRI))
+        return std::make_pair(N, unsigned(Index.getReg()));
+      if (!LastScaled)
+        LastScaled = std::make_pair(N, unsigned(Index.getReg()));
+      continue;
+    }
+    if (Scaled)
       return std::make_pair(N, unsigned(Index.getReg()));
     return std::nullopt;
   }
-  return std::nullopt;
+  return LastScaled;
 }
 
 /// True when an instruction in [Begin, End) writes Reg or an alias of it.
@@ -217,6 +235,26 @@ static bool clobbersBefore(llvm::ArrayRef<Instr> Instrs, size_t Begin,
     if (MII.get(Instrs[N].Inst.getOpcode())
             .hasDefOfPhysReg(Instrs[N].Inst, Reg, MRI))
       return true;
+  return false;
+}
+
+/// True when an instruction in [Begin, End) computes Reg from a value
+/// (`shr eax, 1`, `and eax, 3`) rather than loading it whole from memory.
+static bool reshapesBefore(llvm::ArrayRef<Instr> Instrs, size_t Begin,
+                           size_t End, unsigned Reg,
+                           const llvm::MCInstrInfo &MII,
+                           const llvm::MCRegisterInfo &MRI) {
+  for (size_t N = Begin; N < End; ++N) {
+    const llvm::MCInstrDesc &D = MII.get(Instrs[N].Inst.getOpcode());
+    if (!D.hasDefOfPhysReg(Instrs[N].Inst, Reg, MRI))
+      continue;
+    llvm::StringRef Name = MII.getName(Instrs[N].Inst.getOpcode());
+    bool Load = D.mayLoad() && (Name.starts_with("MOV") ||
+                                Name.starts_with("MOVZX") ||
+                                Name.starts_with("MOVSX"));
+    if (!Load)
+      return true;
+  }
   return false;
 }
 
@@ -511,6 +549,7 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
                                    "function already defined: %s",
                                    Name.c_str());
   ir::setFunctionVA(*Fn, F.Start.Value);
+  markCalleeFacts(*Fn, F.Start, Sig, P, Sigs);
   // Publish the recovered signature for the Unabi pass, the only consumer
   // of the source-level shape of a function.
   if (Sig) {
@@ -656,14 +695,19 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
   for (llvm::StringRef Fl : {"zf", "sf", "cf", "of", "pf"})
     LS.Flags[Fl] = LS.entryAlloca(LS.iN(1), Fl);
 
-  // Frame: [max rsp depth low .. sp0 .. args high].
+  // Frame: [max rsp depth low .. sp0 .. args high]. sp0 is 8 past a
+  // 16-byte boundary (the call pushed the return address), so with Low
+  // 8 past one too, a frame offset's alignment is its address's: code
+  // that tags a pointer's low bits, like `fmt::Arguments`, needs the
+  // objects carved from it to keep that alignment.
   int64_t MaxDelta = LS.Stack.FrameSize;
   for (auto &[VA, D2] : LS.Stack.Deltas)
     MaxDelta = std::max(MaxDelta, D2);
-  uint64_t Low = (uint64_t)std::max<int64_t>(MaxDelta, 0) + 8;
+  uint64_t Low = llvm::alignTo((uint64_t)std::max<int64_t>(MaxDelta, 0), 16) + 8;
   uint64_t High = (uint64_t)std::max<int64_t>(LS.Stack.ArgsSize, 0x28) + 0x100;
   LS.Frame = LS.entryAlloca(
       llvm::ArrayType::get(LS.iN(8), (unsigned)(Low + High)), "frame");
+  llvm::cast<llvm::AllocaInst>(LS.Frame)->setAlignment(llvm::Align(16));
   LS.Sp0 =
       LS.B.CreateInBoundsGEP(LS.iN(8), LS.Frame, {LS.ci(Low)}, "sp0");
   if (LS.Stack.DynVA) {
@@ -774,8 +818,9 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
     // moves), and a read at the end would dispatch on the wrong value.
     llvm::Value *SwitchEntry = nullptr;
     // When the block computes the index itself (a niche-enum decode such as
-    // `xor r8, rax; cmovs rax, r8`), the traced register is written before
-    // the table load and its entry value is stale. The index register of
+    // `xor r8, rax; cmovs rax, r8`, or `mov r8d, r12d; shr r8d, 6` deriving
+    // the table slot from the traced register), the traced register's entry
+    // value is not what the table load indexes by. The index register of
     // the table load, read right before that load, is what the hardware
     // dispatches on.
     size_t TableLoad = SIZE_MAX;
@@ -784,13 +829,30 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
         BR.SwitchIndex != UINT32_MAX) {
       auto [SLoc, SOff] = switchLoc(F, BR);
       SwitchEntry = LS.evalCmpOperand(SLoc, Start);
-      if (SOff == 0 && SLoc.Tag == CmpOperand::Kind::Reg)
-        if (auto Load = tableLoadIndex(Instrs, BR, *LS.MC.MII);
-            Load && clobbersBefore(Instrs, BR.InstrsBegin, Load->first,
-                                   SLoc.Reg, *LS.MC.MII, *LS.MC.MRI)) {
+      if (SOff == 0 && SLoc.Tag == CmpOperand::Kind::Reg) {
+        if (auto Load = tableLoadIndex(Instrs, BR, *LS.MC.MII, *LS.MC.MRI);
+            Load && (clobbersBefore(Instrs, BR.InstrsBegin, Load->first,
+                                    SLoc.Reg, *LS.MC.MII, *LS.MC.MRI) ||
+                     (rootRegOf(Load->second, *LS.MC.MRI) !=
+                          rootRegOf(SLoc.Reg, *LS.MC.MRI) &&
+                      clobbersBefore(Instrs, BR.InstrsBegin, Load->first,
+                                     Load->second, *LS.MC.MII, *LS.MC.MRI)))) {
           TableLoad = Load->first;
           TableIndex = Load->second;
         }
+      } else if (SOff == 0 && SLoc.Tag != CmpOperand::Kind::Reg) {
+        // A slot the block loads and reshapes (zlib's inflate: `mov eax,
+        // [hold]; shr eax, 1; and eax, 3; jmp [table + rax*8]`): the slot's
+        // entry value is not the slot index. A plain reload of the slot
+        // (rustc -O0 `mov rcx, [rsp + 0x38]`) keeps the switch on the slot,
+        // as the compiler's own IR has it.
+        if (auto Load = tableLoadIndex(Instrs, BR, *LS.MC.MII, *LS.MC.MRI);
+            Load && reshapesBefore(Instrs, BR.InstrsBegin, Load->first,
+                                   Load->second, *LS.MC.MII, *LS.MC.MRI)) {
+          TableLoad = Load->first;
+          TableIndex = Load->second;
+        }
+      }
     }
     // Windows targets lower IR `unreachable` to ud2 (TrapUnreachable), so a
     // ud2 right after a call is the `unreachable` behind a noreturn callee;
@@ -864,10 +926,18 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
           return std::move(E);
         }
       } else {
+        // A computed jump the analysis resolved to no jump table (`jmp
+        // [rip + k]` reading one fixed slot, `jmp rax` through a pointer
+        // loaded from a table of function addresses) leaves the function
+        // through whatever address it computes: an indirect tail call.
+        const bool ComputedJump = Last.Flow == FlowKind::IndirectBranch &&
+                                  BR.EndKind == BlockEnd::UnresolvedIndirect;
         if (Last.Flow == FlowKind::IndirectBranch &&
-            BR.EndKind != BlockEnd::TailCall)
+            BR.EndKind != BlockEnd::TailCall && !ComputedJump)
           LS.liftOpaque(Last);
-        if (BR.EndKind == BlockEnd::TailCall) {
+        if (ComputedJump) {
+          LS.emitIndirectTailCall(Last);
+        } else if (BR.EndKind == BlockEnd::TailCall) {
           // jmp to another function: direct target -> tail call,
           // computed -> indirect tail call.
           bool Done = false;
@@ -902,6 +972,7 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
     }
   }
   LS.tagProvenance();
+  LS.coverStringReads();
   // Exception regions from the EH tables: calls inside try ranges become
   // invokes with native LLVM pads (owner: EH slice). Runs before verify
   // so malformed pads fail the lift instead of escaping downstream.

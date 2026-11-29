@@ -65,8 +65,7 @@ bool LiftState::liftLea(const Instr &I) {
     Addr = B.CreatePtrToInt(globalPtr(Target), i64(), "la");
   } else if ((M.Base == llvm::X86::RSP || M.Base == llvm::X86::ESP) &&
              M.Index == llvm::X86::NoRegister) {
-    int64_t Off = Stack.rspOff(CurVa, M.Disp);
-    Addr = B.CreatePtrToInt(framePtrOff(Off), i64(), "la");
+    Addr = B.CreatePtrToInt(rspSlot(CurVa, M.Disp), i64(), "la");
   } else if ((M.Base == llvm::X86::RBP || M.Base == llvm::X86::EBP) &&
              M.Index == llvm::X86::NoRegister) {
     if (auto Off = Stack.rbpOff(M.Disp))
