@@ -1,13 +1,13 @@
 //===- Unoptimized.h - whole-binary -O0 evidence from machine code -*- C++ -*-===//
 //
 // rustc -O0 stores the arguments and values it describes in debug info to
-// stack slots nothing reads back (`<name>.dbg.spill`); optimized code has no
-// write-only stack slot. Per function that is weak evidence (an outgoing
-// stack argument looks the same), so the driver decides for the binary: when
-// most user functions have such a slot, the binary was built without
-// optimization, and every function it compiled itself is lifted as
-// unoptimized (`revenant.o0`). clang -O0 reloads its parameter homes, so the
-// rule is for rustc binaries.
+// stack slots nothing reads back (`<name>.dbg.spill`); optimized code has
+// few write-only stack slots. Per function that is weak evidence (an
+// outgoing stack argument looks the same), so the driver decides for the
+// binary: when at least a quarter of the user functions have such a slot,
+// the binary was built without optimization, and every function it
+// compiled itself is lifted as unoptimized (`revenant.o0`). clang -O0
+// reloads its parameter homes, so the rule is for rustc binaries.
 //
 //===----------------------------------------------------------------------===//
 #ifndef REVENANT_LIB_CAPI_UNOPTIMIZED_H
@@ -46,7 +46,7 @@ private:
 };
 
 /// The binary-level verdict over the user functions' evidence.
-bool mostlyWriteOnly(unsigned WriteOnly, unsigned Known);
+bool enoughWriteOnly(unsigned WriteOnly, unsigned Known);
 
 } // namespace revenant
 

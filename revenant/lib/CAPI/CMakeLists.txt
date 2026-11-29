@@ -3,12 +3,15 @@
 add_llvm_library(RevenantCAPI
   CAPI.cpp
   Detect.cpp
+  ImageModel.cpp
   Session.cpp
   PairReturns.cpp
+  SourceVectors.cpp
   Stages.cpp
   Unoptimized.cpp
 
   LINK_COMPONENTS
+  Analysis
   Core
   IRReader
   MC

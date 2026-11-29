@@ -18,7 +18,9 @@
 
 #include "revenant/Engine/Session.h"
 
+#include "ImageModel.h"
 #include "PairReturns.h"
+#include "SourceVectors.h"
 #include "Unoptimized.h"
 
 #include "revenant/Analysis/LibMatch.h"
@@ -64,12 +66,19 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/LineIterator.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/ValueSymbolTable.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Object/Archive.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/TargetParser/Triple.h"
 
 using namespace llvm;
@@ -398,6 +407,10 @@ recoverSignatures(Program &Prog, const Disasm &Dis, StringRef LibraryDBPath) {
     Out->IndirectArgs.emplace(At, N);
   for (const auto &[At, N] : A.CallsiteArgs)
     Out->CallsiteArgs.emplace(At, N);
+  for (const auto &[At, N] : A.CallsiteStackArgs)
+    Out->CallsiteStackArgs.emplace(At, N);
+  Out->ImportThunks = A.ImportThunks;
+  Out->ArgCopies = A.ArgCopies;
   return std::shared_ptr<const lift::Signatures>(std::move(Out));
 }
 
@@ -860,18 +873,29 @@ std::string finalStoragePipeline(bool Patterns) {
 /// Optimized functions get their intrinsics back (`revenant-refold`). The
 /// frame is split into one alloca per object (`revenant-frame-slots`) as
 /// rustc's IR keeps its aggregates: opendevin-o3 0.785 against 0.801 on
-/// pre-isel IR.
+/// pre-isel IR. The split leaves the stores of an outgoing argument area
+/// nobody reads; an optimized function loses them
+/// (`revenant-optimized-dse`, opendevin-o3 0.508 to 0.512).
 std::string rustcFinalStoragePipeline(bool Patterns) {
   return formatv("revenant-prune-eh,function(revenant-refold,revenant-copyruns,revenant-frame-slots,"
+                 "revenant-optimized-dse,"
                  "revenant-structure{0})",
                  Patterns ? ",revenant-patterns" : "")
       .str();
 }
 
 /// The storage the source emitters read: SSA-out locals, which become the
-/// C/C++/Rust variables, then the control-flow shape.
+/// C/C++/Rust variables, then the control-flow shape. Vector values go
+/// lane by lane first: the emitters spell a vector as one wide integer, and
+/// lane arithmetic on it would carry across lanes. C has no masked vector
+/// load/store/gather/scatter, so each becomes one guarded scalar access per
+/// lane, before `revenant-structure`: the guards are new blocks, and blocks
+/// inserted after it shift the block indices its region annotations record
+/// (miniz's loop latch then named a masked-load guard).
 std::string sourceStoragePipeline(bool Patterns) {
-  return formatv("function(revenant-ssaout,revenant-structure{0})",
+  return formatv("function(scalarize-masked-mem-intrin,"
+                 "scalarizer<load-store;variable-insert-extract>,"
+                 "dce,revenant-ssaout,revenant-structure{0})",
                  Patterns ? ",revenant-patterns" : "")
       .str();
 }
@@ -919,8 +943,15 @@ Expected<std::unique_ptr<Module>> restoreSnapshot(const ModuleSnapshot &S,
 /// The snapshot must outlive the worker.
 class FinalStorageWorker {
 public:
-  void start(const ModuleSnapshot &Snapshot, std::string Pipeline) {
+  /// `Deopt`, when set, runs first on the snapshot (with the Uncxx flavor
+  /// and user names): the snapshot then precedes the shared deopt passes.
+  void start(const ModuleSnapshot &Snapshot, std::string Pipeline,
+             std::string Deopt = "", CxxFlavor Flavor = CxxFlavor::Auto,
+             StringSet<> Users = {}) {
     Input = &Snapshot;
+    DeoptPipeline = std::move(Deopt);
+    DeoptFlavor = Flavor;
+    UserNames = std::move(Users);
     Thread = std::thread([this, Pipeline = std::move(Pipeline)] {
       auto Start = StageClock::now();
       run(Pipeline);
@@ -954,7 +985,23 @@ private:
       Err = toString(M.takeError());
       return;
     }
-    auto Rebuild = [&]() { return restoreSnapshot(*Input, Ctx); };
+    auto Restore = [&]() { return restoreSnapshot(*Input, Ctx); };
+    auto Rebuild = [&]() -> Expected<std::unique_ptr<Module>> {
+      auto R = Restore();
+      if (!R || DeoptPipeline.empty())
+        return R;
+      std::vector<StageReport> Repeated;
+      if (Error E = runPipelineText("ir-final", *R, DeoptPipeline, Repeated,
+                                    DeoptFlavor, &UserNames, "", Restore))
+        return std::move(E);
+      return R;
+    };
+    if (!DeoptPipeline.empty())
+      if (Error E = runPipelineText("ir-final", *M, DeoptPipeline, Reports,
+                                    DeoptFlavor, &UserNames, "", Restore)) {
+        Err = toString(std::move(E));
+        return;
+      }
     if (Error E = runPipelineText("ir-final", *M, Pipeline, Reports,
                                   CxxFlavor::Auto, nullptr, "", Rebuild)) {
       Err = toString(std::move(E));
@@ -964,6 +1011,9 @@ private:
   }
 
   const ModuleSnapshot *Input = nullptr;
+  std::string DeoptPipeline;
+  CxxFlavor DeoptFlavor = CxxFlavor::Auto;
+  StringSet<> UserNames;
   std::thread Thread;
   std::vector<StageReport> Reports;
   std::string Text;
@@ -998,13 +1048,48 @@ Expected<EmitResult> emitClangSource(Module &M, bool Cpp, bool UserBodiesOnly) {
                               Opts.UserBodiesOnly);
   EmitResult R;
   raw_string_ostream OS(R.Text);
+  // A library function the source links by its real symbol: the archive it
+  // was matched in (`libcpmt.lib`) may be one no header names, and a
+  // declaration whose C name differs from the symbol (a decorated C++ name,
+  // or a CRT name a header declares with another prototype) resolves to
+  // the symbol through the linker. cl, clang-cl and lld all honor
+  // /alternatename.
+  std::set<std::string> Archives;
+  for (const llvm::Function &F : M)
+    if (F.hasFnAttribute("revenant.link-lib"))
+      Archives.insert(
+          F.getFnAttribute("revenant.link-lib").getValueAsString().str());
+  // ucrt's header-inline stdio copies (`swprintf` in assert.obj) call the
+  // legacy `_swprintf` family, which only legacy_stdio_definitions.lib
+  // defines; MSVC links it whenever a header instantiates them.
+  if (llvm::any_of(Archives, [](const std::string &A) {
+        return StringRef(A).ends_with_insensitive("libucrt.lib");
+      }))
+    Archives.insert("legacy_stdio_definitions.lib");
+  for (const std::string &Archive : Archives)
+    OS << "#pragma comment(lib, \"" << Archive << "\")\n";
+  for (const llvm::Function &F : M)
+    if (F.hasFnAttribute("revenant.link-name") && !F.use_empty())
+      OS << "#pragma comment(linker, \"/alternatename:" << F.getName() << "="
+         << F.getFnAttribute("revenant.link-name").getValueAsString()
+         << "\")\n";
+  // A definition that stands for a decorated library symbol (an exportless
+  // DLL's C++ code under test): callers by that symbol resolve to it. One
+  // definition per symbol; a second mapping is a link error.
+  StringSet<> Exported;
+  for (const llvm::Function &F : M)
+    if (F.hasFnAttribute("revenant.export-name") && !F.isDeclaration() &&
+        Exported.insert(
+            F.getFnAttribute("revenant.export-name").getValueAsString()).second)
+      OS << "#pragma comment(linker, \"/alternatename:"
+         << F.getFnAttribute("revenant.export-name").getValueAsString() << "="
+         << F.getName() << "\")\n"
+         // Nothing names the definition itself: LTO would drop it.
+         << "#pragma comment(linker, \"/include:" << F.getName() << "\")\n";
   SmallVector<StringRef, 4> Inc = {"stdint.h", "stddef.h", "stdbool.h"};
-  // The emitter spells `llvm.x86.int 0x29`/`llvm.trap` as the MSVC
-  // intrinsics __fastfail/__debugbreak; those live in <intrin.h>, which
-  // only the MSVC ABI family has, so pull it in there (a bare prototype
-  // does not link: LNK2019). MinGW targets keep the plain three.
-  if (llvm::Triple(M.getTargetTriple()).isKnownWindowsMSVCEnvironment())
-    Inc.push_back("intrin.h");
+  // <intrin.h> (MSVC __fastfail/__debugbreak) comes in through
+  // requireInclude only when a body calls one: in C++ it also brings
+  // <stdlib.h>, whose prototypes clash with lifted library declarations.
   // The frontend asks for a header when it lowers an IR form to a library
   // call (e.g. `llvm.memset` -> `memset`, which needs <string.h>).
   clangx::printTranslationUnit(T->tu(), OS, Inc,
@@ -1040,8 +1125,11 @@ Expected<EmitResult> emitRustcSource(StringRef LlText) {
   SmallVector<StringRef, 4> Argv = {Rustc, Flag, "-"};
   std::optional<StringRef> Redirects[] = {StringRef(""), StringRef(OutPath),
                                           StringRef(ErrPath)};
+  // A large crate (OpenDevin's 280 MB module) takes the fork tens of
+  // minutes; 20 minutes stays under the semantic harness's own cap, which
+  // on Windows kills only this process and would orphan rustc.
   int Rc = sys::ExecuteAndWait(Rustc, Argv, /*Env=*/std::nullopt, Redirects,
-                               /*SecondsToWait=*/120);
+                               /*SecondsToWait=*/1200);
   std::string Src, Stderr;
   if (auto Buf = MemoryBuffer::getFile(OutPath); Buf && *Buf)
     Src = (*Buf)->getBuffer().str();
@@ -1060,6 +1148,170 @@ Expected<EmitResult> emitRustcSource(StringRef LlText) {
 
 } // namespace
 
+/// Symbols a static library exports, read from its archive symbol table;
+/// null when the archive cannot be read (the symbol is then assumed to
+/// link). A `static` CRT helper (`tzset_nolock`) has no entry.
+static const StringSet<> *archiveExports(StringRef Path) {
+  static std::mutex Lock;
+  static StringMap<std::unique_ptr<StringSet<>>> Cache;
+  std::lock_guard<std::mutex> Guard(Lock);
+  auto [It, New] = Cache.try_emplace(Path);
+  if (New) {
+    auto Buffer = MemoryBuffer::getFile(Path);
+    if (!Buffer)
+      return nullptr;
+    auto Archive = object::Archive::create((*Buffer)->getMemBufferRef());
+    if (!Archive) {
+      consumeError(Archive.takeError());
+      return nullptr;
+    }
+    auto Names = std::make_unique<StringSet<>>();
+    for (const object::Archive::Symbol &S : (*Archive)->symbols())
+      Names->insert(S.getName());
+    It->second = std::move(Names);
+  }
+  return It->second.get();
+}
+
+/// Functions whose address the lifted code takes: each `f_<name>` global
+/// (a function address the lift met as data, resolved to the function by
+/// name later). A funclet whose inlining spent its calls still has to be
+/// emitted when its address is taken: identical code folding makes one body
+/// both a cleanup funclet and a function a vtable names (backupD).
+static void addressTakenFunctions(const llvm::Module &M, DenseSet<uint64_t> &Out) {
+  for (const llvm::GlobalVariable &GV : M.globals())
+    if (GV.getName().starts_with("f_"))
+      if (auto VA = ir::getGlobalVA(GV))
+        Out.insert(*VA);
+}
+
+/// An MSVC EH funclet's symbol (`?dtor$23@?0??f@@...`, `?catch$3@...`):
+/// local to its parent's object.
+static bool isFuncletSymbol(StringRef Symbol) {
+  StringRef Rest = Symbol;
+  if (!Rest.consume_front("?"))
+    return false;
+  for (StringRef Kind : {"dtor$", "catch$", "fin$", "filt$", "unwind$"})
+    if (Rest.starts_with(Kind))
+      return true;
+  return false;
+}
+
+/// Public symbols of an MSVC linker map (`/MAP`) defined by the image's own
+/// objects, by VA. A row of "Publics by Value" reads `0001:000003c0  <name>
+/// 00000001800013c0 [f] [i] <lib:object>`; archive members spell their
+/// object as `lib:object`, so a bare object name is code linked directly.
+static std::map<uint64_t, std::string> ownMapSymbols(StringRef Path) {
+  std::map<uint64_t, std::string> Out;
+  auto Buf = MemoryBuffer::getFile(Path);
+  if (!Buf)
+    return Out;
+  bool InPublics = false;
+  SmallVector<StringRef, 8> Fields;
+  for (line_iterator It(**Buf, /*SkipBlanks=*/true); !It.is_at_end(); ++It) {
+    StringRef Line = *It;
+    if (Line.contains("Publics by Value")) {
+      InPublics = true;
+      continue;
+    }
+    if (!InPublics)
+      continue;
+    if (Line.trim().starts_with("entry point"))
+      break;
+    Fields.clear();
+    Line.split(Fields, ' ', -1, /*KeepEmpty=*/false);
+    if (Fields.size() < 4 || !Fields[0].contains(':'))
+      continue;
+    StringRef Object = Fields.back();
+    uint64_t VA = 0;
+    if (Object.contains(':') || Object.starts_with("<") ||
+        isFuncletSymbol(Fields[1]) || Fields[2].getAsInteger(16, VA) ||
+        VA == 0)
+      continue;
+    Out.try_emplace(VA, Fields[1].str());
+  }
+  return Out;
+}
+
+/// True when `Name` is its own C identifier and linker symbol.
+static bool isPlainIdentifier(StringRef Name) {
+  return !Name.empty() &&
+         llvm::all_of(Name, [](char Ch) { return isAlnum(Ch) || Ch == '_'; });
+}
+
+/// The C runtime's static archives: their names are the ones C headers
+/// declare.
+static bool isCrtArchive(StringRef Archive) {
+  return Archive.starts_with_insensitive("libucrt") ||
+         Archive.starts_with_insensitive("libvcruntime") ||
+         Archive.starts_with_insensitive("libcmt") ||
+         Archive.starts_with_insensitive("msvcrt") ||
+         Archive.starts_with_insensitive("ucrt") ||
+         Archive.starts_with_insensitive("vcruntime");
+}
+
+/// The C and C++ runtime's static archives.
+static bool isRuntimeArchive(StringRef Archive) {
+  return isCrtArchive(Archive) || Archive.starts_with_insensitive("libcpmt") ||
+         Archive.starts_with_insensitive("msvcprt") ||
+         Archive.starts_with_insensitive("libconcrt");
+}
+
+/// The library functions source can leave to the real library, with the
+/// symbol each links by: a plain C identifier is its own symbol; a C++
+/// function links by its MSVC decorated name (`?f@@YAXXZ`), which source
+/// maps to its C name through `/alternatename`. A stub whose symbol the
+/// matcher gave to several functions is not one: its masked bytes are the
+/// whole function (`jmp target`, `lea rax, [data]; ret`), so the symbol says
+/// nothing about what it reaches; those keep their lifted bodies. A larger
+/// function sharing its symbol keeps it.
+static std::map<Va, std::string>
+linkableLibraryNames(const FunctionClassification &C,
+                     const std::map<Va, FuncRecord> &Functions, bool Gnu) {
+  constexpr uint64_t StubBytes = 16;
+  auto plain = isPlainIdentifier;
+  std::map<Va, std::string> Symbols;
+  for (const auto &[Start, Name] : C.LibraryNames) {
+    if (plain(Name)) {
+      Symbols.emplace(Start, Name);
+      continue;
+    }
+    auto Decorated = C.LibrarySymbols.find(Start);
+    // `?dtor$26@...`, `?catch$3@...`: an EH funclet's symbol is local to
+    // its object and links from nowhere. A template instantiation
+    // (`?$basic_string@...`) is a COMDAT of whatever object used it: short
+    // ones match many unrelated records by their bytes, so they keep their
+    // lifted bodies too.
+    if (Decorated != C.LibrarySymbols.end() &&
+        StringRef(Decorated->second).starts_with("?") &&
+        !StringRef(Decorated->second).contains('$'))
+      Symbols.emplace(Start, Decorated->second);
+  }
+  StringMap<unsigned> Uses;
+  for (const auto &[Start, Symbol] : Symbols)
+    ++Uses[Symbol];
+  std::map<Va, std::string> Out;
+  for (const auto &[Start, Symbol] : Symbols) {
+    if (Uses[Symbol] > 1)
+      if (auto It = Functions.find(Start);
+          It == Functions.end() || It->second.End - Start <= StubBytes)
+        continue;
+    if (auto Archive = C.LibraryArchives.find(Start);
+        Archive != C.LibraryArchives.end()) {
+      // An archive of the other toolchain links into nothing this build
+      // has (libgcc's `__bid_truncddhf` named a stub of an MSVC image).
+      StringRef A(Archive->second);
+      if (Gnu ? A.ends_with_insensitive(".lib") : A.ends_with_insensitive(".a"))
+        continue;
+      if (const StringSet<> *Exports = archiveExports(Archive->second))
+        if (!Exports->contains(Symbol))
+          continue;
+    }
+    Out.emplace(Start, Symbol);
+  }
+  return Out;
+}
+
 Expected<Decompiled> Session::decompile(Va Start, Lang Out,
                                         const DecompileOpts &Opts) {
   return decompileAll({Start}, Out, Opts);
@@ -1074,6 +1326,123 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
   if (Todo.empty())
     for (const auto &KV : Prog.Functions)
       Todo.push_back(KV.first);
+  // Source for a chosen set must still link: every function it references
+  // that the C runtime does not provide by a plain C name (unclassified
+  // code reached through tables, C++ library helpers with mangled names,
+  // a CRT-shaped stub in a Rust image) comes along with its body.
+  std::optional<FunctionClassification> EarlyClassification;
+  if (Opts.Emit == EmitKind::Source && !Targets.empty()) {
+    auto C = classifyFunctions(Out, Opts.LibraryDBPath);
+    if (!C)
+      return C.takeError();
+    EarlyClassification = std::move(*C);
+    const std::map<Va, std::string> Linkable =
+        linkableLibraryNames(*EarlyClassification, Prog.Functions,
+                             Compiler.Producer == revenant::Compiler::MinGwGcc);
+    auto linksByName = [&](Va T) { return Linkable.count(T) != 0; };
+    // EH funclets (catch handlers, unwind cleanups) are reached through the
+    // function's EH table, not through an instruction.
+    std::vector<FunctionEH> EHFunctions = decodeEHTables(pe());
+    std::multimap<Va, const FunctionEH *> EHOf;
+    for (const FunctionEH &EH : EHFunctions)
+      EHOf.emplace(EH.Function, &EH);
+    std::set<Va> Seen(Todo.begin(), Todo.end());
+    std::vector<Va> Work(Todo.begin(), Todo.end());
+    // Relocated pointer slots: a run of them that code addresses (a vtable
+    // after `lea rax, [vtable]`) names functions the data image will point
+    // at, so their bodies come along (an empty virtual method no
+    // instruction calls directly).
+    std::set<Va> PointerSlots;
+    if (pe().Img)
+      PointerSlots.insert(pe().Img->PointerSlots.begin(),
+                          pe().Img->PointerSlots.end());
+    std::set<Va> TablesSeen;
+    // A function named by a relocated slot in writable data is program
+    // state the recompiled code may call through: a Rust `Lazy` keeps its
+    // initializer in a `Cell<Option<fn()>>` inside the static, at an offset
+    // no instruction addresses. Left out, the slot keeps the original VA
+    // and the call lands mid-instruction in the recompiled image. Startup
+    // and library code stays with the runtime (the CRT's `.CRT$XI` tables
+    // are read-only anyway).
+    for (Va Slot : PointerSlots) {
+      const Section *S = pe().Img->sectionOf(Slot);
+      if (!S || !S->Flags.Write || S->Flags.Execute)
+        continue;
+      auto V = pe().Img->readU64(Slot);
+      if (!V || EarlyClassification->Startup.count(Va(*V)) ||
+          EarlyClassification->LibraryStarts.count(Va(*V)) ||
+          !Prog.Functions.count(Va(*V)) || linksByName(Va(*V)) ||
+          !Seen.insert(Va(*V)).second)
+        continue;
+      Todo.push_back(Va(*V));
+      Work.push_back(Va(*V));
+    }
+    while (!Work.empty()) {
+      Va At = Work.back();
+      Work.pop_back();
+      auto FOrErr = materialize(At);
+      if (!FOrErr) {
+        consumeError(FOrErr.takeError());
+        continue;
+      }
+      auto visit = [&](Va T) {
+        if (!Prog.Functions.count(T) || linksByName(T) || !Seen.insert(T).second)
+          return;
+        Todo.push_back(T);
+        Work.push_back(T);
+      };
+      auto visitTable = [&](Va T) {
+        if (!PointerSlots.count(T) || !TablesSeen.insert(T).second)
+          return;
+        // The table ends at the first slot that names no function (the next
+        // vtable's RTTI locator, a data pointer).
+        for (Va Slot = T; PointerSlots.count(Slot); Slot = Slot.wrappingAdd(8)) {
+          auto V = pe().Img->readU64(Slot);
+          if (!V || !Prog.Functions.count(Va(*V)))
+            break;
+          visit(Va(*V));
+        }
+      };
+      for (const revenant::Instr &I : FOrErr->Instrs) {
+        if (I.HasTarget)
+          visit(I.Target);
+        if (I.HasMemTarget) {
+          visit(I.MemTarget);
+          visitTable(I.MemTarget);
+          // A thrown object's ThrowInfo names its destructor and copy
+          // constructors by RVA only.
+          if (!Prog.Functions.count(I.MemTarget) && pe().Img)
+            for (const RvaField &F : decodeThrowInfo(*pe().Img,
+                                                      I.MemTarget.Value))
+              if (F.Code) {
+                // The patch names the function, so the module needs it even
+                // when it links by symbol (no body scan then).
+                Va T(F.Target);
+                if (Prog.Functions.count(T) && linksByName(T) &&
+                    Seen.insert(T).second)
+                  Todo.push_back(T);
+                visit(T);
+              }
+        }
+        for (unsigned K = 0; K < I.Inst.getNumOperands(); ++K)
+          if (I.Inst.getOperand(K).isImm() && I.Inst.getOperand(K).getImm() > 0)
+            visit(Va(static_cast<uint64_t>(I.Inst.getOperand(K).getImm())));
+      }
+      // A block that runs into another function's range tail-calls it with
+      // no branch instruction (ring's perlasm prologue saves rdi/rsi, then
+      // `.pdata` opens the body at `$L$SEH_begin`).
+      for (const BasicBlock &B : FOrErr->Blocks)
+        for (const Edge &E : B.Edges)
+          if (E.Kind == EdgeKind::TailCall)
+            visit(E.To);
+      for (auto [It, End] = EHOf.equal_range(At); It != End; ++It) {
+        for (const EHHandler &H : It->second->Handlers)
+          visit(H.Address);
+        for (const EHCleanup &C : It->second->Cleanups)
+          visit(C.Address);
+      }
+    }
+  }
 
   // ---- asm -----------------------------------------------------------
   // The listing feeds the asm emit and the artifact. The formatting reuses
@@ -1093,7 +1462,13 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
   // rustc binaries: callees whose callers read rdx after the call, the
   // second word of a scalar-pair return (see PairReturns.h).
   PairReturnScanner PairScanner;
+  PairScanner.setImports(Prog.Externs.get());
   DenseSet<uint64_t> PairReturns;
+  DenseSet<uint64_t> IndirectPairSites;
+  SmallVector<std::pair<uint64_t, uint64_t>, 64> RdxFlows, IndirectRdxFlows;
+  // rustc binaries: every direct call target, so the pair forwarding below
+  // keeps to functions only a pointer reaches.
+  DenseSet<uint64_t> DirectCallees;
   for (Va T : Todo) {
     auto FOrErr = materialize(T);
     if (!FOrErr) {
@@ -1112,7 +1487,11 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     }
     if (RustcBinary) {
       SlotEvidence[T.Value] = SlotScanner.scan(FOrErr->Instrs);
-      PairScanner.scan(*FOrErr, PairReturns);
+      PairScanner.scan(*FOrErr, PairReturns, /*ReturnsPair=*/false, &RdxFlows,
+                       &IndirectPairSites, &IndirectRdxFlows);
+      for (const revenant::Instr &I : FOrErr->Instrs)
+        if (I.Flow == FlowKind::Call && I.HasTarget)
+          DirectCallees.insert(I.Target.Value);
     }
     Ready.push_back(T);
     InstrCount += FOrErr->Instrs.size();
@@ -1122,6 +1501,10 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
             {static_cast<uint32_t>(R.LineVas.size() + 1), {I.Addr}});
   }
   Todo = std::move(Ready);
+  // Which lifted functions the pair fixpoint below may scan.
+  DenseSet<uint64_t> Lifted;
+  for (Va T : Todo)
+    Lifted.insert(T.Value);
   reportArtifactTiming("asm-disasm", AsmDisasmMicros);
   record(
       R.Stages, "asm", "ok",
@@ -1132,7 +1515,8 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
 
   // Each stage below runs only when a later artifact was asked for: `break`
   // leaves the block once the requested emit kind is produced.
-  std::string RawText, CleanText, FinalText;
+  // SourceIrText: the module the source emitter reads (artifacts only).
+  std::string RawText, CleanText, FinalText, SourceIrText;
   // The worker reads the snapshot, so it is declared after it: on an early
   // return the worker joins before the snapshot is freed.
   ModuleSnapshot FinalInput;
@@ -1149,22 +1533,140 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         return Recovered.takeError();
       Sigs = std::move(*Recovered);
     }
-    // Callers read rdx after these calls: the callee returns a pair. The
-    // recovered signatures are shared, so a changed set is a new copy.
+    // Callers read rdx after these calls: the callee returns a pair. rdx
+    // that reaches a callee taking it (its second argument) is read too;
+    // a pair-returning function that returns a callee's rdx unchanged
+    // makes that callee a pair (`io::Result<usize>` forwarded from the
+    // handle write up through the stdout writer).
+    // Address-taken functions that set rdx before every `ret`, and callees
+    // a caller reads rdx right after: their pair evidence outweighs a float
+    // guess from xmm0 traffic. slint's `ModelRc::model_tracker` forwards a
+    // `&dyn` pair and its caller calls through the vtable in rdx; returned
+    // as a double, the call through undef was UB and the caller's body was
+    // deleted.
+    DenseSet<uint64_t> RdxSetters;
+    const DenseSet<uint64_t> RdxReaders = PairReturns;
+    if (RustcBinary) {
+      auto takesRdx = [&](uint64_t VA) {
+        const lift::Signature *S = Sigs->of(Va(VA));
+        return S && llvm::any_of(S->Params, [](const lift::Param &P) {
+                 return !P.Loc.IsStack && P.Loc.Reg == llvm::X86::RDX;
+               });
+      };
+      // An indirect call whose rdx reaches a callee taking rdx (`take_box`
+      // through the vtable, its `&dyn Any` handed to the thrower).
+      for (auto [Site, Consumer] : IndirectRdxFlows)
+        if (takesRdx(Consumer))
+          IndirectPairSites.insert(Site);
+      // A function only a vtable reaches has no direct caller to read its
+      // rdx: one that sets rdx right before each `ret` returns a pair
+      // (`PanicPayload::get` hands back `&dyn Any`; the hook reads it
+      // through `call [vtable + 0x28]`). One that ends each path in a call
+      // and returns its rax:rdx untouched returns a pair once those
+      // callees do (`clone_waker` ends in `call raw_waker; ret`; returned
+      // as one word, the cloned waker lost its data pointer).
+      DenseMap<uint64_t, SmallVector<uint64_t, 2>> Forwards;
+      DenseMap<uint64_t, SmallVector<uint64_t, 2>> ForwardedBy;
+      if (pe().Img && !IndirectPairSites.empty()) {
+        DenseSet<uint64_t> AddressTaken;
+        for (Va Slot : pe().Img->PointerSlots)
+          if (auto Target = pe().Img->readU64(Slot))
+            AddressTaken.insert(*Target);
+        for (Va T : Todo) {
+          if (!AddressTaken.count(T.Value) || PairReturns.count(T.Value))
+            continue;
+          auto FOrErr = materialize(T);
+          if (!FOrErr) {
+            consumeError(FOrErr.takeError());
+            continue;
+          }
+          if (PairScanner.setsRdxAtReturns(*FOrErr)) {
+            PairReturns.insert(T.Value);
+            RdxSetters.insert(T.Value);
+            continue;
+          }
+          // A direct caller already says whether rdx is read; a C export
+          // (`sqlite3_bind_text64` ends in `call bindText; ret`) returns int.
+          SmallVector<uint64_t, 2> Callees;
+          if (DirectCallees.count(T.Value) ||
+              !PairScanner.forwardsAtReturns(*FOrErr, Callees))
+            continue;
+          for (uint64_t Callee : Callees)
+            ForwardedBy[Callee].push_back(T.Value);
+          Forwards[T.Value] = std::move(Callees);
+        }
+      }
+      SmallVector<uint64_t, 32> Work(PairReturns.begin(), PairReturns.end());
+      DenseSet<uint64_t> Scanned;
+      size_t FlowsSeen = 0;
+      while (true) {
+        for (; FlowsSeen < RdxFlows.size(); ++FlowsSeen) {
+          auto [Producer, Consumer] = RdxFlows[FlowsSeen];
+          if (takesRdx(Consumer) && PairReturns.insert(Producer).second)
+            Work.push_back(Producer);
+        }
+        if (Work.empty())
+          break;
+        uint64_t VA = Work.pop_back_val();
+        if (auto It = ForwardedBy.find(VA); It != ForwardedBy.end())
+          for (uint64_t Fwd : It->second)
+            if (!PairReturns.count(Fwd) &&
+                llvm::all_of(Forwards[Fwd], [&](uint64_t Callee) {
+                  return PairReturns.count(Callee);
+                })) {
+              PairReturns.insert(Fwd);
+              RdxSetters.insert(Fwd);
+              Work.push_back(Fwd);
+            }
+        if (!Lifted.count(VA) || !Scanned.insert(VA).second)
+          continue;
+        auto FOrErr = materialize(Va(VA));
+        if (!FOrErr) {
+          consumeError(FOrErr.takeError());
+          continue;
+        }
+        // A pair-returning function hands its caller rdx: an indirect call
+        // whose rdx reaches its `ret` returns a pair too (`Waker::clone`
+        // returns what `call [vtable]` left in rax:rdx).
+        DenseSet<uint64_t> Found;
+        PairScanner.scan(*FOrErr, Found, /*ReturnsPair=*/true, &RdxFlows,
+                         &IndirectPairSites);
+        for (uint64_t Callee : Found)
+          if (PairReturns.insert(Callee).second)
+            Work.push_back(Callee);
+      }
+    }
+    // The recovered signatures are shared, so a changed set is a new copy.
     std::shared_ptr<lift::Signatures> Paired;
     for (uint64_t VA : PairReturns) {
       auto It = Sigs->Funcs.find(Va(VA));
       if (It == Sigs->Funcs.end() || It->second.NoReturn ||
-          (It->second.Ret && (It->second.Ret->Float || It->second.Ret->Pair)))
+          (It->second.Ret && (It->second.Ret->Pair ||
+                              (It->second.Ret->Float && !RdxSetters.count(VA) &&
+                               !RdxReaders.count(VA)))))
         continue;
       if (!Paired)
         Paired = std::make_shared<lift::Signatures>(*Sigs);
       Paired->Funcs[Va(VA)].Ret = lift::RetLoc{false, 64, true};
     }
+    if (!IndirectPairSites.empty()) {
+      if (!Paired)
+        Paired = std::make_shared<lift::Signatures>(*Sigs);
+      for (uint64_t VA : IndirectPairSites)
+        Paired->IndirectPairCalls.insert(Va(VA));
+    }
     if (Paired)
       Sigs = std::move(Paired);
+    // Once per session: which volatile registers each call may change.
+    if (Sigs->CallClobbers.empty()) {
+      auto Clobbers = std::make_shared<lift::Signatures>(*Sigs);
+      lift::computeCallClobbers(Prog, *Dis, *Clobbers);
+      Sigs = std::move(Clobbers);
+    }
     auto ClassificationOrErr =
-        classifyFunctions(Out, Opts.LibraryDBPath);
+        EarlyClassification
+            ? Expected<FunctionClassification>(std::move(*EarlyClassification))
+            : classifyFunctions(Out, Opts.LibraryDBPath);
     if (!ClassificationOrErr)
       return ClassificationOrErr.takeError();
     FunctionClassification Classification =
@@ -1179,7 +1681,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
           ++Known;
           WriteOnly += E == StackSlots::WriteOnly;
         }
-      UnoptimizedBinary = mostlyWriteOnly(WriteOnly, Known);
+      UnoptimizedBinary = enoughWriteOnly(WriteOnly, Known);
     }
     auto MarkUnoptimized = [&](llvm::Function &F, Va T) {
       if (UnoptimizedBinary && !Classification.LibraryNames.count(T))
@@ -1203,7 +1705,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     // the C/C++ emitter applies the hosted argc/argv signature; Rust output
     // has no hosted entry, and a DLL's traced entry is DllMain, not main.
     if (Classification.UserEntry && (Out == Lang::C || Out == Lang::Cpp) &&
-        pe().Exports.empty()) {
+        !pe().IsDll && pe().Exports.empty()) {
       auto It = Prog.Functions.find(*Classification.UserEntry);
       if (It != Prog.Functions.end() &&
           It->second.Name.rfind("sub_", 0) == 0)
@@ -1311,8 +1813,113 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
       }
       return L->Fn;
     };
+    // A constant code address: an integer, or `ptrtoint` of a function
+    // (plus a constant byte offset) once the lifter names the target.
+    auto codeAddress = [](const llvm::Value *V) -> std::optional<uint64_t> {
+      if (auto *CI = dyn_cast<llvm::ConstantInt>(V))
+        return CI->getZExtValue();
+      auto *CE = dyn_cast<llvm::ConstantExpr>(V);
+      if (!CE || CE->getOpcode() != llvm::Instruction::PtrToInt)
+        return std::nullopt;
+      const llvm::Value *Base = CE->getOperand(0);
+      APInt Offset(64, 0);
+      if (auto *GEP = dyn_cast<llvm::GEPOperator>(Base)) {
+        if (!GEP->accumulateConstantOffset(
+                llvm::DataLayout(""), Offset))
+          return std::nullopt;
+        Base = GEP->getPointerOperand();
+      }
+      const llvm::Value *Stripped = Base->stripPointerCasts();
+      std::optional<uint64_t> BaseVA;
+      // The lifter materializes an address inside code as a data global
+      // over the code bytes (`@g_<va>`) as often as a function.
+      if (auto *F = dyn_cast<llvm::Function>(Stripped))
+        BaseVA = ir::getFunctionVA(*F);
+      else if (auto *GV = dyn_cast<llvm::GlobalVariable>(Stripped))
+        BaseVA = ir::getGlobalVA(*GV);
+      if (!BaseVA)
+        return std::nullopt;
+      return *BaseVA + Offset.getSExtValue();
+    };
+    // Bytes between a function's entry stack pointer and its establisher
+    // frame, from the x64 UNWIND_INFO of its .pdata entry: with a frame
+    // register, the allocations done before the frame register is set;
+    // otherwise every prologue allocation. 0 when the entry is unknown.
+    auto establisherBelowEntry = [this](Va Function) -> uint64_t {
+      const PeFile &PE = pe();
+      if (!PE.Img)
+        return 0;
+      for (const RuntimeFunction &RF : PE.Pdata) {
+        if (RF.Begin != Function || RF.ChainedTo)
+          continue;
+        auto Head = PE.Img->read(RF.Unwind, 4);
+        if (!Head)
+          return 0;
+        unsigned Count = (*Head)[2];
+        bool HasFrame = ((*Head)[3] & 0xF) != 0;
+        auto Codes = PE.Img->read(RF.Unwind.wrappingAdd(4), Count * 2);
+        if (!Codes)
+          return 0;
+        auto slot = [&](unsigned I) {
+          return static_cast<uint32_t>((*Codes)[I * 2]) |
+                 static_cast<uint32_t>((*Codes)[I * 2 + 1]) << 8;
+        };
+        std::optional<unsigned> SetFpAt;
+        SmallVector<std::pair<unsigned, uint64_t>, 8> Allocs;
+        for (unsigned I = 0; I < Count;) {
+          unsigned At = (*Codes)[I * 2];
+          unsigned Op = (*Codes)[I * 2 + 1] & 0xF;
+          unsigned Info = (*Codes)[I * 2 + 1] >> 4;
+          switch (Op) {
+          case 0: // UWOP_PUSH_NONVOL
+            Allocs.push_back({At, 8});
+            I += 1;
+            break;
+          case 1: // UWOP_ALLOC_LARGE
+            if (Info == 0 && I + 1 < Count) {
+              Allocs.push_back({At, uint64_t(slot(I + 1)) * 8});
+              I += 2;
+            } else if (I + 2 < Count) {
+              Allocs.push_back({At, uint64_t(slot(I + 1)) |
+                                        uint64_t(slot(I + 2)) << 16});
+              I += 3;
+            } else {
+              return 0;
+            }
+            break;
+          case 2: // UWOP_ALLOC_SMALL
+            Allocs.push_back({At, uint64_t(Info) * 8 + 8});
+            I += 1;
+            break;
+          case 3: // UWOP_SET_FPREG
+            SetFpAt = At;
+            I += 1;
+            break;
+          case 4: case 8: // SAVE_NONVOL, SAVE_XMM128
+          case 6:         // EPILOG (v2)
+            I += 2;
+            break;
+          case 5: case 9: // SAVE_NONVOL_FAR, SAVE_XMM128_FAR
+            I += 3;
+            break;
+          case 10: // UWOP_PUSH_MACHFRAME
+            Allocs.push_back({At, Info ? 48u : 40u});
+            I += 1;
+            break;
+          default:
+            return 0;
+          }
+        }
+        uint64_t Below = 0;
+        for (auto [At, Size] : Allocs)
+          if (!HasFrame || !SetFpAt || At <= *SetFpAt)
+            Below += Size;
+        return Below;
+      }
+      return 0;
+    };
     // MSVC catch funclets return their continuation VA in rax.
-    auto continuationVA = [](const llvm::Function &F)
+    auto continuationVA = [&codeAddress](const llvm::Function &F)
         -> std::optional<uint64_t> {
       const llvm::AllocaInst *Rax = nullptr;
       for (const llvm::Instruction &I : F.getEntryBlock())
@@ -1323,17 +1930,25 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         }
       if (!Rax)
         return std::nullopt;
+      // The value rax holds at the return: the last store to it in each
+      // returning block. Earlier stores are scratch (fmt's catch loads a
+      // string's address into rax before the call that formats it).
       std::optional<uint64_t> Result;
-      for (const llvm::BasicBlock &BB : F)
+      for (const llvm::BasicBlock &BB : F) {
+        if (!isa<llvm::ReturnInst>(BB.getTerminator()))
+          continue;
+        const llvm::StoreInst *Last = nullptr;
         for (const llvm::Instruction &I : BB)
           if (auto *Store = dyn_cast<llvm::StoreInst>(&I);
               Store && Store->getPointerOperand()->stripPointerCasts() == Rax)
-            if (auto *V = dyn_cast<llvm::ConstantInt>(Store->getValueOperand())) {
-              uint64_t VA = V->getZExtValue();
-              if (Result && *Result != VA)
-                return std::nullopt;
-              Result = VA;
-            }
+            Last = Store;
+        if (!Last)
+          return std::nullopt;
+        auto VA = codeAddress(Last->getValueOperand());
+        if (!VA || (Result && *Result != *VA))
+          return std::nullopt;
+        Result = VA;
+      }
       return Result;
     };
     // `AfterParent` runs after each parent that has handler blocks.
@@ -1422,25 +2037,85 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               ContinueVA.reset();
             if (!Pad->getMetadata("revenant.catchtype"))
               ContinueVA.reset();
+            // Under CET (`-fcf-protection`) the continuation is an indirect
+            // branch target and starts with `endbr64`, which lifts to no
+            // instruction: the continuation is the instruction after it.
+            if (ContinueVA && pe().Img)
+              if (auto Bytes = pe().Img->read(Va(*ContinueVA), 4);
+                  Bytes && Bytes->size() == 4 && (*Bytes)[0] == 0xF3 &&
+                  (*Bytes)[1] == 0x0F && (*Bytes)[2] == 0x1E &&
+                  (*Bytes)[3] == 0xFA)
+                *ContinueVA += 4;
             if (ContinueVA)
               if (auto *CatchRet = dyn_cast<llvm::CatchReturnInst>(Ret)) {
                 std::string Name = "bb_" + utohexstr(*ContinueVA, true);
+                llvm::BasicBlock *Target = nullptr;
                 for (llvm::BasicBlock &Next : Parent)
                   if (Next.getName() == Name) {
-                    llvm::BasicBlock *Old = CatchRet->getSuccessor();
-                    for (llvm::PHINode &Phi : Old->phis())
-                      Phi.removeIncomingValue(CatchRet->getParent(), false);
-                    for (llvm::PHINode &Phi : Next.phis())
-                      if (Phi.getBasicBlockIndex(CatchRet->getParent()) < 0)
-                        Phi.addIncoming(llvm::UndefValue::get(Phi.getType()),
-                                        CatchRet->getParent());
-                    CatchRet->setSuccessor(&Next);
+                    Target = &Next;
                     break;
                   }
+                // The continuation can sit inside a block: a catch that
+                // returns to the tail shared with the normal path (the
+                // load of the result and the epilogue). Split it out.
+                if (!Target)
+                  for (llvm::BasicBlock &Next : Parent) {
+                    if (Next.isEHPad())
+                      continue;
+                    llvm::Instruction *At = nullptr;
+                    for (llvm::Instruction &I : Next)
+                      if (!isa<llvm::PHINode>(&I) &&
+                          ir::getInstructionVA(I) == *ContinueVA) {
+                        At = &I;
+                        break;
+                      }
+                    if (!At || At == &*Next.getFirstNonPHIIt())
+                      continue;
+                    Target = Next.splitBasicBlock(At->getIterator(), Name);
+                    break;
+                  }
+                if (Target) {
+                  llvm::BasicBlock &Next = *Target;
+                  llvm::BasicBlock *Old = CatchRet->getSuccessor();
+                  for (llvm::PHINode &Phi : Old->phis())
+                    Phi.removeIncomingValue(CatchRet->getParent(), false);
+                  for (llvm::PHINode &Phi : Next.phis())
+                    if (Phi.getBasicBlockIndex(CatchRet->getParent()) < 0)
+                      Phi.addIncoming(llvm::UndefValue::get(Phi.getType()),
+                                      CatchRet->getParent());
+                  CatchRet->setSuccessor(&Next);
+                }
               }
+            // x64 funclets receive the parent's establisher frame in rdx:
+            // the stack pointer once the prologue's allocations up to the
+            // frame-pointer setup are done, not the entry stack pointer.
             llvm::IRBuilder<> Builder(Ret);
+            int64_t EstablisherOff = 0;
+            if (ParentVA)
+              EstablisherOff = -int64_t(establisherBelowEntry(Va(*ParentVA)));
             llvm::Value *FrameArg = Builder.CreatePtrToInt(
                 ParentStack, Funclet->getArg(0)->getType());
+            if (EstablisherOff)
+              FrameArg = Builder.CreateAdd(
+                  FrameArg,
+                  llvm::ConstantInt::getSigned(FrameArg->getType(),
+                                               EstablisherOff));
+            // A reference catch: the catchpad's object operand is the
+            // parent frame slot the funclet reads the caught object's
+            // address from, as in a compiler's own catchpad.
+            if (auto *CPad = dyn_cast<llvm::CatchPadInst>(Pad);
+                CPad && CPad->arg_size() == 3)
+              if (llvm::MDNode *Obj = Pad->getMetadata("revenant.catchobj"))
+                if (auto *Disp = llvm::mdconst::dyn_extract<llvm::ConstantInt>(
+                        Obj->getOperand(0))) {
+                  llvm::IRBuilder<> AtEntry(
+                      cast<llvm::Instruction>(ParentStack)->getNextNode());
+                  CPad->setArgOperand(
+                      2, AtEntry.CreateGEP(AtEntry.getInt8Ty(), ParentStack,
+                                           AtEntry.getInt64(EstablisherOff +
+                                                            Disp->getSExtValue()),
+                                           "catch.obj"));
+                }
             SmallVector<llvm::Value *, 1> BundleInputs{Pad};
             SmallVector<OperandBundleDef, 1> Bundles{
                 OperandBundleDef("funclet", BundleInputs)};
@@ -1453,15 +2128,73 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               return createStringError(inconvertibleErrorCode(),
                                        "failed to inline EH funclet into %s",
                                        Parent.getName().str().c_str());
+            // The funclet's register slots become values, so its frame
+            // accesses (`rbp = rdx + k`, from the establisher) show up as
+            // integer arithmetic on the establisher. Each address it forms
+            // becomes an offset of the parent's stack pointer: the frame
+            // split then assigns it to the parent's slot, where an integer
+            // address would be an escape of the whole frame.
+            SmallVector<llvm::AllocaInst *, 32> Registers;
+            for (llvm::AllocaInst *A : IFI.StaticAllocas)
+              if (!A->getAllocatedType()->isArrayTy() &&
+                  llvm::isAllocaPromotable(A))
+                Registers.push_back(A);
+            if (!Registers.empty()) {
+              llvm::DominatorTree DT(Parent);
+              llvm::PromoteMemToReg(Registers, DT);
+            }
+            // An address used as an integer (a call argument the ABI pass
+            // types later) becomes the ptrtoint of that parent offset.
+            std::function<void(llvm::Value *, int64_t)> Rebase =
+                [&](llvm::Value *V, int64_t Off) {
+                  for (llvm::Use &U : make_early_inc_range(V->uses())) {
+                    auto *UI = dyn_cast<llvm::Instruction>(U.getUser());
+                    if (!UI)
+                      continue;
+                    if (auto *BO = dyn_cast<llvm::BinaryOperator>(UI)) {
+                      auto *C = dyn_cast<llvm::ConstantInt>(BO->getOperand(1));
+                      if (C && BO->getOperand(0) == V &&
+                          BO->getOpcode() == llvm::Instruction::Add) {
+                        Rebase(BO, Off + C->getSExtValue());
+                        continue;
+                      }
+                      if (C && BO->getOperand(0) == V &&
+                          BO->getOpcode() == llvm::Instruction::Sub) {
+                        Rebase(BO, Off - C->getSExtValue());
+                        continue;
+                      }
+                    }
+                    // The establisher value itself stays: it is what the
+                    // funclet received.
+                    if (isa<llvm::PHINode>(UI) ||
+                        (V == FrameArg && !isa<llvm::IntToPtrInst>(UI)))
+                      continue;
+                    llvm::IRBuilder<> At(UI);
+                    llvm::Value *G = At.CreateConstGEP1_64(
+                        At.getInt8Ty(), ParentStack, Off, "establisher");
+                    if (auto *I2P = dyn_cast<llvm::IntToPtrInst>(UI)) {
+                      I2P->replaceAllUsesWith(G);
+                      I2P->eraseFromParent();
+                      continue;
+                    }
+                    U.set(At.CreatePtrToInt(G, V->getType()));
+                  }
+                };
+            Rebase(FrameArg, EstablisherOff);
           }
           if (AfterParent && !HandlerBlocks.empty())
             AfterParent(Parent);
         }
       }
-      if (EraseUnused)
-        for (auto &Entry : Funclets)
-          if (Entry.second->use_empty())
+      if (EraseUnused) {
+        DenseSet<uint64_t> Taken;
+        addressTakenFunctions(Mod, Taken);
+        for (auto &Entry : Funclets) {
+          auto VA = ir::getFunctionVA(*Entry.second);
+          if (Entry.second->use_empty() && !(VA && Taken.contains(*VA)))
             Entry.second->eraseFromParent();
+        }
+      }
       return Error::success();
     };
     // Parallel lift+clean. Whole-program decisions (signatures,
@@ -2022,10 +2755,14 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         // use survives once, from its home shard; the other copies become
         // declarations that the merge folds onto it.
         if (Why.empty() && !FuncletAddresses.empty()) {
+          DenseSet<uint64_t> Taken;
+          for (ShardState &St : State)
+            if (St.Mod)
+              addressTakenFunctions(*St.Mod, Taken);
           for (uint64_t Address : FuncletOrder) {
             std::string Name =
                 lift::definitionName(Prog.Functions.at(Va(Address)));
-            bool Used = false;
+            bool Used = Taken.contains(Address);
             for (ShardState &St : State)
               if (St.Mod)
                 if (llvm::Function *F = St.Mod->getFunction(Name))
@@ -2738,19 +3475,32 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     const std::string FinalStorage = RustcBinary
                                          ? rustcFinalStoragePipeline(Opts.Patterns)
                                          : finalStoragePipeline(Opts.Patterns);
-    const std::string Deopt = deoptPipeline(Out == Lang::Cpp);
+    // Uncxx helpers (`revenant.cxx.*`) name a member call and drop the
+    // layout facts needed to spell it, so source cannot compile them. The
+    // C++ source runs the deopt passes without Uncxx; the ir-final artifact
+    // keeps it and runs its own deopt on a pre-deopt snapshot in the worker.
+    const bool SplitUncxx = Out == Lang::Cpp && Opts.Emit != EmitKind::IrFinal;
+    const std::string FinalDeopt = deoptPipeline(Out == Lang::Cpp);
+    const std::string Deopt = deoptPipeline(Out == Lang::Cpp && !SplitUncxx);
+    if (SplitUncxx && !Opts.ArtifactBase.empty()) {
+      FinalInput = snapshotModule(*M);
+      FinalWorker.start(FinalInput, FinalStorage, FinalDeopt,
+                        uncxxFlavor(Compiler.Producer), UserFunctionNames);
+    }
     if (auto E = runPipelineText(
             "ir-final", M, Deopt, R.Stages, uncxxFlavor(Compiler.Producer),
             &UserFunctionNames,
             ParallelClean ? StringRef() : StringRef(CleanText),
             ParallelClean ? ModuleBuilder(RebuildClean) : nullptr))
       return std::move(E);
-    record(R.Stages, "ir-final", "ok", "Uncxx (C++ only) + unopt + types");
+    record(R.Stages, "ir-final", "ok",
+           SplitUncxx ? "unopt + types (source; Uncxx in the ir-final worker)"
+                      : "Uncxx (C++ only) + unopt + types");
     // The input of both storage stages, which a failed storage stage is
     // restored from: the snapshot when there is one, else ir-clean again
     // through the shared passes.
     auto RebuildDeopt = [&]() -> Expected<std::unique_ptr<Module>> {
-      if (!FinalInput.Bitcode.empty())
+      if (!FinalInput.Bitcode.empty() && !SplitUncxx)
         return restoreSnapshot(FinalInput, Ctx);
       std::unique_ptr<Module> Input;
       if (ParallelClean) {
@@ -2793,7 +3543,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
       R.Text = FinalText;
       break;
     }
-    if (!Opts.ArtifactBase.empty()) {
+    if (!Opts.ArtifactBase.empty() && !SplitUncxx) {
       auto SnapshotStart = StageClock::now();
       FinalInput = snapshotModule(*M);
       reportArtifactTiming(
@@ -2805,18 +3555,373 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     }
 
     // ---- source ------------------------------------------------------------
+    // The image's thread-local data, one thread_local copy.
+    if (pe().Tls && pe().Img) {
+      const PeFile::TlsDirectory &T = *pe().Tls;
+      std::vector<uint8_t> Template;
+      if (uint64_t Raw = T.RawEnd.Value - T.RawStart.Value; Raw && Raw < (1u << 24))
+        if (auto Bytes = pe().Img->read(T.RawStart, Raw))
+          Template.assign(Bytes->begin(), Bytes->end());
+      Template.resize(Template.size() + std::min<uint32_t>(T.ZeroFill, 1u << 24), 0);
+      emulateImageTls(*M, Template, /*Words=*/Out == Lang::Rust);
+    }
+    for (llvm::Function &F : *M) {
+      mergeEscapedFrameSlots(F);
+      expandOverflowIntrinsics(F);
+      expandMemSetPatterns(F);
+      // Before the storage pipeline: `cpuid`'s struct result would be
+      // stored to a local first.
+      if (Out == Lang::Rust)
+        lowerX86Intrinsics(F);
+    }
+    if (Out == Lang::Rust)
+      packPairReturns(*M);
     if (auto E = runPipelineText("source", M,
                                  sourceStoragePipeline(Opts.Patterns),
                                  R.Stages, CxxFlavor::Auto, nullptr, "",
                                  ModuleBuilder(RebuildDeopt)))
       return std::move(E);
     MergeShards = nullptr;
+    for (llvm::Function &F : *M) {
+      expandStringCompares(F);
+      lowerVectorsToIntegers(F);
+    }
+    for (llvm::Function &F : *M) {
+      expandConstantExpressions(F);
+      if (Out == Lang::Rust)
+        materializeConstantCallees(F);
+    }
+    for (llvm::Function &F : *M)
+      splitWideStores(F);
+    for (llvm::Function &F : *M)
+      narrowWideReads(F);
+    for (llvm::Function &F : *M)
+      expandIntrinsicsForSource(F);
+    // Optimizer facts (`llvm.assume`, lifetime markers, ...) have no
+    // source spelling and change nothing at run time.
+    for (llvm::Function &F : *M) {
+      SmallVector<Instruction *, 8> Facts;
+      for (Instruction &I : instructions(F))
+        if (isAssumeLikeIntrinsic(&I) && I.use_empty())
+          Facts.push_back(&I);
+      for (Instruction *I : Facts) {
+        SmallVector<Value *, 2> Ops(I->operands());
+        I->eraseFromParent();
+        for (Value *Op : Ops)
+          RecursivelyDeleteTriviallyDeadInstructions(Op);
+      }
+    }
+    // A `.decl` declaration is a second spelling of a function the module
+    // defines (the lift met it with another type): calls bind to the
+    // definition. A `sub_0x<va>` declaration names a call target that is
+    // no discovered function, so nothing can define it: its body traps,
+    // which the original would never reach either.
+    for (llvm::Function &F : make_early_inc_range(*M)) {
+      if (!F.isDeclaration() || F.isIntrinsic())
+        continue;
+      StringRef Name = F.getName();
+      if (Name.ends_with(".decl")) {
+        if (llvm::Function *Def = M->getFunction(Name.drop_back(5));
+            Def && !Def->isDeclaration()) {
+          F.replaceAllUsesWith(Def);
+          F.eraseFromParent();
+        }
+        continue;
+      }
+      if (Name.starts_with("sub_0x")) {
+        llvm::IRBuilder<> B(llvm::BasicBlock::Create(M->getContext(), "entry", &F));
+        B.CreateIntrinsic(llvm::Intrinsic::trap, {});
+        B.CreateUnreachable();
+      }
+    }
+    // Library functions keep their library names in source: the declaration
+    // binds to the real CRT/SDK definition at link time. ir-final keeps the
+    // lift's names; only the source module is renamed.
+    const std::map<Va, std::string> Linkable =
+        linkableLibraryNames(Classification, Prog.Functions,
+                             Compiler.Producer == revenant::Compiler::MinGwGcc);
+    StringMap<unsigned> NameUses;
+    for (const auto &[Start, Name] : Classification.LibraryNames)
+      ++NameUses[Name];
+    for (const auto &[Start, Name] : Classification.LibraryNames) {
+      llvm::Function *F = M->getFunction(
+          lift::definitionName(Prog.Functions.at(Start)));
+      if (!F)
+        continue;
+      StringRef Archive;
+      if (auto It = Classification.LibraryArchives.find(Start);
+          It != Classification.LibraryArchives.end() &&
+          StringRef(It->second).ends_with_insensitive(".lib"))
+        Archive = sys::path::filename(It->second);
+      // A library function the caller asked for by address (the code of a
+      // library under test, as in an exportless DLL) is emitted with its
+      // body and defines the library's own symbol: a plain name directly, a
+      // decorated one through the linker (`/alternatename`). The C/C++
+      // runtime's own functions still come from the runtime.
+      if (is_contained(Targets, Start) && !F->isDeclaration() &&
+          !isRuntimeArchive(Archive)) {
+        F->removeFnAttr("revenant.lib");
+        auto Sym = Classification.LibrarySymbols.find(Start);
+        if (Sym != Classification.LibrarySymbols.end() &&
+            StringRef(Sym->second).starts_with("?")) {
+          F->addFnAttr("revenant.export-name", Sym->second);
+          continue;
+        }
+        if (F->getName() == Name || NameUses[Name] > 1 ||
+            !isPlainIdentifier(Name))
+          continue;
+        if (llvm::Function *Holder = M->getFunction(Name)) {
+          if (!Holder->isDeclaration())
+            continue;
+          Holder->replaceAllUsesWith(F);
+          Holder->eraseFromParent();
+        }
+        F->setName(Name);
+        continue;
+      }
+      // A C runtime routine the user entry reaches (`_malloc_base` called
+      // straight from main) is still the runtime's: its body reads runtime
+      // state (the heap handle) that only the real runtime initializes.
+      // A short stub carrying a runtime name is an ICF or jump thunk the
+      // matcher named by its few bytes; it keeps its body.
+      const bool RuntimeBody =
+          Linkable.count(Start) && isCrtArchive(Archive) &&
+          Prog.Functions.at(Start).End - Start > 16;
+      if (F->hasFnAttribute("revenant.user") && RuntimeBody) {
+        F->removeFnAttr("revenant.user");
+        F->addFnAttr("revenant.lib", Name);
+      }
+      // A user body that the matcher also named emits under that name and
+      // collides with the library's own definition at link time.
+      if (F->hasFnAttribute("revenant.user")) {
+        std::string Own = "sub_" + utohexstr(Start.Value);
+        if (F->getName() == Name && !M->getNamedValue(Own))
+          F->setName(Own);
+        continue;
+      }
+      if (!Linkable.count(Start)) {
+        // The body is emitted. A name several functions share would also
+        // collide with the real library symbol, as would a runtime
+        // archive's plain symbol (`__std_find_last_trivial_1` from libcpmt,
+        // whose object the program links for its other routines): use the
+        // address name.
+        if (!F->isDeclaration())
+          F->removeFnAttr("revenant.lib");
+        std::string Own = "sub_" + utohexstr(Start.Value);
+        if ((NameUses[Name] > 1 ||
+             (isRuntimeArchive(Archive) && isPlainIdentifier(Name))) &&
+            !M->getNamedValue(Own))
+          F->setName(Own);
+        continue;
+      }
+      const std::string &Symbol = Linkable.at(Start);
+      // A decorated C++ symbol is no identifier, and a CRT name is one the
+      // translation unit's headers may declare with the real prototype
+      // while the declaration carries the lifted one. Both keep a C name of
+      // their own and link to the symbol (`/alternatename`).
+      bool Crt = isCrtArchive(Archive);
+      // The rustc fork prints no link pragmas: Rust keeps the plain name.
+      Crt = Crt && Out != Lang::Rust;
+      if (StringRef(Symbol).starts_with("?") || Crt) {
+        if (Crt && !StringRef(Symbol).starts_with("?")) {
+          std::string CName = "rv_" + Symbol;
+          if (llvm::Function *Holder = M->getFunction(CName)) {
+            if (Holder != F) {
+              F->replaceAllUsesWith(Holder);
+              continue;
+            }
+          } else {
+            F->setName(CName);
+          }
+        }
+        F->addFnAttr("revenant.link-name", Symbol);
+        if (!Archive.empty())
+          F->addFnAttr("revenant.link-lib", Archive);
+        continue;
+      }
+      if (F->getName() == Symbol)
+        continue;
+      // Another function already holds the name (the same routine lifted
+      // twice, or a declaration the lift made for it): one symbol, one
+      // function. This one's callers bind to it.
+      if (llvm::Function *Holder = M->getFunction(Symbol)) {
+        F->replaceAllUsesWith(Holder);
+        continue;
+      }
+      F->setName(Symbol);
+    }
+    // A renamed library declaration (`sub_140CB4AF0` is `floorf` now) keeps
+    // the address it was lifted for: the image model binds a data slot
+    // naming that address to the function by its VA, and the lift's name no
+    // longer finds it.
+    for (const auto &[Start, Name] : Classification.LibraryNames)
+      if (llvm::Function *F = M->getFunction(Name);
+          F && !ir::getFunctionVA(*F))
+        ir::setFunctionVA(*F, Start.Value);
+    // `__intrinsic_setjmp(buf, frame)` records the establisher frame
+    // longjmp unwinds to; the recompiled function's frame is not the lifted
+    // frame object the call passes, and the CRT faults reading it. A null
+    // frame selects the plain register restore C's longjmp needs.
+    for (llvm::Function &F : *M) {
+      StringRef Link = F.hasFnAttribute("revenant.link-name")
+                           ? F.getFnAttribute("revenant.link-name")
+                                 .getValueAsString()
+                           : F.getName();
+      if (Link != "__intrinsic_setjmp" && Link != "__intrinsic_setjmpex" &&
+          Link != "_setjmp" && Link != "_setjmpex")
+        continue;
+      F.addFnAttr(llvm::Attribute::ReturnsTwice);
+      SmallVector<CallBase *, 4> Calls;
+      for (llvm::User *U : F.users())
+        if (auto *Call = dyn_cast<CallBase>(U);
+            Call && Call->getCalledOperand() == &F && Call->arg_size() >= 2)
+          Calls.push_back(Call);
+      for (CallBase *Call : Calls) {
+        llvm::Value *Frame = Call->getArgOperand(1);
+        Call->setArgOperand(1, llvm::Constant::getNullValue(Frame->getType()));
+        Call->addFnAttr(llvm::Attribute::ReturnsTwice);
+        // setjmp saves xmm6-15 with aligned stores: the jmp_buf must sit on
+        // a 16-byte boundary. The lifted frame object starts wherever the
+        // original frame did; re-place it so the buffer's offset aligns.
+        const DataLayout &DL = M->getDataLayout();
+        APInt Off(64, 0);
+        llvm::Value *Stripped =
+            Call->getArgOperand(0)->stripAndAccumulateConstantOffsets(
+                DL, Off, /*AllowNonInbounds=*/true);
+        auto *Base = dyn_cast<AllocaInst>(Stripped);
+        // The storage pass keeps the frame address in a slot (`v_frame =
+        // frame`): a load of a slot stored once reads that address.
+        if (auto *L = dyn_cast<LoadInst>(Stripped))
+          if (auto *Slot = dyn_cast<AllocaInst>(L->getPointerOperand())) {
+            StoreInst *Only = nullptr;
+            bool Single = true;
+            for (User *SU : Slot->users())
+              if (auto *St = dyn_cast<StoreInst>(SU)) {
+                Single &= !Only && St->getPointerOperand() == Slot;
+                Only = St;
+              }
+            if (Single && Only) {
+              APInt Inner(64, 0);
+              Base = dyn_cast<AllocaInst>(
+                  Only->getValueOperand()->stripAndAccumulateConstantOffsets(
+                      DL, Inner, true));
+              Off += Inner;
+            }
+          }
+        if (!Base || !Base->isStaticAlloca() ||
+            (Base->getAlign().value() >= 16 && Off.urem(16) == 0))
+          continue;
+        uint64_t Pad = (16 - Off.urem(16)) % 16;
+        uint64_t Size = DL.getTypeAllocSize(Base->getAllocatedType());
+        IRBuilder<> AB(Base);
+        auto *Placed = AB.CreateAlloca(
+            ArrayType::get(AB.getInt8Ty(), Size + Pad), nullptr, "");
+        Placed->setAlignment(Align(16));
+        Placed->takeName(Base);
+        llvm::Value *Start = AB.CreateConstInBoundsGEP1_64(AB.getInt8Ty(),
+                                                           Placed, Pad);
+        Base->replaceAllUsesWith(Start);
+        Base->eraseFromParent();
+      }
+    }
+    // The linker map names the image's own code (objects linked directly,
+    // not archive members): each definition at such a public symbol
+    // defines it, a decorated one through `/alternatename`.
+    if (!Opts.SymbolMapPath.empty()) {
+      DenseMap<uint64_t, llvm::Function *> DefinitionAt;
+      for (llvm::Function &F : *M)
+        if (!F.isDeclaration())
+          if (auto VA = ir::getFunctionVA(F))
+            DefinitionAt.try_emplace(*VA, &F);
+      for (const auto &[VA, Symbol] : ownMapSymbols(Opts.SymbolMapPath)) {
+        // A header's inline function (`printf`, `_vfprintf_l`) lands in the
+        // object that called it, as a COMDAT every caller's object repeats:
+        // defining it here would collide with theirs. Those are library
+        // matches or file-scope names C reserves to the implementation
+        // (a leading underscore).
+        if (Classification.LibraryNames.count(Va(VA)) ||
+            StringRef(Symbol).starts_with("_"))
+          continue;
+        llvm::Function *F = DefinitionAt.lookup(VA);
+        if (!F)
+          continue;
+        F->removeFnAttr("revenant.lib");
+        if (StringRef(Symbol).starts_with("?")) {
+          F->addFnAttr("revenant.export-name", Symbol);
+          continue;
+        }
+        if (!isPlainIdentifier(Symbol) || F->getName() == Symbol)
+          continue;
+        if (llvm::Function *Holder = M->getFunction(Symbol)) {
+          if (!Holder->isDeclaration())
+            continue;
+          Holder->replaceAllUsesWith(F);
+          Holder->eraseFromParent();
+        }
+        F->setName(Symbol);
+      }
+    }
+    // C allows main(), main(argc, argv) and main(argc, argv, envp). A main
+    // the lift gave more parameters (registers it reads before writing)
+    // keeps its body under its address name behind a hosted main that
+    // passes zero for the rest.
+    // Rust output has no hosted entry of its own: the rustc fork emits a
+    // `fn main` that sets up the image and calls this function. The C-level
+    // `main` the CRT calls runs the lifted `lang_start`, which initializes
+    // the runtime, calls the user entry and flushes stdout after it.
+    if (Out == Lang::Rust) {
+      std::optional<Va> Start = Classification.HostEntry
+                                    ? Classification.HostEntry
+                                    : Classification.UserEntry;
+      for (llvm::Function &F : *M)
+        if (Start && !F.isDeclaration() &&
+            ir::getFunctionVA(F) == Start->Value) {
+          F.setName("rv_user_main");
+          break;
+        }
+    }
+    for (StringRef Entry : {"main", "wmain"}) {
+      llvm::Function *Main = M->getFunction(Entry);
+      if (!Main || Main->isDeclaration() || Main->arg_size() <= 3)
+        continue;
+      std::string Body = "sub_" + utohexstr(ir::getFunctionVA(*Main).value_or(0));
+      Main->setName(Body);
+      llvm::Type *I32 = llvm::Type::getInt32Ty(M->getContext());
+      llvm::Type *Ptr = llvm::PointerType::getUnqual(M->getContext());
+      auto *Hosted = llvm::Function::Create(
+          llvm::FunctionType::get(I32, {I32, Ptr, Ptr}, false),
+          llvm::GlobalValue::ExternalLinkage, Entry, *M);
+      Hosted->copyAttributesFrom(Main);
+      llvm::IRBuilder<> B(llvm::BasicBlock::Create(M->getContext(), "entry", Hosted));
+      SmallVector<llvm::Value *, 8> Args;
+      for (unsigned K = 0; K < Main->arg_size(); ++K) {
+        llvm::Type *T = Main->getArg(K)->getType();
+        llvm::Value *A = K < 3 ? static_cast<llvm::Value *>(Hosted->getArg(K))
+                               : llvm::Constant::getNullValue(T);
+        if (A->getType() != T)
+          A = T->isPointerTy() || A->getType()->isPointerTy()
+                  ? B.CreateBitOrPointerCast(A, T)
+                  : B.CreateZExtOrTrunc(A, T);
+        Args.push_back(A);
+      }
+      llvm::Value *R = B.CreateCall(Main, Args);
+      if (R->getType()->isVoidTy())
+        B.CreateRet(llvm::ConstantInt::get(I32, 0));
+      else
+        B.CreateRet(R->getType() == I32 ? R
+                    : R->getType()->isIntegerTy()
+                        ? B.CreateZExtOrTrunc(R, I32)
+                        : llvm::ConstantInt::get(I32, 0));
+    }
+    buildImageModel(*M, Prog);
+    if (!Opts.ArtifactBase.empty() || Out == Lang::Rust)
+      SourceIrText = moduleText(*M);
     {
       FunctionStageTrace Trace("source", Out == Lang::Rust ? "rustc" : "clang",
                                "module");
       Expected<EmitResult> Em =
           Out == Lang::Rust
-              ? emitRustcSource(moduleText(*M))
+              ? emitRustcSource(SourceIrText)
               : emitClangSource(*M, Out == Lang::Cpp, Opts.UserBodiesOnly);
       if (!Em)
         return Em.takeError();
@@ -2852,6 +3957,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         {"lift", "ir-raw", "ll", RawText},
         {"ir-clean", "ir-clean", "ll", CleanText},
         {"ir-final", "ir-final", "ll", FinalText},
+        {"source", "ir-source", "ll", SourceIrText},
         {"source", "source", SrcExt,
          Opts.Emit == EmitKind::Source ? StringRef(R.Text) : StringRef()},
     };
