@@ -3,6 +3,7 @@
 #include "revenant/Clang/FrontendContext.h"
 #include "revenant/Clang/TypeBuilder.h"
 #include "clang/AST/Decl.h"
+#include "clang/AST/Attr.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/DebugProgramInstruction.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -215,6 +216,9 @@ FrontendContext::globalDecl(llvm::GlobalVariable &GV, TypeBuilder &Types) {
       AST, AST.getTranslationUnitDecl(), clang::SourceLocation(),
       clang::SourceLocation(), ident(GV.getName()), T, nullptr,
       GV.isDeclaration() ? clang::SC_Extern : clang::SC_None);
+  if (GV.isThreadLocal())
+    VD->setTSCSpec(AST.getLangOpts().CPlusPlus ? clang::TSCS_thread_local
+                                               : clang::TSCS__Thread_local);
   AST.getTranslationUnitDecl()->addDecl(VD);
   bindDecl(&GV, VD);
   return VD;

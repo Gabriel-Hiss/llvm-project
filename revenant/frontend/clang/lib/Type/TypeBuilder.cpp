@@ -278,8 +278,11 @@ public:
             Params.push_back(
                 typeOf(F.getFunctionType()->getParamType(I), ParamDI[I]));
           else
-            Params.push_back(T ? mapDIOrFallback(T)
-                               : typeOfIR(F.getFunctionType()->getParamType(I)));
+            // A recovered slot type the IR contradicts (an integer for a
+            // double in xmm1) yields to the IR, as for parameter locals.
+            Params.push_back(
+                T ? typeOf(F.getFunctionType()->getParamType(I), T)
+                  : typeOfIR(F.getFunctionType()->getParamType(I)));
         }
         while (Params.size() < IRArity) {
           unsigned I = Params.size();
@@ -288,12 +291,18 @@ public:
                                   ParamDI[I])
                          : typeOfIR(F.getFunctionType()->getParamType(I)));
         }
-        // A recovered `void` return for an IR function that returns a value
-        // is contradictory: every value use of a call to it becomes
-        // ill-formed (`f() & k`, `(T)f()`, `return f()`). The lifted IR is
-        // what the body actually reads, so keep the IR return type.
-        if (Ret->isVoidType() && !F.getReturnType()->isVoidTy())
-          Ret = typeOfIR(F.getReturnType());
+        // A recovered return that contradicts the lifted IR (`void` for a
+        // value, an integer for a double in xmm0, another width) would make
+        // every caller read the wrong register or bits: keep the IR type.
+        Type *IRRet = F.getReturnType();
+        if (!IRRet->isVoidTy() &&
+            (Ret->isVoidType() ||
+             IRRet->isFloatingPointTy() != Ret->isRealFloatingType() ||
+             (!Ret->isPointerType() && !Ret->isRecordType() &&
+              !IRRet->isPointerTy() && IRRet->isSized() &&
+              Ctx.ast().getTypeSize(Ret) !=
+                  F.getDataLayout().getTypeSizeInBits(IRRet))))
+          Ret = typeOfIR(IRRet);
         return buildFunctionType(Ret, Params, F.getFunctionType()->isVarArg());
       }
     }
