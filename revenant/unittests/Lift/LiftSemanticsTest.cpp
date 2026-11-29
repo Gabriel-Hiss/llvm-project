@@ -206,6 +206,19 @@ static std::vector<uint64_t> runNative(llvm::ArrayRef<uint8_t> Code) {
   return Out;
 }
 
+// The JIT compiles the lifted module as x86-64 ELF, so its memset/memmove/
+// memcpy calls (rep string ops) pass arguments the SysV way; the host CRT's
+// own routines take them the Win64 way.
+extern "C" __attribute__((sysv_abi)) void *rvSysvMemset(void *D, int C,
+                                                        size_t N) {
+  return std::memset(D, C, N);
+}
+extern "C" __attribute__((sysv_abi)) void *rvSysvMemmove(void *D,
+                                                         const void *S,
+                                                         size_t N) {
+  return std::memmove(D, S, N);
+}
+
 static bool runLifted(llvm::ArrayRef<uint8_t> Code, std::vector<uint64_t> &Out,
                       std::string &Err, bool Execute = true,
                       bool CheckOpaque = false) {
@@ -294,6 +307,21 @@ static bool runLifted(llvm::ArrayRef<uint8_t> Code, std::vector<uint64_t> &Out,
     Err = llvm::toString(JD.takeError());
     return false;
   }
+  {
+    llvm::orc::SymbolMap Shims;
+    auto Shim = [&](const char *Name, void *Fn) {
+      Shims[Jit->mangleAndIntern(Name)] = {
+          llvm::orc::ExecutorAddr::fromPtr(Fn),
+          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
+    };
+    Shim("memset", reinterpret_cast<void *>(&rvSysvMemset));
+    Shim("memmove", reinterpret_cast<void *>(&rvSysvMemmove));
+    Shim("memcpy", reinterpret_cast<void *>(&rvSysvMemmove));
+    if (auto E = JD->define(llvm::orc::absoluteSymbols(std::move(Shims)))) {
+      Err = llvm::toString(std::move(E));
+      return false;
+    }
+  }
   if (std::getenv("REVENANT_SEM_IR"))
     M->print(llvm::errs(), nullptr);
   if (auto E = Jit->addIRModule(
@@ -311,14 +339,15 @@ static bool runLifted(llvm::ArrayRef<uint8_t> Code, std::vector<uint64_t> &Out,
   return true;
 }
 
-TEST(LiftSemantics, MatchesNativeExecution) {
+/// Runs every case natively and lifted, comparing the masked outputs.
+static void runAll(const std::vector<Case> &Cases) {
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
+  llvm::InitializeNativeTargetAsmParser();
   // The host may lack the ISA a case exercises (this machine has no AVX-512),
   // so a case with `Requires` runs only when the host reports the feature;
   // otherwise the native half would fault.
   llvm::StringMap<bool> HostFeatures = llvm::sys::getHostCPUFeatures();
-  std::vector<Case> Cases = cases();
   unsigned Failures = 0;
   unsigned Skipped = 0;
   const char *Only = std::getenv("REVENANT_SEM_FILTER");
@@ -414,5 +443,60 @@ TEST(LiftSemantics, MatchesNativeExecution) {
                << Skipped << " skipped\n";
   EXPECT_EQ(Failures, 0u);
 }
+
+TEST(LiftSemantics, MatchesNativeExecution) { runAll(cases()); }
+
+/// One case per distinct instruction form the corpus programs' emitted
+/// functions execute (CorpusSweep.txt, generated from the semantic
+/// harness's asm listings: registers folded onto the ones the runner seeds,
+/// memory operands onto its stack window, one form per operand shape).
+/// Every register, stack qword and vector register gets a distinct value;
+/// flags are compared where the instruction defines all of them.
+static std::vector<Case> sweepCases() {
+  std::vector<Case> Out;
+  auto Buf = llvm::MemoryBuffer::getFile(REVENANT_TEST_SWEEP);
+  if (!Buf) {
+    ADD_FAILURE() << "missing " << REVENANT_TEST_SWEEP;
+    return Out;
+  }
+  llvm::SmallVector<llvm::StringRef, 0> Lines;
+  (*Buf)->getBuffer().split(Lines, '\n', -1, false);
+  for (llvm::StringRef Line : Lines) {
+    Line = Line.trim();
+    if (Line.empty())
+      continue;
+    Case C(Line.str(), Line.str());
+    C.stack({0x8877665544332211ull, 0x0123456789abcdefull,
+             0xfedcba9876543210ull, 0x00ff00ff00ff00ffull,
+             0x7fffffff80000001ull, 0x0000000100000002ull,
+             0xdeadbeefcafef00dull, 0x5a5a5a5aa5a5a5a5ull});
+    for (unsigned N = 0; N < VecRegs; ++N) {
+      uint64_t S = 0x9e3779b97f4a7c15ull * (N + 1);
+      if (Line.contains("ymm"))
+        C.ymm(N, S, S ^ 0x3c3c3c3c3c3c3c3cull, S * 3, S * 5);
+      else if (Line.contains("xmm"))
+        C.xmm(N, S, S ^ 0x3c3c3c3c3c3c3c3cull);
+    }
+    llvm::StringRef Mn = Line.take_until([](char Ch) { return Ch == ' '; });
+    static const char *AllDefined[] = {
+        "add", "adc", "sub", "sbb", "cmp", "and", "or", "xor", "test", "neg",
+        "comiss", "comisd", "ucomiss", "ucomisd", "popcnt"};
+    for (const char *M : AllDefined)
+      if (Mn == M)
+        C.flags(AllFlags);
+    if (Mn == "inc" || Mn == "dec")
+      C.flags(ZF | SF | OF | PF);
+    if (Mn.starts_with("bt"))
+      C.flags(CF);
+    if (Line.contains("ymm"))
+      C.needs("avx2");
+    else if (Mn.starts_with("v"))
+      C.needs("avx");
+    Out.push_back(std::move(C));
+  }
+  return Out;
+}
+
+TEST(LiftSemantics, CorpusSweep) { runAll(sweepCases()); }
 
 } // end anonymous namespace

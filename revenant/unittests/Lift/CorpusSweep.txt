@@ -1,0 +1,1044 @@
+adc al, -0x1
+adc ax, -0x1
+adc dword ptr [rsp + 0x20], 0x0
+adc dword ptr [rsp + 0x20], eax
+adc eax, -0x1
+adc qword ptr [rsp + 0x20], 0x0
+adc qword ptr [rsp + 0x20], r10
+adc r10, -0x1
+adc r10, qword ptr [rsp + 0x20]
+adc r10, r10
+adcx r10, qword ptr [rsp + 0x20]
+adcx r10, r10
+add al, -0x1
+add al, al
+add al, byte ptr [rsp + 0x20]
+add ax, -0x10
+add ax, bx
+add ax, word ptr [rsp + 0x20]
+add byte ptr [rsp + 0x20], -0x20
+add byte ptr [rsp + 0x20], al
+add dword ptr [rsp + 0x20], -0x4
+add dword ptr [rsp + 0x20], eax
+add eax, -0x1
+add eax, dword ptr [rsp + 0x20]
+add eax, eax
+add qword ptr [rsp + 0x20], -0x1
+add qword ptr [rsp + 0x20], r10
+add r10, -0x1
+add r10, qword ptr [rsp + 0x20]
+add r10, r10
+add word ptr [rsp + 0x20], 0x2
+add word ptr [rsp + 0x20], ax
+addpd xmm0, xmm0
+addpd xmm1, xmmword ptr [rsp + 0x20]
+addps xmm0, xmm0
+addps xmm0, xmmword ptr [rsp + 0x20]
+addsd xmm0, qword ptr [rsp + 0x20]
+addsd xmm0, xmm0
+addss xmm0, dword ptr [rsp + 0x20]
+addss xmm0, xmm0
+addsubpd xmm0, xmm1
+addsubps xmm0, xmm1
+adox r10, r10
+adox r11, qword ptr [rsp + 0x20]
+aesenc xmm0, xmm0
+aesenclast xmm0, xmm0
+aeskeygenassist xmm1, xmm0, 0x1
+and al, -0x1
+and al, bl
+and al, byte ptr [rsp + 0x20]
+and ax, -0x1
+and ax, bx
+and ax, word ptr [rsp + 0x20]
+and byte ptr [rsp + 0x20], -0x11
+and byte ptr [rsp + 0x20], al
+and dword ptr [rsp + 0x20], -0x2
+and dword ptr [rsp + 0x20], eax
+and eax, -0x10
+and eax, dword ptr [rsp + 0x20]
+and eax, ebx
+and qword ptr [rsp + 0x20], -0x10
+and qword ptr [rsp + 0x20], r10
+and r10, -0x10
+and r10, qword ptr [rsp + 0x20]
+and r10, r10
+and word ptr [rsp + 0x20], -0x21
+and word ptr [rsp + 0x20], bx
+andn eax, ecx, eax
+andn r10, r10, rax
+andnpd xmm0, xmm0
+andnps xmm0, xmm0
+andnps xmm4, xmmword ptr [rsp + 0x20]
+andpd xmm0, xmm0
+andpd xmm0, xmmword ptr [rsp + 0x20]
+andps xmm0, xmm0
+andps xmm0, xmmword ptr [rsp + 0x20]
+bsf ecx, eax
+bsr cx, ax
+bsr eax, dword ptr [rsp + 0x20]
+bsr eax, eax
+bsr r10, r11
+bsr r11, qword ptr [rsp + 0x20]
+bswap eax
+bswap r10
+bt dword ptr [rsp + 0x20], 0x17
+bt eax, 0x0
+bt eax, ebx
+bt qword ptr [rsp + 0x20], 0x28
+bt r10, 0x28
+bt r10, r10
+btc eax, 0x15
+btc rax, 0xe
+btc rdi, rsi
+btr eax, 0x10
+btr eax, ecx
+btr r10, 0x3f
+btr r10, rax
+bts eax, 0x10
+bts eax, ecx
+bts r10, r10
+bts r8, 0x34
+bzhi eax, r8d, r9d
+bzhi r10, rdi, rax
+cmova eax, ebx
+cmova r10, r10
+cmovae eax, ebx
+cmovae r10, qword ptr [rsp + 0x20]
+cmovae r10, r10
+cmovb eax, ebx
+cmovb r10, qword ptr [rsp + 0x20]
+cmovb r10, r10
+cmovb r10d, dword ptr [rsp + 0x20]
+cmovbe eax, ecx
+cmovbe r10, r11
+cmovbe r8, qword ptr [rsp + 0x20]
+cmove eax, dword ptr [rsp + 0x20]
+cmove eax, ebx
+cmove r10, qword ptr [rsp + 0x20]
+cmove r10, r10
+cmovg eax, ebx
+cmovg edi, dword ptr [rsp + 0x20]
+cmovg r10, r9
+cmovge eax, ebx
+cmovge r10, r9
+cmovge r9, qword ptr [rsp + 0x20]
+cmovl eax, ebx
+cmovl edi, dword ptr [rsp + 0x20]
+cmovl r10, r10
+cmovle eax, ebx
+cmovle ebx, dword ptr [rsp + 0x20]
+cmovle r10, rsi
+cmovne eax, dword ptr [rsp + 0x20]
+cmovne eax, ebx
+cmovne r10, qword ptr [rsp + 0x20]
+cmovne r10, r10
+cmovno ecx, eax
+cmovnp eax, ecx
+cmovnp r10, rcx
+cmovns eax, dword ptr [rsp + 0x20]
+cmovns eax, ebx
+cmovns r10, r10
+cmovns r11, qword ptr [rsp + 0x20]
+cmovo eax, ecx
+cmovo rax, r8
+cmovp eax, ebx
+cmovp r11, r9
+cmovs ax, dx
+cmovs eax, ebx
+cmovs ecx, dword ptr [rsp + 0x20]
+cmovs r10, r11
+cmovs rdi, qword ptr [rsp + 0x20]
+cmp al, -0x1
+cmp al, bl
+cmp al, byte ptr [rsp + 0x20]
+cmp ax, -0x1
+cmp ax, bx
+cmp ax, word ptr [rsp + 0x20]
+cmp byte ptr [rsp + 0x20], -0x1
+cmp byte ptr [rsp + 0x20], al
+cmp dword ptr [rsp + 0x20], -0x1
+cmp dword ptr [rsp + 0x20], eax
+cmp eax, -0x1
+cmp eax, dword ptr [rsp + 0x20]
+cmp eax, ebx
+cmp qword ptr [rsp + 0x20], -0x1
+cmp qword ptr [rsp + 0x20], r10
+cmp r10, -0x1
+cmp r10, qword ptr [rsp + 0x20]
+cmp r10, r10
+cmp word ptr [rsp + 0x20], -0x1
+cmp word ptr [rsp + 0x20], ax
+cmpeqpd xmm0, xmm6
+cmpeqps xmm0, xmm1
+cmpeqps xmm0, xmmword ptr [rsp + 0x20]
+cmpeqsd xmm0, qword ptr [rsp + 0x20]
+cmpeqsd xmm0, xmm6
+cmpeqss xmm0, dword ptr [rsp + 0x20]
+cmpeqss xmm0, xmm2
+cmpleps xmm0, xmm0
+cmpleps xmm1, xmmword ptr [rsp + 0x20]
+cmplesd xmm1, xmm0
+cmplesd xmm2, qword ptr [rsp + 0x20]
+cmpless xmm0, xmm1
+cmpltpd xmm0, xmmword ptr [rsp + 0x20]
+cmpltpd xmm1, xmm0
+cmpltps xmm0, xmm0
+cmpltps xmm0, xmmword ptr [rsp + 0x20]
+cmpltsd xmm0, qword ptr [rsp + 0x20]
+cmpltsd xmm1, xmm0
+cmpltss xmm0, dword ptr [rsp + 0x20]
+cmpltss xmm0, xmm1
+cmpneqpd xmm1, xmm0
+cmpneqps xmm0, xmm1
+cmpneqps xmm0, xmmword ptr [rsp + 0x20]
+cmpneqsd xmm0, qword ptr [rsp + 0x20]
+cmpneqsd xmm0, xmm6
+cmpneqss xmm0, xmm1
+cmpneqss xmm1, dword ptr [rsp + 0x20]
+cmpnleps xmm0, xmm2
+cmpnleps xmm2, xmmword ptr [rsp + 0x20]
+cmpnlesd xmm0, xmm1
+cmpnless xmm0, xmm1
+cmpnltps xmm0, xmm5
+cmpnltps xmm1, xmmword ptr [rsp + 0x20]
+cmpnltsd xmm3, qword ptr [rsp + 0x20]
+cmpnltss xmm0, xmm2
+cmpnltss xmm1, dword ptr [rsp + 0x20]
+cmpordps xmm1, xmm1
+cmpordsd xmm6, xmm7
+cmpunordpd xmm0, xmm2
+cmpunordps xmm0, xmm0
+cmpunordsd xmm0, xmm1
+cmpunordss xmm0, xmm0
+comisd xmm0, qword ptr [rsp + 0x20]
+comisd xmm0, xmm5
+comiss xmm0, dword ptr [rsp + 0x20]
+comiss xmm0, xmm1
+cvtdq2pd xmm0, qword ptr [rsp + 0x20]
+cvtdq2pd xmm0, xmm0
+cvtdq2ps xmm0, xmm0
+cvtdq2ps xmm0, xmmword ptr [rsp + 0x20]
+cvtpd2ps xmm0, xmm0
+cvtps2dq xmm0, xmm0
+cvtps2pd xmm0, qword ptr [rsp + 0x20]
+cvtps2pd xmm0, xmm0
+cvtsd2ss xmm0, qword ptr [rsp + 0x20]
+cvtsd2ss xmm0, xmm0
+cvtsi2sd xmm0, dword ptr [rsp + 0x20]
+cvtsi2sd xmm0, eax
+cvtsi2sd xmm0, qword ptr [rsp + 0x20]
+cvtsi2sd xmm0, r10
+cvtsi2ss xmm0, dword ptr [rsp + 0x20]
+cvtsi2ss xmm0, eax
+cvtsi2ss xmm0, qword ptr [rsp + 0x20]
+cvtsi2ss xmm0, r10
+cvtss2sd xmm0, dword ptr [rsp + 0x20]
+cvtss2sd xmm0, xmm0
+cvttpd2dq xmm0, xmm2
+cvttps2dq xmm0, xmm0
+cvttsd2si eax, qword ptr [rsp + 0x20]
+cvttsd2si eax, xmm0
+cvttsd2si r10, xmm0
+cvttsd2si rax, qword ptr [rsp + 0x20]
+cvttss2si eax, xmm0
+cvttss2si r10, xmm0
+dec al
+dec ax
+dec byte ptr [rsp + 0x20]
+dec dword ptr [rsp + 0x20]
+dec eax
+dec qword ptr [rsp + 0x20]
+dec r10
+dec word ptr [rsp + 0x20]
+divpd xmm0, xmm0
+divpd xmm0, xmmword ptr [rsp + 0x20]
+divps xmm0, xmm0
+divps xmm0, xmmword ptr [rsp + 0x20]
+divsd xmm0, qword ptr [rsp + 0x20]
+divsd xmm0, xmm0
+divss xmm0, dword ptr [rsp + 0x20]
+divss xmm0, xmm0
+imul ax, cx
+imul ax, word ptr [rsp + 0x20]
+imul cl
+imul eax, dword ptr [rsp + 0x20]
+imul eax, dword ptr [rsp + 0x20], -0x1
+imul eax, eax
+imul eax, eax, 0x100
+imul edi
+imul r10
+imul r10, qword ptr [rsp + 0x20]
+imul r10, qword ptr [rsp + 0x20], 0x198
+imul r10, r10
+imul r10, r10, -0x6
+inc al
+inc ax
+inc byte ptr [rsp + 0x20]
+inc dword ptr [rsp + 0x20]
+inc eax
+inc qword ptr [rsp + 0x20]
+inc r10
+inc word ptr [rsp + 0x20]
+lddqu xmm0, xmmword ptr [rsp + 0x20]
+lea eax, [2*r10 + 0x1]
+lea eax, [2*rax - 0x1]
+lea eax, [2*rbx]
+lea eax, [edx + ecx]
+lea eax, [r10 + 0x10]
+lea eax, [r10 + 2*rax]
+lea eax, [r10 + r10]
+lea eax, [r10 - 0x10000]
+lea eax, [r9 + rbx - 0x1]
+lea eax, [rax + 2*rax + 0x1]
+lea eax, [rax + 2*rcx - 0x2]
+lea eax, [rax + rax + 0x1]
+lea r10, [2*r10 + 0x4]
+lea r10, [2*r10 - 0x6]
+lea r10, [2*r10]
+lea r10, [r10 + 0x110]
+lea r10, [r10 + 2*r10]
+lea r10, [r10 + r11]
+lea r10, [r10 + r9 + 0x20]
+lea r10, [r10 - 0x14]
+lea r10, [r8 + 2*rcx + 0xc]
+lea r10, [r8 + 2*rdx - 0x2]
+lea r10, [r8 + rcx - 0x40]
+lea r10, [rbx]
+lzcnt eax, edx
+lzcnt rax, rdx
+maxpd xmm0, xmm2
+maxps xmm0, xmm0
+maxps xmm0, xmmword ptr [rsp + 0x20]
+maxsd xmm0, qword ptr [rsp + 0x20]
+maxsd xmm0, xmm0
+maxss xmm0, dword ptr [rsp + 0x20]
+maxss xmm0, xmm0
+minpd xmm0, xmm0
+minps xmm0, xmm0
+minps xmm0, xmmword ptr [rsp + 0x20]
+minsd xmm0, qword ptr [rsp + 0x20]
+minsd xmm0, xmm0
+minss xmm0, dword ptr [rsp + 0x20]
+minss xmm0, xmm0
+mov al, -0x1
+mov al, bl
+mov al, byte ptr [rsp + 0x20]
+mov ax, 0x1
+mov ax, cx
+mov ax, word ptr [rsp + 0x20]
+mov byte ptr [rsp + 0x20], -0x1
+mov byte ptr [rsp + 0x20], ah
+mov dword ptr [rsp + 0x20], 0x0
+mov dword ptr [rsp + 0x20], eax
+mov eax, 0x0
+mov eax, dword ptr [rsp + 0x20]
+mov eax, eax
+mov qword ptr [rsp + 0x20], -0x1
+mov qword ptr [rsp + 0x20], r10
+mov r10, -0x1
+mov r10, qword ptr [rsp + 0x20]
+mov r10, r10
+mov word ptr [rsp + 0x20], 0x0
+mov word ptr [rsp + 0x20], ax
+movabs r10, -0x100000000
+movapd xmm0, xmm0
+movapd xmm0, xmmword ptr [rsp + 0x20]
+movapd xmmword ptr [rsp + 0x20], xmm0
+movaps xmm0, xmm0
+movaps xmm0, xmmword ptr [rsp + 0x20]
+movaps xmmword ptr [rsp + 0x20], xmm0
+movbe dx, word ptr [rsp + 0x20]
+movbe ecx, dword ptr [rsp + 0x20]
+movbe r8, qword ptr [rsp + 0x20]
+movd dword ptr [rsp + 0x20], xmm0
+movd eax, xmm0
+movd xmm0, dword ptr [rsp + 0x20]
+movd xmm0, eax
+movddup xmm0, qword ptr [rsp + 0x20]
+movddup xmm0, xmm0
+movdqa xmm0, xmm0
+movdqa xmm0, xmmword ptr [rsp + 0x20]
+movdqa xmmword ptr [rsp + 0x20], xmm0
+movdqu xmm0, xmm7
+movdqu xmm0, xmmword ptr [rsp + 0x20]
+movdqu xmmword ptr [rsp + 0x20], xmm0
+movhlps xmm0, xmm0
+movhpd qword ptr [rsp + 0x20], xmm0
+movhpd xmm0, qword ptr [rsp + 0x20]
+movhps qword ptr [rsp + 0x20], xmm1
+movhps xmm0, qword ptr [rsp + 0x20]
+movlhps xmm0, xmm0
+movlpd qword ptr [rsp + 0x20], xmm0
+movlps qword ptr [rsp + 0x20], xmm0
+movlps xmm0, qword ptr [rsp + 0x20]
+movmskpd eax, xmm0
+movmskps eax, xmm0
+movq qword ptr [rsp + 0x20], xmm0
+movq r10, xmm0
+movq xmm0, qword ptr [rsp + 0x20]
+movq xmm0, r10
+movq xmm0, xmm0
+movshdup xmm0, xmm0
+movshdup xmm0, xmmword ptr [rsp + 0x20]
+movsldup xmm0, xmm0
+movsldup xmm0, xmmword ptr [rsp + 0x20]
+movss dword ptr [rsp + 0x20], xmm0
+movss xmm0, dword ptr [rsp + 0x20]
+movss xmm0, xmm0
+movsx ax, byte ptr [rsp + 0x20]
+movsx eax, al
+movsx eax, bx
+movsx eax, byte ptr [rsp + 0x20]
+movsx eax, word ptr [rsp + 0x20]
+movsx r10, byte ptr [rsp + 0x20]
+movsx r10, r10b
+movsx r10, r10w
+movsx r10, word ptr [rsp + 0x20]
+movsxd r10, dword ptr [rsp + 0x20]
+movsxd r10, eax
+movupd xmm0, xmmword ptr [rsp + 0x20]
+movupd xmmword ptr [rsp + 0x20], xmm0
+movups xmm0, xmmword ptr [rsp + 0x20]
+movups xmmword ptr [rsp + 0x20], xmm0
+movzx ax, al
+movzx eax, ah
+movzx eax, ax
+movzx eax, byte ptr [rsp + 0x20]
+movzx eax, word ptr [rsp + 0x20]
+movzx r11, byte ptr [rsp + 0x20]
+mul bl
+mul bx
+mul byte ptr [rsp + 0x20]
+mul dword ptr [rsp + 0x20]
+mul ebx
+mul qword ptr [rsp + 0x20]
+mul r10
+mul word ptr [rsp + 0x20]
+mulpd xmm0, xmm0
+mulpd xmm0, xmmword ptr [rsp + 0x20]
+mulps xmm0, xmm0
+mulps xmm0, xmmword ptr [rsp + 0x20]
+mulsd xmm0, qword ptr [rsp + 0x20]
+mulsd xmm0, xmm0
+mulss xmm0, dword ptr [rsp + 0x20]
+mulss xmm0, xmm0
+mulx r10, r11, qword ptr [rsp + 0x20]
+mulx r10, r8, r8
+neg al
+neg ax
+neg dword ptr [rsp + 0x20]
+neg eax
+neg qword ptr [rsp + 0x20]
+neg r10
+not al
+not byte ptr [rsp + 0x20]
+not dword ptr [rsp + 0x20]
+not eax
+not r10
+or al, -0x10
+or al, bl
+or al, byte ptr [rsp + 0x20]
+or ax, 0x80
+or ax, bx
+or ax, word ptr [rsp + 0x20]
+or byte ptr [rsp + 0x20], -0x40
+or byte ptr [rsp + 0x20], al
+or dword ptr [rsp + 0x20], -0x1
+or dword ptr [rsp + 0x20], eax
+or eax, -0x1
+or eax, dword ptr [rsp + 0x20]
+or eax, ebx
+or qword ptr [rsp + 0x20], -0x1
+or qword ptr [rsp + 0x20], r10
+or r10, -0x4
+or r10, qword ptr [rsp + 0x20]
+or r10, r10
+or word ptr [rsp + 0x20], 0x20
+or word ptr [rsp + 0x20], bx
+orpd xmm0, xmm1
+orpd xmm0, xmmword ptr [rsp + 0x20]
+orps xmm0, xmm0
+orps xmm0, xmmword ptr [rsp + 0x20]
+packssdw xmm0, xmm0
+packsswb xmm0, xmm0
+packuswb xmm0, xmm0
+paddb xmm0, xmm1
+paddb xmm0, xmmword ptr [rsp + 0x20]
+paddd xmm0, xmm0
+paddd xmm0, xmmword ptr [rsp + 0x20]
+paddq xmm0, xmm0
+paddq xmm0, xmmword ptr [rsp + 0x20]
+paddw xmm0, xmm0
+paddw xmm0, xmmword ptr [rsp + 0x20]
+palignr xmm0, xmm0, 0x1
+pand xmm0, xmm0
+pand xmm0, xmmword ptr [rsp + 0x20]
+pandn xmm0, xmm0
+pandn xmm0, xmmword ptr [rsp + 0x20]
+pblendw xmm0, xmm1, 0xf0
+pclmulqdq xmm0, xmm1, 0x0
+pclmulqdq xmm2, xmmword ptr [rsp + 0x20], 0x10
+pcmpeqb xmm0, xmm0
+pcmpeqb xmm0, xmmword ptr [rsp + 0x20]
+pcmpeqd xmm0, xmm0
+pcmpeqd xmm0, xmmword ptr [rsp + 0x20]
+pcmpeqw xmm0, xmm1
+pcmpgtb xmm0, xmm1
+pcmpgtb xmm0, xmmword ptr [rsp + 0x20]
+pcmpgtd xmm0, xmm0
+pcmpgtd xmm0, xmmword ptr [rsp + 0x20]
+pcmpgtw xmm0, xmm1
+pextrb byte ptr [rsp + 0x20], xmm0, 0x0
+pextrd ecx, xmm1, 0x1
+pextrq r10, xmm3, 0x1
+pextrw eax, xmm0, 0x0
+pinsrb xmm3, byte ptr [rsp + 0x20], 0x0
+pinsrd xmm3, eax, 0x3
+pinsrw xmm0, eax, 0x1
+pinsrw xmm0, word ptr [rsp + 0x20], 0x0
+pmaddubsw xmm0, xmm1
+pmaddwd xmm0, xmm1
+pmaddwd xmm1, xmmword ptr [rsp + 0x20]
+pmaxsw xmm1, xmm5
+pmaxub xmm0, xmm0
+pminsw xmm0, xmm1
+pminub xmm1, xmm1
+pmovmskb eax, xmm0
+pmulhuw xmm0, xmm1
+pmullw xmm0, xmm0
+pmullw xmm0, xmmword ptr [rsp + 0x20]
+pmuludq xmm0, xmm1
+pmuludq xmm0, xmmword ptr [rsp + 0x20]
+por xmm0, xmm0
+por xmm0, xmmword ptr [rsp + 0x20]
+psadbw xmm0, xmm0
+pshufb xmm0, xmm1
+pshufb xmm4, xmmword ptr [rsp + 0x20]
+pshufd xmm0, xmm0, 0x0
+pshufd xmm0, xmmword ptr [rsp + 0x20], 0xf5
+pshufhw xmm0, xmm0, 0x1b
+pshuflw xmm0, xmm0, 0x0
+pslld xmm0, 0x10
+pslld xmm3, xmm0
+pslldq xmm0, 0x1
+psllq xmm0, 0x1
+psllq xmm0, xmm0
+psllw xmm0, 0x3
+psrad xmm0, 0x1
+psrad xmm1, xmm6
+psraw xmm0, 0xe
+psrld xmm0, 0x10
+psrld xmm0, xmm1
+psrldq xmm0, 0x1
+psrlq xmm0, 0x1
+psrlq xmm0, xmm2
+psrlw xmm0, 0x1
+psubb xmm0, xmm1
+psubd xmm0, xmm1
+psubd xmm5, xmmword ptr [rsp + 0x20]
+psubq xmm0, xmm1
+psubq xmm0, xmmword ptr [rsp + 0x20]
+psubusw xmm0, xmm4
+psubw xmm0, xmm1
+psubw xmm0, xmmword ptr [rsp + 0x20]
+punpckhbw xmm0, xmm0
+punpckhdq xmm0, xmm1
+punpckhqdq xmm0, xmm0
+punpckhwd xmm0, xmm0
+punpcklbw xmm0, xmm0
+punpckldq xmm0, xmm0
+punpckldq xmm0, xmmword ptr [rsp + 0x20]
+punpcklqdq xmm0, xmm0
+punpcklqdq xmm3, xmmword ptr [rsp + 0x20]
+punpcklwd xmm0, xmm0
+pxor xmm0, xmm0
+pxor xmm0, xmmword ptr [rsp + 0x20]
+rcpps xmm0, xmm0
+rol ax, 0x8
+rol ax, cl
+rol dl, 0x5
+rol eax, 0x13
+rol r10, 0x10
+rol r11, cl
+rol word ptr [rsp + 0x20], 0x8
+ror al
+ror ax, 0x2
+ror eax
+ror eax, cl
+ror r10, 0x1c
+ror r10, cl
+ror r8
+ror r8d, 0x2
+rorx eax, eax, 0x2
+roundsd xmm0, xmm0, 0x9
+roundss xmm0, xmm0, 0xa
+sar al, 0x4
+sar ax, 0x2
+sar dword ptr [rsp + 0x20], 0xb
+sar dx, cl
+sar eax
+sar eax, 0x10
+sar eax, cl
+sar r10
+sar r10, 0x10
+sar r11, cl
+sbb al, 0x0
+sbb cx, -0x1
+sbb eax, -0x1
+sbb eax, eax
+sbb qword ptr [rsp + 0x20], -0x1
+sbb r10, -0x1
+sbb r10, qword ptr [rsp + 0x20]
+sbb r10, r10
+seta al
+seta byte ptr [rsp + 0x20]
+setae al
+setae byte ptr [rsp + 0x20]
+setb al
+setb byte ptr [rsp + 0x20]
+setbe al
+setbe byte ptr [rsp + 0x20]
+sete al
+sete byte ptr [rsp + 0x20]
+setg al
+setg byte ptr [rsp + 0x20]
+setge al
+setge byte ptr [rsp + 0x20]
+setl al
+setl byte ptr [rsp + 0x20]
+setle al
+setle byte ptr [rsp + 0x20]
+setne al
+setne byte ptr [rsp + 0x20]
+setno al
+setnp al
+setns al
+setns byte ptr [rsp + 0x20]
+seto al
+seto byte ptr [rsp + 0x20]
+setp al
+sets al
+sha256msg1 xmm0, xmm1
+sha256msg2 xmm0, xmm1
+sha256rnds2 xmm1, xmm2, xmm0
+shl al, 0x2
+shl al, cl
+shl ax
+shl ax, 0x6
+shl ax, cl
+shl cl
+shl dword ptr [rsp + 0x20]
+shl dword ptr [rsp + 0x20], 0x10
+shl dword ptr [rsp + 0x20], cl
+shl eax
+shl eax, 0x10
+shl eax, cl
+shl qword ptr [rsp + 0x20], 0x15
+shl r10
+shl r10, 0x10
+shl r10, cl
+shld r10, r11, 0x20
+shld r10, r11, cl
+shlx eax, eax, ecx
+shlx r10, r8, rcx
+shlx rcx, qword ptr [rsp + 0x20], r8
+shr al
+shr al, 0x2
+shr al, cl
+shr ax
+shr ax, 0x2
+shr ax, cl
+shr byte ptr [rsp + 0x20]
+shr dword ptr [rsp + 0x20], 0x18
+shr eax
+shr eax, 0x0
+shr eax, cl
+shr qword ptr [rsp + 0x20], 0x2
+shr qword ptr [rsp + 0x20], cl
+shr r10
+shr r10, 0x10
+shr r10, cl
+shrd r10, r10, 0x1c
+shrd r10, rbx, cl
+shrd r10d, edx, 0x1f
+shrx eax, eax, r11d
+shrx r10, r8, rcx
+shufpd xmm0, xmm0, 0x1
+shufpd xmm0, xmmword ptr [rsp + 0x20], 0x2
+shufps xmm0, xmm0, 0x0
+shufps xmm3, xmmword ptr [rsp + 0x20], 0x30
+sqrtpd xmm0, xmm3
+sqrtps xmm0, xmm0
+sqrtps xmm0, xmmword ptr [rsp + 0x20]
+sqrtsd xmm0, xmm0
+sqrtss xmm0, xmm0
+sub al, -0x1
+sub al, bl
+sub al, byte ptr [rsp + 0x20]
+sub ax, -0x5b
+sub ax, cx
+sub ax, word ptr [rsp + 0x20]
+sub byte ptr [rsp + 0x20], al
+sub dword ptr [rsp + 0x20], 0x1
+sub dword ptr [rsp + 0x20], eax
+sub eax, -0x1
+sub eax, dword ptr [rsp + 0x20]
+sub eax, ebx
+sub qword ptr [rsp + 0x20], 0x1
+sub qword ptr [rsp + 0x20], r10
+sub r10, -0x2
+sub r10, qword ptr [rsp + 0x20]
+sub r10, r10
+sub word ptr [rsp + 0x20], r8w
+subpd xmm0, xmm0
+subpd xmm0, xmmword ptr [rsp + 0x20]
+subps xmm0, xmm0
+subps xmm0, xmmword ptr [rsp + 0x20]
+subsd xmm0, qword ptr [rsp + 0x20]
+subsd xmm0, xmm0
+subss xmm0, dword ptr [rsp + 0x20]
+subss xmm0, xmm0
+test ah, ah
+test al, -0x11
+test ax, 0x2c00
+test ax, ax
+test byte ptr [rsp + 0x20], -0x80
+test byte ptr [rsp + 0x20], al
+test dword ptr [rsp + 0x20], 0x1
+test dword ptr [rsp + 0x20], eax
+test eax, 0x1
+test eax, eax
+test qword ptr [rsp + 0x20], 0x1
+test qword ptr [rsp + 0x20], r10
+test r10, r10
+test r9, -0x2
+tzcnt eax, dword ptr [rsp + 0x20]
+tzcnt eax, eax
+tzcnt r10, rbx
+ucomisd xmm0, qword ptr [rsp + 0x20]
+ucomisd xmm0, xmm0
+ucomiss xmm0, dword ptr [rsp + 0x20]
+ucomiss xmm0, xmm0
+unpckhpd xmm0, xmm0
+unpckhps xmm0, xmm7
+unpcklpd xmm0, xmm0
+unpcklpd xmm0, xmmword ptr [rsp + 0x20]
+unpcklps xmm0, xmm0
+unpcklps xmm0, xmmword ptr [rsp + 0x20]
+vaddsd xmm0, xmm0, qword ptr [rsp + 0x20]
+vaddsd xmm0, xmm0, xmm1
+vaddss xmm0, xmm0, xmm0
+vaddss xmm0, xmm2, dword ptr [rsp + 0x20]
+vaesenc xmm1, xmm1, xmm1
+vaesenc ymm4, ymm4, ymm2
+vaesenclast xmm1, xmm1, xmm2
+vaesenclast ymm4, ymm4, ymm2
+vandps xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vandps xmm2, xmm3, xmm2
+vandps ymm0, ymm0, ymm1
+vblendpd ymm0, ymm0, ymm1, 0xc
+vblendvpd xmm1, xmm2, xmm1, xmm3
+vblendvpd ymm0, ymm0, ymm6, ymm2
+vblendvps ymm0, ymm0, ymm1, ymm2
+vbroadcastf128 ymm0, xmmword ptr [rsp + 0x20]
+vbroadcasti128 ymm0, xmmword ptr [rsp + 0x20]
+vbroadcastsd ymm1, qword ptr [rsp + 0x20]
+vbroadcastss xmm0, dword ptr [rsp + 0x20]
+vbroadcastss ymm0, dword ptr [rsp + 0x20]
+vbroadcastss ymm0, xmm0
+vcmpeqsd xmm0, xmm0, xmm6
+vcmpleps ymm2, ymm2, ymm5
+vcmplesd xmm0, xmm3, xmm0
+vcmplesd xmm2, xmm0, qword ptr [rsp + 0x20]
+vcmpneqsd xmm0, xmm0, xmm6
+vcmpnltsd xmm3, xmm0, qword ptr [rsp + 0x20]
+vcmpordsd xmm2, xmm0, xmm0
+vcomisd xmm0, xmm5
+vcomisd xmm4, qword ptr [rsp + 0x20]
+vcvtdq2pd xmm6, xmm3
+vcvtsd2ss xmm0, xmm6, xmm6
+vcvtsi2sd xmm6, xmm5, eax
+vcvtsi2ss xmm0, xmm5, rax
+vcvtss2sd xmm0, xmm2, xmm2
+vcvttsd2si eax, qword ptr [rsp + 0x20]
+vcvttsd2si ebx, xmm0
+vcvttsd2si r8, xmm0
+vcvttss2si r8, xmm0
+vdivsd xmm1, xmm0, xmm2
+vdivss xmm0, xmm0, xmm1
+vextractf128 xmm1, ymm0, 0x1
+vextracti128 xmm0, ymm0, 0x1
+vfmadd213ps ymm0, ymm1, ymm2
+vfmadd213sd xmm0, xmm3, qword ptr [rsp + 0x20]
+vfmadd213sd xmm0, xmm3, xmm2
+vfmadd213ss xmm1, xmm0, xmm2
+vfmadd231ps ymm2, ymm0, ymm1
+vfmadd231sd xmm0, xmm2, qword ptr [rsp + 0x20]
+vfmadd231sd xmm0, xmm4, xmm5
+vfmadd231ss xmm3, xmm0, xmm1
+vfmsub213sd xmm0, xmm3, qword ptr [rsp + 0x20]
+vfmsub213sd xmm5, xmm6, xmm1
+vfnmadd213sd xmm0, xmm1, qword ptr [rsp + 0x20]
+vfnmadd231sd xmm0, xmm1, qword ptr [rsp + 0x20]
+vfnmadd231sd xmm2, xmm0, xmm1
+vinsertf128 ymm0, ymm0, xmm1, 0x1
+vinserti128 ymm0, ymm1, xmm0, 0x1
+vlddqu ymm0, ymmword ptr [rsp + 0x20]
+vmaxsd xmm0, xmm0, xmm6
+vmaxss xmm0, xmm0, dword ptr [rsp + 0x20]
+vmovapd xmm0, xmm0
+vmovapd xmm0, xmmword ptr [rsp + 0x20]
+vmovapd xmmword ptr [rsp + 0x20], xmm0
+vmovaps xmm0, xmm1
+vmovaps xmm0, xmmword ptr [rsp + 0x20]
+vmovaps xmmword ptr [rsp + 0x20], xmm0
+vmovd dword ptr [rsp + 0x20], xmm0
+vmovd eax, xmm0
+vmovd xmm0, dword ptr [rsp + 0x20]
+vmovd xmm0, eax
+vmovdqa xmm0, xmm2
+vmovdqa xmm0, xmmword ptr [rsp + 0x20]
+vmovdqa xmmword ptr [rsp + 0x20], xmm0
+vmovdqa ymm0, ymm3
+vmovdqu xmm0, xmmword ptr [rsp + 0x20]
+vmovdqu xmmword ptr [rsp + 0x20], xmm0
+vmovdqu ymm0, ymmword ptr [rsp + 0x20]
+vmovdqu ymmword ptr [rsp + 0x20], ymm0
+vmovlps qword ptr [rsp + 0x20], xmm0
+vmovq r10, xmm0
+vmovq xmm0, r10
+vmovq xmm6, qword ptr [rsp + 0x20]
+vmovsd qword ptr [rsp + 0x20], xmm2
+vmovsd xmm0, qword ptr [rsp + 0x20]
+vmovsd xmm4, xmm0, xmm0
+vmovss dword ptr [rsp + 0x20], xmm0
+vmovss xmm0, dword ptr [rsp + 0x20]
+vmovupd xmm0, xmmword ptr [rsp + 0x20]
+vmovupd xmmword ptr [rsp + 0x20], xmm0
+vmovupd ymm0, ymmword ptr [rsp + 0x20]
+vmovupd ymmword ptr [rsp + 0x20], ymm0
+vmovups xmm0, xmmword ptr [rsp + 0x20]
+vmovups xmmword ptr [rsp + 0x20], xmm0
+vmovups ymm0, ymmword ptr [rsp + 0x20]
+vmovups ymmword ptr [rsp + 0x20], ymm0
+vmulps ymm2, ymm2, ymm2
+vmulsd xmm0, xmm0, xmm2
+vmulsd xmm0, xmm1, qword ptr [rsp + 0x20]
+vmulss xmm0, xmm0, dword ptr [rsp + 0x20]
+vmulss xmm2, xmm2, xmm0
+vpackssdw xmm0, xmm0, xmm1
+vpackssdw ymm0, ymm1, ymm0
+vpacksswb ymm3, ymm3, ymm4
+vpackusdw xmm4, xmm4, xmm4
+vpackusdw ymm0, ymm0, ymm1
+vpackuswb xmm4, xmm4, xmm4
+vpackuswb ymm0, ymm0, ymm0
+vpaddb xmm0, xmm1, xmm2
+vpaddb ymm0, ymm0, ymm7
+vpaddd xmm0, xmm0, xmm1
+vpaddd xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpaddd ymm0, ymm0, ymm0
+vpaddd ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpaddq xmm0, xmm0, xmm0
+vpaddq xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpaddq ymm0, ymm0, ymm0
+vpaddq ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpaddw ymm0, ymm0, ymm1
+vpaddw ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpalignr xmm0, xmm0, xmm7, 0x8
+vpalignr ymm0, ymm0, ymm0, 0x8
+vpand xmm0, xmm0, xmm1
+vpand xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpand ymm0, ymm0, ymm0
+vpand ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpandn ymm3, ymm3, ymm4
+vpblendd xmm4, xmm3, xmm4, 0x1
+vpblendd ymm0, ymm0, ymm1, 0xcc
+vpblendd ymm1, ymm1, ymmword ptr [rsp + 0x20], 0x7f
+vpblendvb xmm0, xmm0, xmm4, xmm2
+vpblendvb ymm0, ymm0, ymm1, ymm2
+vpblendw xmm0, xmm2, xmm0, 0x80
+vpbroadcastb xmm1, xmm0
+vpbroadcastb ymm0, byte ptr [rsp + 0x20]
+vpbroadcastb ymm0, xmm0
+vpbroadcastd xmm0, xmm0
+vpbroadcastd xmm1, dword ptr [rsp + 0x20]
+vpbroadcastd ymm0, dword ptr [rsp + 0x20]
+vpbroadcastd ymm0, xmm0
+vpbroadcastq ymm0, xmm0
+vpbroadcastq ymm1, qword ptr [rsp + 0x20]
+vpbroadcastw xmm0, xmm0
+vpbroadcastw ymm0, word ptr [rsp + 0x20]
+vpclmulqdq xmm0, xmm0, xmm0, 0x11
+vpclmulqdq xmm0, xmm0, xmmword ptr [rsp + 0x20], 0x10
+vpclmulqdq ymm0, ymm3, ymm5, 0x0
+vpcmpeqb xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpcmpeqb xmm1, xmm1, xmm0
+vpcmpeqb ymm0, ymm0, ymm0
+vpcmpeqb ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpcmpeqd xmm0, xmm0, xmm0
+vpcmpeqd ymm0, ymm0, ymm0
+vpcmpeqq ymm3, ymm3, ymm2
+vpcmpgtb ymm0, ymm0, ymm1
+vpcmpgtd xmm5, xmm5, xmm4
+vpcmpgtd ymm0, ymm0, ymm1
+vpcmpgtq ymm0, ymm0, ymm2
+vpcmpgtq ymm1, ymm2, ymmword ptr [rsp + 0x20]
+vpcmpgtw ymm0, ymm0, ymm1
+vperm2f128 ymm0, ymm0, ymm1, 0x21
+vperm2i128 ymm0, ymm0, ymm0, 0x11
+vpermd ymm1, ymm2, ymm1
+vpermilps xmm0, xmmword ptr [rsp + 0x20], 0x4e
+vpermq ymm0, ymm0, 0x40
+vpermq ymm1, ymmword ptr [rsp + 0x20], 0x4e
+vpextrb byte ptr [rsp + 0x20], xmm0, 0x2
+vpextrb ecx, xmm1, 0x1
+vpextrq r10, xmm0, 0x1
+vpextrw ecx, xmm0, 0x1
+vpextrw word ptr [rsp + 0x20], xmm0, 0x1
+vpinsrb xmm0, xmm0, eax, 0x3
+vpinsrd xmm0, xmm0, dword ptr [rsp + 0x20], 0x0
+vpinsrd xmm0, xmm6, r8d, 0x0
+vpmaddubsw ymm0, ymm0, ymm1
+vpmaddubsw ymm3, ymm3, ymmword ptr [rsp + 0x20]
+vpmaddwd ymm0, ymm0, ymm1
+vpmaddwd ymm3, ymm3, ymmword ptr [rsp + 0x20]
+vpmaskmovd ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpmaskmovd ymmword ptr [rsp + 0x20], ymm0, ymm2
+vpmaskmovq ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpmaxsd ymm0, ymm2, ymm0
+vpmaxsw ymm0, ymm0, ymm1
+vpmaxub ymm4, ymm3, ymm0
+vpmaxud ymm2, ymm0, ymm1
+vpminsd ymm0, ymm0, ymm1
+vpminsw ymm0, ymm0, ymm3
+vpminsw ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpminub ymm1, ymm0, ymm1
+vpminud xmm0, xmm7, xmm1
+vpminud ymm1, ymm0, ymmword ptr [rsp + 0x20]
+vpmovmskb eax, xmm0
+vpmovmskb eax, ymm0
+vpmovsxbq ymm0, dword ptr [rsp + 0x20]
+vpmovsxdq ymm0, xmm0
+vpmovsxdq ymm0, xmmword ptr [rsp + 0x20]
+vpmovzxbd xmm0, xmm0
+vpmovzxbq ymm3, xmm3
+vpmovzxdq xmm4, xmm4
+vpmovzxwd ymm0, xmm0
+vpmulld xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpmulld ymm0, ymm0, ymm0
+vpmulld ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpmullw ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpor xmm0, xmm0, xmm1
+vpor xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpor ymm0, ymm0, ymm0
+vpor ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpsadbw xmm4, xmm4, xmm3
+vpsadbw ymm0, ymm0, ymm1
+vpshufb xmm0, xmm0, xmm0
+vpshufb xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpshufb ymm0, ymm0, ymm1
+vpshufb ymm2, ymm1, ymmword ptr [rsp + 0x20]
+vpshufd xmm0, xmm0, 0x0
+vpshufd xmm0, xmmword ptr [rsp + 0x20], 0xff
+vpshufd ymm0, ymm0, 0x1b
+vpshufhw xmm0, xmm0, 0xaa
+vpshufhw ymm0, ymm0, 0xe8
+vpshuflw ymm0, ymm0, 0xe8
+vpslld ymm0, ymm0, 0x1f
+vpslldq xmm1, xmm4, 0x8
+vpsllq xmm1, xmm0, 0x38
+vpsllvd xmm0, xmm0, xmm7
+vpsllvd xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpsllvd ymm0, ymm0, ymm1
+vpsllvd ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpsllw ymm0, ymm0, 0x8
+vpsrad xmm0, xmm0, 0x1f
+vpsrad ymm0, ymm0, 0x11
+vpsravd ymm0, ymm0, ymm1
+vpsraw ymm0, ymm0, 0x2
+vpsrld xmm2, xmm2, 0x12
+vpsrld ymm0, ymm0, 0x10
+vpsrldq xmm3, xmm3, 0x8
+vpsrlq xmm0, xmm0, 0x1
+vpsrlvd xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpsrlvd xmm4, xmm4, xmm0
+vpsrlvd ymm0, ymm0, ymm2
+vpsrlw xmm0, xmm7, 0x4
+vpsrlw ymm0, ymm7, 0x4
+vpsubd xmm1, xmm3, xmm7
+vpsubd xmm5, xmm5, xmmword ptr [rsp + 0x20]
+vpsubd ymm0, ymm0, ymm2
+vpsubd ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vpsubq xmm3, xmm3, xmmword ptr [rsp + 0x20]
+vpsubw ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vptest xmm0, xmm0
+vptest ymm0, ymm1
+vpunpckhbw xmm0, xmm0, xmm1
+vpunpckhbw ymm0, ymm0, ymm1
+vpunpckhdq xmm0, xmm2, xmm1
+vpunpckhdq ymm0, ymm0, ymm1
+vpunpckhqdq xmm0, xmm7, xmm7
+vpunpckhqdq ymm0, ymm0, ymm1
+vpunpckhwd ymm0, ymm0, ymm1
+vpunpcklbw xmm0, xmm6, xmm7
+vpunpcklbw ymm0, ymm0, ymm1
+vpunpckldq xmm0, xmm0, xmm1
+vpunpckldq xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpunpckldq ymm0, ymm0, ymm1
+vpunpcklqdq ymm0, ymm0, ymm1
+vpunpcklwd ymm0, ymm0, ymm1
+vpxor xmm0, xmm0, xmm0
+vpxor xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vpxor ymm0, ymm0, ymm1
+vpxor ymm0, ymm0, ymmword ptr [rsp + 0x20]
+vroundsd xmm0, xmm0, xmm0, 0x9
+vroundss xmm0, xmm0, xmm0, 0xa
+vshufpd xmm1, xmm0, xmm0, 0x1
+vshufps ymm0, ymm0, ymm1, 0x88
+vsubpd xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vsubpd xmm1, xmm1, xmm7
+vsubps ymm2, ymm0, ymm2
+vsubsd xmm0, xmm0, qword ptr [rsp + 0x20]
+vsubsd xmm0, xmm0, xmm0
+vsubss xmm0, xmm0, dword ptr [rsp + 0x20]
+vsubss xmm0, xmm7, xmm0
+vtestps ymm0, ymm0
+vucomisd xmm0, qword ptr [rsp + 0x20]
+vucomisd xmm0, xmm0
+vucomiss xmm0, dword ptr [rsp + 0x20]
+vucomiss xmm0, xmm3
+vunpcklps xmm0, xmm0, xmmword ptr [rsp + 0x20]
+vxorpd xmm0, xmm0, xmm0
+vxorpd xmm6, xmm0, xmmword ptr [rsp + 0x20]
+vxorps xmm0, xmm0, xmm0
+vxorps xmm7, xmm7, xmmword ptr [rsp + 0x20]
+vzeroall
+vzeroupper
+xchg byte ptr [rsp + 0x20], al
+xchg dword ptr [rsp + 0x20], eax
+xchg qword ptr [rsp + 0x20], r8
+xchg r10, rbx
+xchg word ptr [rsp + 0x20], ax
+xor al, -0x1
+xor al, al
+xor al, byte ptr [rsp + 0x20]
+xor ax, -0x1
+xor ax, cx
+xor byte ptr [rsp + 0x20], 0x1
+xor byte ptr [rsp + 0x20], al
+xor dword ptr [rsp + 0x20], 0x6a6a6a6a
+xor dword ptr [rsp + 0x20], edx
+xor eax, -0x1
+xor eax, dword ptr [rsp + 0x20]
+xor eax, eax
+xor qword ptr [rsp + 0x20], rax
+xor r10, -0x1
+xor r10, qword ptr [rsp + 0x20]
+xor r10, r10
+xor r8w, word ptr [rsp + 0x20]
+xorpd xmm0, xmm0
+xorpd xmm0, xmmword ptr [rsp + 0x20]
+xorps xmm0, xmm0
+xorps xmm0, xmmword ptr [rsp + 0x20]

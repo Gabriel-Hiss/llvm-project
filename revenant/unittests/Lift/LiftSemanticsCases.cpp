@@ -125,6 +125,36 @@ std::vector<Case> cases() {
           .stack({0x10}).flags(AllFlags));
   add(Case("lock xadd m8", "lock xadd byte ptr [rsp+0x20], cl").r("rcx", 0xF0)
           .stack({0x20}).flags(AllFlags));
+  // CMPXCHG: equal stores the source; different loads the accumulator.
+  add(Case("lock cmpxchg m64 equal", "lock cmpxchg qword ptr [rsp+0x20], rcx")
+          .r("rax", 7).r("rcx", 9).stack({7}).flags(AllFlags));
+  add(Case("lock cmpxchg m64 differ", "lock cmpxchg qword ptr [rsp+0x20], rcx")
+          .r("rax", 7).r("rcx", 9).stack({8}).flags(AllFlags));
+  add(Case("lock cmpxchg m32 differ", "lock cmpxchg dword ptr [rsp+0x20], ecx")
+          .r("rax", 0xffffffff00000005ull).r("rcx", 9).stack({0x100000003ull})
+          .flags(AllFlags));
+  add(Case("lock cmpxchg m8 equal", "lock cmpxchg byte ptr [rsp+0x20], cl")
+          .r("rax", 0x1234).r("rcx", 0x56).stack({0x7734}).flags(AllFlags));
+  add(Case("lock cmpxchg8b equal", "lock cmpxchg8b qword ptr [rsp+0x20]")
+          .r("rax", 1).r("rdx", 2).r("rbx", 3).r("rcx", 4)
+          .stack({0x0000000200000001ull}).flags(AllFlags));
+  add(Case("lock cmpxchg8b differ", "lock cmpxchg8b qword ptr [rsp+0x20]")
+          .r("rax", 1).r("rdx", 2).r("rbx", 3).r("rcx", 4)
+          .stack({0x0000000600000005ull}).flags(AllFlags));
+  // BTS/BTR/BTC with a memory base: CF is the old bit. An imm8 wraps inside
+  // the operand; lock makes the update an atomic or/and/xor.
+  add(Case("bts m64 imm", "bts qword ptr [rsp+0x20], 0x3f")
+          .stack({0x1}).flags(CF));
+  add(Case("lock bts m64 imm set", "lock bts qword ptr [rsp+0x20], 0x0")
+          .stack({0x81}).flags(CF));
+  add(Case("lock bts m64 imm clear", "lock bts qword ptr [rsp+0x20], 0x0")
+          .stack({0x80}).flags(CF));
+  add(Case("lock btr m32 imm", "lock btr dword ptr [rsp+0x20], 0x1f")
+          .stack({0xffffffff80000001ull}).flags(CF));
+  add(Case("lock btc m16 imm wraps", "lock btc word ptr [rsp+0x20], 0x11")
+          .stack({0xabcd0002ull}).flags(CF));
+  add(Case("lock bts m32 reg", "lock bts dword ptr [rsp+0x20], ecx")
+          .r("rcx", 37).stack({0x10, 0x5}).flags(CF));
 
   // Bit scans and counts.
   for (uint64_t X : {0ull, 1ull, 0x80ull, 0x8000000000000000ull,
@@ -332,6 +362,92 @@ std::vector<Case> cases() {
           .stack({B0, B1}).xmm(0, 0, 0));
   add(Case("pslldq", "pslldq xmm0, 5").xmm(0, A0, A1));
   add(Case("psrldq", "psrldq xmm0, 5").xmm(0, A0, A1));
+  // movq stores and copies the low qword only (zlib's window slide stores
+  // two dwords with it; a 16-byte store clobbers the next fields).
+  add(Case("movq m64 store", "movq qword ptr [rsp+0x20], xmm0")
+          .xmm(0, A0, A1).stack({B0, B1, 0}));
+  add(Case("movq xmm reg", "movq xmm0, xmm1").xmm(0, A0, A1).xmm(1, B0, B1));
+  // Formerly opaque in backupD's user code: multiply-add (pmaddwd's double
+  // 0x8000 product wraps, pmaddubsw saturates both ways), sum of absolute
+  // differences, the processor's reciprocal, byte inserts, byte/word
+  // extract stores, lddqu, the crypto memory forms, cpuid and xgetbv.
+  add(Case("pmaddwd xmm,xmm", "pmaddwd xmm0, xmm1").xmm(0, A0, A1).xmm(1, B0, B1));
+  add(Case("pmaddwd xmm,m128", "pmaddwd xmm0, xmmword ptr [rsp+0x20]")
+          .xmm(0, A0, A1).stack({B0, B1}));
+  add(Case("pmaddwd wrap", "pmaddwd xmm0, xmm1")
+          .xmm(0, 0x8000800080008000ull, 0x8000800012340001ull)
+          .xmm(1, 0x8000800080008000ull, 0x80008000ffff7fffull));
+  add(Case("pmaddubsw saturate", "pmaddubsw xmm0, xmm1")
+          .xmm(0, ~0ull, 0xff01ff02ff03ff04ull)
+          .xmm(1, 0x7f7f7f7f7f7f7f7full, 0x8080808080808080ull));
+  add(Case("psadbw", "psadbw xmm0, xmm1").xmm(0, A0, A1).xmm(1, B0, B1));
+  add(Case("rcpps", "rcpps xmm0, xmm1")
+          .xmm(1, 0x3f8000004048f5c3ull, 0xc2c80000bf000000ull));
+  add(Case("pinsrb r32", "pinsrb xmm0, ecx, 13").xmm(0, A0, A1).r("rcx", 0x1234ab));
+  add(Case("pinsrb m8", "pinsrb xmm0, byte ptr [rsp+0x21], 2")
+          .xmm(0, A0, A1).stack({Mem}));
+  add(Case("pextrb m8", "pextrb byte ptr [rsp+0x22], xmm0, 11")
+          .xmm(0, A0, A1).stack({Mem}));
+  add(Case("pextrw m16", "pextrw word ptr [rsp+0x22], xmm0, 5")
+          .xmm(0, A0, A1).stack({Mem}));
+  add(Case("lddqu", "lddqu xmm0, xmmword ptr [rsp+0x21]")
+          .stack({B0, B1, A0}).xmm(0, 1, 2));
+  add(Case("aesenc xmm,m128", "aesenc xmm0, xmmword ptr [rsp+0x20]")
+          .xmm(0, A0, A1).stack({B0, B1}).needs("aes"));
+  add(Case("pclmulqdq xmm,m128", "pclmulqdq xmm0, xmmword ptr [rsp+0x20], 0x11")
+          .xmm(0, A0, A1).stack({B0, B1}).needs("pclmul"));
+  add(Case("sha256rnds2", "sha256rnds2 xmm1, xmm2")
+          .xmm(0, A0, A1).xmm(1, B0, B1).xmm(2, A1, B0).needs("sha"));
+  add(Case("cpuid leaf 0", "xor eax, eax\nxor ecx, ecx\ncpuid")
+          .r("rbx", 0).r("rdx", 0));
+  add(Case("xgetbv", "xor ecx, ecx\nxgetbv").r("rax", 0).r("rdx", 0)
+          .needs("xsave"));
+  add(Case("vpmaddwd ymm", "vpmaddwd ymm2, ymm0, ymm1")
+          .ymm(0, A0, A1, B0, B1).ymm(1, B0, B1, A0, A1).ymm(2, 1, 2, 3, 4)
+          .needs("avx2"));
+  add(Case("vpsadbw ymm", "vpsadbw ymm2, ymm0, ymm1")
+          .ymm(0, A0, A1, B0, B1).ymm(1, B0, B1, A0, A1).ymm(2, 1, 2, 3, 4)
+          .needs("avx2"));
+  add(Case("vpmaddubsw ymm", "vpmaddubsw ymm2, ymm0, ymm1")
+          .ymm(0, A0, A1, B0, B1).ymm(1, B0, B1, A0, A1).ymm(2, 1, 2, 3, 4)
+          .needs("avx2"));
+  add(Case("vbroadcasti128", "vbroadcasti128 ymm0, xmmword ptr [rsp+0x20]")
+          .stack({A0, A1, B0, B1}).ymm(0, 1, 2, 3, 4).needs("avx2"));
+  add(Case("vbroadcastf128", "vbroadcastf128 ymm0, xmmword ptr [rsp+0x20]")
+          .stack({A0, A1, B0, B1}).ymm(0, 1, 2, 3, 4).needs("avx"));
+  // A dynamically realigned frame (`and rsp, -0x40`, as rustc does for
+  // over-aligned locals): an address taken with lea, a push, and stores
+  // through rsp all name the same realigned slots. rax/rbx hold addresses.
+  add(Case("realigned lea", "mov rbx, rsp\nand rsp, -0x40\nsub rsp, 0x40\n"
+                            "lea rax, [rsp+0x10]\nmov qword ptr [rax], rcx\n"
+                            "mov rdx, qword ptr [rsp+0x10]\nmov rsp, rbx")
+          .r("rcx", 0x1122334455667788ull).skip("rax").skip("rbx"));
+  add(Case("realigned push", "mov rbx, rsp\nand rsp, -0x40\nsub rsp, 0x40\n"
+                             "push rcx\nmov rdx, qword ptr [rsp]\npop rsi\n"
+                             "mov rsp, rbx")
+          .r("rcx", 0x0102030405060708ull).skip("rbx"));
+  // rep string ops as the corpus uses them (memcpy/memset inlines): copy and
+  // fill inside the stack window, a destination below its overlapping
+  // source and an empty count included. (A destination inside its source
+  // copies forward byte by byte, which memmove does not; compilers emit
+  // rep movs only for copies whose overlap the source language leaves
+  // undefined.) rsi/rdi end as stack addresses, which differ between runs.
+  const std::initializer_list<uint64_t> Window = {
+      0x0807060504030201ull, 0x100f0e0d0c0b0a09ull, 0x1817161514131211ull,
+      0x201f1e1d1c1b1a19ull, 0x2827262524232221ull, 0x302f2e2d2c2b2a29ull,
+      0x3837363534333231ull, 0x403f3e3d3c3b3a39ull};
+  add(Case("rep movsb", "lea rdi, [rsp+0x20]\nlea rsi, [rsp+0x31]\nmov ecx, 13\nrep movsb")
+          .stack(Window).skip("rsi").skip("rdi"));
+  add(Case("rep movsb overlap down", "lea rdi, [rsp+0x20]\nlea rsi, [rsp+0x23]\nmov ecx, 9\nrep movsb")
+          .stack(Window).skip("rsi").skip("rdi"));
+  add(Case("rep movsb empty", "lea rdi, [rsp+0x20]\nlea rsi, [rsp+0x30]\nxor ecx, ecx\nrep movsb")
+          .stack(Window).skip("rsi").skip("rdi"));
+  add(Case("rep movsq", "lea rdi, [rsp+0x20]\nlea rsi, [rsp+0x40]\nmov ecx, 3\nrep movsq")
+          .stack(Window).skip("rsi").skip("rdi"));
+  add(Case("rep stosb", "lea rdi, [rsp+0x23]\nmov eax, 0x15a\nmov ecx, 11\nrep stosb")
+          .stack(Window).skip("rdi"));
+  add(Case("rep stosd", "lea rdi, [rsp+0x24]\nmov eax, 0x12345678\nmov ecx, 5\nrep stosd")
+          .stack(Window).skip("rdi"));
 
   // VEX 256-bit integer.
   for (const char *Op : {"vpcmpeqb", "vpcmpeqd", "vpcmpeqq", "vpaddd", "vpsubq",
@@ -899,6 +1015,24 @@ std::vector<Case> cases() {
           .stack({0x3ff0000000000000ULL})
           .xmm(1, 0x400921fb54442d18ULL, 0x1111111122222222ULL)
           .xmm(0, 0, 0));
+  // pmovsx/pmovzx widen the low lanes; negative lanes tell the two apart.
+  add(Case("sse4.1 pmovsxbw reg", "pmovsxbw xmm0, xmm1")
+          .xmm(1, 0x80ff7f0102fe8001ULL, 0x1111111111111111ULL)
+          .xmm(0, 0, 0));
+  add(Case("sse4.1 pmovzxwd mem", "pmovzxwd xmm0, qword ptr [rsp+0x20]")
+          .stack({0x8000ffff7fff0001ULL})
+          .xmm(0, 0, 0));
+  add(Case("sse4.1 pmovsxdq reg", "pmovsxdq xmm0, xmm1")
+          .xmm(1, 0x80000000ffffffffULL, 0x2222222222222222ULL)
+          .xmm(0, 0, 0));
+  add(Case("avx2 vpmovsxdq ymm", "vpmovsxdq ymm0, xmm1")
+          .needs("avx2")
+          .xmm(1, 0x80000000ffffffffULL, 0x7fffffff00000001ULL)
+          .ymm(0, 0, 0, 0, 0));
+  add(Case("avx2 vpmovzxbq ymm mem", "vpmovzxbq ymm0, dword ptr [rsp+0x20]")
+          .needs("avx2")
+          .stack({0x00000000ff7f8001ULL})
+          .ymm(0, 0, 0, 0, 0));
 
   // VEX scalar round: the second source is rounded, the upper lanes come
   // from the first source, the mode is the immediate.

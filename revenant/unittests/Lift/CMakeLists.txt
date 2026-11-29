@@ -31,7 +31,8 @@ target_include_directories(RevenantLiftTests PRIVATE
 
 # Differential test: lifted IR, compiled by the JIT, against native x86-64
 # execution of the same bytes (assembled with the build tree's llvm-mc).
-set(LLVM_LINK_COMPONENTS OrcJIT native Support)
+# X86AsmParser: the JIT compiles the inline asm `cpuid` lifts to.
+set(LLVM_LINK_COMPONENTS OrcJIT native X86AsmParser Support)
 revenant_add_unittest(RevenantUnitTests RevenantLiftSemanticsTests
   LiftSemanticsTest.cpp
   LiftSemanticsCases.cpp
@@ -46,7 +47,8 @@ target_link_libraries(RevenantLiftSemanticsTests PRIVATE
   RevenantIR)
 
 target_compile_definitions(RevenantLiftSemanticsTests PRIVATE
-  REVENANT_TEST_LLVM_MC="${LLVM_BUILD_BINARY_DIR}/bin/llvm-mc.exe")
+  REVENANT_TEST_LLVM_MC="${LLVM_BUILD_BINARY_DIR}/bin/llvm-mc.exe"
+  REVENANT_TEST_SWEEP="${CMAKE_CURRENT_SOURCE_DIR}/CorpusSweep.txt")
 
 target_include_directories(RevenantLiftSemanticsTests PRIVATE
   "${LLVM_BUILD_MAIN_SRC_DIR}/lib/Target/X86"
