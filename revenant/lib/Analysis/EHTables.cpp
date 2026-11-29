@@ -86,6 +86,10 @@ std::optional<UnwindRecord> readUnwind(const Image &I, const RuntimeFunction &R)
   uint8_t Count = (*H)[2];
   uint64_t DataOff = 4 + ((Count + 1u) & ~1u) * 2u;
   if (Flags & 4) return std::nullopt; // CHAININFO has no language handler.
+  // Without EHANDLER or UHANDLER there is no handler: the dword after the
+  // codes belongs to the next record (ring's `gcm::Key::new` has none, and
+  // reading one made its neighbours' drop glue "funclets").
+  if (!(Flags & 3)) return std::nullopt;
   auto HandlerRva = u32(I, R.Unwind.wrappingAdd(DataOff));
   if (!HandlerRva) return std::nullopt;
   Va Handler = I.vaOfRva(*HandlerRva);
@@ -247,6 +251,7 @@ void readFuncInfo3(const Image &I, FunctionEH &F, Va HandlerData) {
       auto Action = u32(I, E.wrappingAdd(4));
       if (!To || !Action)
         break;
+      F.UnwindTo.push_back(*To);
       if (*Action)
         F.Cleanups.push_back({I.vaOfRva(*Action), S, *To});
     }
@@ -270,9 +275,11 @@ void readFuncInfo3(const Image &I, FunctionEH &F, Va HandlerData) {
       if (*CatchRva) {
         Va C = I.vaOfRva(*CatchRva);
         for (int32_t J = 0; J < *CatchCount; ++J, C = C.wrappingAdd(20)) {
+          auto Adjectives = u32(I, C);
           auto TypeRva = u32(I, C.wrappingAdd(4));
+          auto CatchObject = i32(I, C.wrappingAdd(8));
           auto HandlerRva = u32(I, C.wrappingAdd(12));
-          if (!TypeRva || !HandlerRva)
+          if (!Adjectives || !TypeRva || !CatchObject || !HandlerRva)
             break;
           std::string Name;
           std::optional<Va> TypeDescriptor;
@@ -282,9 +289,13 @@ void readFuncInfo3(const Image &I, FunctionEH &F, Va HandlerData) {
               Name = *Nme;
           }
           Region.Handlers.push_back(F.Handlers.size());
-          if (*HandlerRva)
+          if (*HandlerRva) {
             F.Handlers.push_back({I.vaOfRva(*HandlerRva), HandlerKind::Catch,
                                   Name, *Lo, TypeDescriptor});
+            if (*CatchObject)
+              F.Handlers.back().CatchObject = *CatchObject;
+            F.Handlers.back().Adjectives = *Adjectives;
+          }
         }
       }
       F.TryRegions.push_back(std::move(Region));
@@ -410,7 +421,13 @@ void readFuncInfo4(const Image &I, FunctionEH &F, Va Data) {
           auto HB = I.dataAt(H, 1);
           if (HB.empty()) break;
           uint8_t Flags = HB[0]; H = H.wrappingAdd(1);
-          if (Flags & 1) if (!fh4int(I, H)) break;
+          uint32_t Adjectives = 0;
+          if (Flags & 1) {
+            auto A = fh4int(I, H);
+            if (!A)
+              break;
+            Adjectives = *A;
+          }
           std::string Name;
           std::optional<Va> TypeDescriptor;
           if (Flags & 2) {
@@ -421,9 +438,14 @@ void readFuncInfo4(const Image &I, FunctionEH &F, Va Data) {
             if (auto TypeName = typeName(I, *TypeDescriptor))
               Name = *TypeName;
           }
-          if (Flags & 4)
-            if (!fh4int(I, H))
+          std::optional<int32_t> CatchObject;
+          if (Flags & 4) {
+            auto Disp = fh4int(I, H);
+            if (!Disp)
               break;
+            if (*Disp)
+              CatchObject = static_cast<int32_t>(*Disp);
+          }
           auto Catch = relativeDword(I, H);
           if (!Catch)
             break;
@@ -450,7 +472,8 @@ void readFuncInfo4(const Image &I, FunctionEH &F, Va Data) {
               F.Handlers.push_back({Target, HandlerKind::Catch, Name,
                                     static_cast<int32_t>(*Lo), TypeDescriptor,
                                     std::vector<Va>(ContinuationVAs.begin(),
-                                                    ContinuationVAs.end())});
+                                                    ContinuationVAs.end()),
+                                    CatchObject, Adjectives});
             }
           }
         }

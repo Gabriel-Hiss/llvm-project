@@ -133,6 +133,14 @@ TEST(EHTablesTest, FollowsTheFuncInfoRvaInX64HandlerData) {
   EXPECT_EQ(EH[0].Handlers[0].Address, Va(0x2300));
   EXPECT_EQ(EH[0].Handlers[0].TypeName, ".H");
 }
+TEST(EHTablesTest, UnwindInfoWithoutHandlerFlagHasNoTables) {
+  // Flags 0: no language handler. The dword after the unwind codes belongs
+  // to the next record; read as a handler and its data, it gave ring's
+  // `gcm::Key::new` a catch handler at its neighbour's drop glue.
+  PeFile PE = makePE(true);
+  PE.Img->Sections[1].Data[0] = 1;
+  EXPECT_TRUE(decodeEHTables(PE).empty());
+}
 TEST(EHTablesTest, DecodesCleanupOnlyFuncInfo3RangesFromIPStates) {
   PeFile PE = makePE(true);
   auto &D = PE.Img->Sections[1].Data;

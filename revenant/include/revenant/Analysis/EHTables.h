@@ -58,6 +58,11 @@ struct EHHandler {
   std::optional<Va> TypeDescriptor;
   /// Catch funclet continuation VAs encoded in FH4 handler metadata.
   std::vector<Va> Continuations;
+  /// MSVC HandlerType: the establisher-frame offset where the runtime
+  /// places the caught object (a pointer to it for a reference catch), and
+  /// the adjectives (`HT_IsReference` = 8).
+  std::optional<int32_t> CatchObject;
+  uint32_t Adjectives = 0;
 };
 
 struct EHCleanup {
@@ -81,6 +86,10 @@ struct FunctionEH {
   std::vector<EHHandler> Handlers;
   std::vector<EHCleanup> Cleanups;
   std::vector<EHCallSite> CallSites;
+  /// MSVC (FuncInfo3) unwind map: `UnwindTo[S]` is the state unwinding
+  /// enters after state S, for every state (Cleanups keeps only the ones
+  /// with an action). Empty for the other models.
+  std::vector<int32_t> UnwindTo;
   /// Runtime handler and metadata record, when the function uses one.
   std::optional<Va> Personality;
   std::optional<Va> Metadata;
