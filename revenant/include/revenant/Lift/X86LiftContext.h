@@ -146,8 +146,9 @@ public:
   /// into VT's element type; lanes beyond the converted ones are zero.
   Value *vecConvert(StringRef Kind, Value *A, Type *VT, unsigned Lanes);
 
-  /// PTEST: ZF = (a & b) == 0, CF = (~a & b) == 0, OF/SF/AF/PF = 0.
-  void ptestOp(Value *A, Value *Bv);
+  /// PTEST: ZF = (a & b) == 0, CF = (~a & b) == 0, OF/SF/AF/PF = 0. With
+  /// `SignBits` (VTESTPS 32, VTESTPD 64) only each element's sign bit counts.
+  void ptestOp(Value *A, Value *Bv, unsigned SignBits = 0);
   Value *tzcntOp(Value *V); // width when V==0 (BMI TZCNT)
   Value *lzcntOp(Value *V);
   Value *popcntOp(Value *V);
@@ -254,6 +255,8 @@ public:
   // ---- bulk memory -----------------------------------------------------------
   void memMove(Value *Dst, Value *Src, Value *Len);
   void memSet(Value *Dst, Value *Val, Value *Len);
+  /// rep stos of a `Bits`-wide accumulator: `Count` copies of `Val`.
+  void memSetPattern(Value *Dst, Value *Val, Value *Count, unsigned Bits);
 
   // ---- prefixes --------------------------------------------------------------
   /// Record a pending prefix. Kind: "lock"|"rep"|"repe"|"repne"|"seg".
@@ -373,6 +376,8 @@ protected:
   DenseMap<MCRegister, AllocaInst *> Slots;      // root reg -> slot
   DenseMap<MCRegister, unsigned> SlotBits;       // root reg -> slot width
   AllocaInst *Flags[NUM_FLAGS] = {};
+  /// The slot of flag `F`, created on first use (DF initialized clear).
+  AllocaInst *flagSlot(FlagId F);
   AllocaInst *X87Stack = nullptr;   // [8 x x86_fp80]
   AllocaInst *X87Top = nullptr;     // i8
   AllocaInst *X87CW = nullptr;      // i16

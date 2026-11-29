@@ -14,6 +14,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/IntrinsicsX86.h"
 
 using namespace llvm;
 using namespace llvm::revenant;
@@ -57,6 +58,30 @@ Value *X86LiftContext::vecOp(StringRef Kind, Type *VT, ArrayRef<Value *> A,
   auto IntOf = [&](Value *V) { return vcast(V, IVT); };
 
   if (Kind == "cmpeq" || Kind == "cmpgt") {
+    // `pcmpeqd xmm9, xmm9` is the all-ones idiom on a register that may be
+    // uninitialized (a callee-saved xmm). Two loads of it become two
+    // independent undefs after mem2reg, and `icmp eq undef, undef` folds
+    // to false: zlib's slide_hash mask turned to zero. The same register
+    // compares equal to itself, never greater.
+    auto loadOf = [](Value *V) -> LoadInst * {
+      while (auto *C = dyn_cast<CastInst>(V))
+        V = C->getOperand(0);
+      return dyn_cast<LoadInst>(V);
+    };
+    LoadInst *L0 = loadOf(A[0]), *L1 = loadOf(A[1]);
+    bool SameReg = A[0] == A[1] || (L0 && L1 && L0 == L1);
+    if (!SameReg && L0 && L1 && L0->getParent() == L1->getParent() &&
+        L0->getPointerOperand() == L1->getPointerOperand() &&
+        isa<AllocaInst>(L0->getPointerOperand())) {
+      SameReg = true;
+      for (Instruction *I = L0->getNextNode(); I && I != L1;
+           I = I->getNextNode())
+        if (I->mayWriteToMemory())
+          SameReg = false;
+    }
+    if (SameReg)
+      return Same(Kind == "cmpeq" ? Constant::getAllOnesValue(IVT)
+                                  : Constant::getNullValue(IVT));
     Value *R = B.CreateICmp(Kind == "cmpeq" ? CmpInst::ICMP_EQ
                                             : CmpInst::ICMP_SGT,
                             IntOf(A[0]), IntOf(A[1]));
@@ -67,6 +92,80 @@ Value *X86LiftContext::vecOp(StringRef Kind, Type *VT, ArrayRef<Value *> A,
     Value *M = IntOf(A[0]);
     Value *Cond = B.CreateICmpSLT(M, Constant::getNullValue(IVT));
     return B.CreateSelect(Cond, Same(A[1]), Same(A[2]));
+  }
+  // Pairwise products summed into twice-as-wide lanes. pmaddwd: signed
+  // words into dwords (0x8000 * 0x8000 twice wraps, as the hardware does).
+  // pmaddubsw: unsigned bytes of the first operand by signed bytes of the
+  // second into signed-saturated words.
+  if (Kind == "pmaddwd" || Kind == "pmaddubsw") {
+    const bool Words = Kind == "pmaddwd";
+    const unsigned Src = Words ? 16 : 8, Cnt = Total / Src;
+    Type *In = vecTy(iN(Src), Cnt), *Wide = vecTy(iN(32), Cnt);
+    Value *X = Words ? B.CreateSExt(vcast(A[0], In), Wide)
+                     : B.CreateZExt(vcast(A[0], In), Wide);
+    Value *P = B.CreateMul(X, B.CreateSExt(vcast(A[1], In), Wide));
+    SmallVector<int, 32> Even, Odd;
+    for (unsigned I = 0; I < Cnt / 2; ++I) {
+      Even.push_back(2 * I);
+      Odd.push_back(2 * I + 1);
+    }
+    Value *Sum = B.CreateAdd(B.CreateShuffleVector(P, Even),
+                             B.CreateShuffleVector(P, Odd));
+    if (Words)
+      return vcast(Sum, VT);
+    Type *ST = Sum->getType();
+    Constant *Lo = ConstantInt::getSigned(ST, -32768);
+    Constant *Hi = ConstantInt::getSigned(ST, 32767);
+    Sum = B.CreateSelect(B.CreateICmpSLT(Sum, Lo), Lo, Sum);
+    Sum = B.CreateSelect(B.CreateICmpSGT(Sum, Hi), Hi, Sum);
+    return vcast(B.CreateTrunc(Sum, vecTy(iN(16), Cnt / 2)), VT);
+  }
+  // psadbw: per 64-bit lane, the sum of the eight absolute byte differences
+  // in the low 16 bits.
+  if (Kind == "psadbw") {
+    const unsigned Cnt = Total / 8;
+    Type *In = vecTy(iN(8), Cnt), *Wide = vecTy(iN(16), Cnt);
+    Value *X = B.CreateZExt(vcast(A[0], In), Wide);
+    Value *Y = B.CreateZExt(vcast(A[1], In), Wide);
+    Value *D = B.CreateSelect(B.CreateICmpUGT(X, Y), B.CreateSub(X, Y),
+                              B.CreateSub(Y, X));
+    Type *QT = vecTy(iN(64), Cnt / 8);
+    Value *R = Constant::getNullValue(QT);
+    for (unsigned L = 0; L < Cnt / 8; ++L) {
+      Value *Lane = constI(0, 64);
+      for (unsigned J = 0; J < 8; ++J)
+        Lane = B.CreateAdd(
+            Lane, B.CreateZExt(B.CreateExtractElement(D, 8 * L + J), iN(64)));
+      R = B.CreateInsertElement(R, Lane, L);
+    }
+    return vcast(R, VT);
+  }
+  // rcpps: the approximation is the processor's own, so only the
+  // instruction reproduces it.
+  if (Kind == "rcp") {
+    Type *FT = vecTy(Type::getFloatTy(Ctx), Total / 32);
+    Intrinsic::ID Id = Total == 128 ? Intrinsic::x86_sse_rcp_ps
+                                    : Intrinsic::x86_avx_rcp_ps_256;
+    return vcast(B.CreateIntrinsic(Id, {}, {vcast(A[0], FT)}), VT);
+  }
+  // addsubps/addsubpd: even lanes subtract, odd lanes add.
+  if (Kind == "addsub") {
+    const unsigned FN = Total / E;
+    Type *FT = vecTy(E == 64 ? Type::getDoubleTy(Ctx) : Type::getFloatTy(Ctx), FN);
+    Value *X = vcast(A[0], FT), *Y = vcast(A[1], FT);
+    SmallVector<int, 16> M;
+    for (unsigned I = 0; I < FN; ++I)
+      M.push_back(I % 2 ? int(FN + I) : int(I));
+    return vcast(B.CreateShuffleVector(B.CreateFSub(X, Y), B.CreateFAdd(X, Y), M),
+                 VT);
+  }
+  if (Kind == "blendi") {
+    // (src1, src2, imm): element I comes from src2 when imm bit I is set.
+    // 16-bit blends reuse the 8-bit immediate in every 128-bit lane.
+    SmallVector<int, 64> M;
+    for (unsigned I = 0; I < N; ++I)
+      M.push_back((Imm >> (I % 8)) & 1 ? int(N + I) : int(I));
+    return Shuf(Same(A[0]), Same(A[1]), M);
   }
   if (Kind == "movmsk") {
     Type *ST = A[0]->getType();

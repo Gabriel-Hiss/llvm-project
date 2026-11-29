@@ -115,7 +115,9 @@ public:
 
   Value *readRegOp(const MCInst &MI, unsigned MIOpNo, Type *Ty);
   Value *readImmOp(const MCInst &MI, unsigned MIOpNo, Type *Ty);
-  Value *memRead(const MCInst &MI, unsigned MIOpNo, Type *Ty);
+  /// Load from the memory operand at \p MIOpNo; a subclass may answer a
+  /// read it can name (an IAT slot) without a load.
+  virtual Value *memRead(const MCInst &MI, unsigned MIOpNo, Type *Ty);
   void memWrite(const MCInst &MI, unsigned MIOpNo, Value *V);
   Value *memReadAddr(Value *AddrI64, Type *Ty);
   void memWriteAddr(Value *AddrI64, Value *V);

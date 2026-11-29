@@ -210,16 +210,24 @@ Value *X86LiftContext::memAddr(const MCInst &MI, unsigned MIOpNo) {
 
 // ---- flags -------------------------------------------------------------------
 
-Value *X86LiftContext::flagRead(FlagId F) {
-  if (!Flags[F])
+// A flag slot the lift creates on first use. DF starts clear: the Win64 ABI
+// guarantees it on entry (a rep string op's index update reads it).
+AllocaInst *X86LiftContext::flagSlot(FlagId F) {
+  if (!Flags[F]) {
     Flags[F] = regSlot(FlagNames[F], iN(1));
-  return B.CreateLoad(iN(1), Flags[F]);
+    if (F == DF)
+      new StoreInst(ConstantInt::getFalse(Ctx), Flags[F],
+                    Flags[F]->getNextNode()->getIterator());
+  }
+  return Flags[F];
+}
+
+Value *X86LiftContext::flagRead(FlagId F) {
+  return B.CreateLoad(iN(1), flagSlot(F));
 }
 
 void X86LiftContext::flagWrite(FlagId F, Value *I1) {
-  if (!Flags[F])
-    Flags[F] = regSlot(FlagNames[F], iN(1));
-  B.CreateStore(B.CreateZExtOrTrunc(I1, iN(1)), Flags[F]);
+  B.CreateStore(B.CreateZExtOrTrunc(I1, iN(1)), flagSlot(F));
 }
 
 Value *X86LiftContext::eflagsIn() { return UndefValue::get(iN(32)); }
@@ -472,14 +480,20 @@ Value *X86LiftContext::flagsShift2(StringRef Name, Value *V, Value *Extra,
   Value *E = zextOrTrunc(Extra, V->getType());
   Value *C = B.CreateZExtOrTrunc(Cnt, iN(64));
   Value *C8 = B.CreateAnd(C, constI(W == 64 ? 63 : 31, 64));
+  // shld: dst = (dst << c) | (src >> (W - c)), the high half of
+  //       (dst:src) << c, i.e. bits [W - c, 2W - c) of dst:src.
+  // shrd: dst = (dst >> c) | (src << (W - c)), the low half of
+  //       (src:dst) >> c.
+  const bool Left = Name == "shld";
+  Value *Hi = Left ? V : E, *Lo = Left ? E : V;
   Value *Wide = B.CreateOr(
-      B.CreateShl(B.CreateZExt(V, iN(2 * W)), constI(W, 2 * W)),
-      B.CreateZExt(E, iN(2 * W)));
+      B.CreateShl(B.CreateZExt(Hi, iN(2 * W)), constI(W, 2 * W)),
+      B.CreateZExt(Lo, iN(2 * W)));
   Value *CW = B.CreateZExtOrTrunc(C8, iN(2 * W));
   Value *Res;
-  if (Name == "shld")
-    Res = B.CreateTrunc(
-        B.CreateLShr(Wide, B.CreateSub(constI(2 * W, 2 * W), CW)), iN(W));
+  if (Left)
+    Res = B.CreateTrunc(B.CreateLShr(Wide, B.CreateSub(constI(W, 2 * W), CW)),
+                        iN(W));
   else
     Res = B.CreateTrunc(B.CreateLShr(Wide, CW), iN(W));
   Value *Is0 = B.CreateICmpEQ(C8, constI(0, 64));
@@ -665,15 +679,26 @@ Value *X86LiftContext::bitTestOp(StringRef Op, Value *Base, Value *Off,
     Value *Elt = B.CreateAShr(Idx, constI(Log2_32(EltWidth), 64));
     Value *Addr =
         B.CreateAdd(MemAddr, B.CreateMul(Elt, constI(EltWidth / 8, 64)));
-    Value *W = memReadAddr(Addr, iN(EltWidth));
     Value *BitOff = B.CreateAnd(Idx, constI(EltWidth - 1, 64));
-    Value *Bit = B.CreateTrunc(
-        B.CreateLShr(W, B.CreateTrunc(BitOff, iN(EltWidth))), iN(1));
+    Value *Shift = B.CreateTrunc(BitOff, iN(EltWidth));
+    Value *Mask = B.CreateShl(constI(1, EltWidth), Shift);
+    auto TestedBit = [&](Value *W) {
+      return B.CreateTrunc(B.CreateLShr(W, Shift), iN(1));
+    };
+    // lock bts/btr/btc is an atomic or/and/xor of the bit; CF is the old
+    // bit. tokio's channel blocks publish ready slots this way.
+    if (Op != "bt" && hasLock()) {
+      Value *Old = Op == "bts"   ? atomicRMW("or", Addr, Mask)
+                   : Op == "btr" ? atomicRMW("and", Addr, B.CreateNot(Mask))
+                                 : atomicRMW("xor", Addr, Mask);
+      flagWrite(CF, TestedBit(Old));
+      return Old;
+    }
+    Value *W = memReadAddr(Addr, iN(EltWidth));
+    Value *Bit = TestedBit(W);
     flagWrite(CF, Bit);
     if (Op == "bt")
       return Bit;
-    Value *Mask =
-        B.CreateShl(constI(1, EltWidth), B.CreateTrunc(BitOff, iN(EltWidth)));
     Value *New;
     if (Op == "bts")
       New = B.CreateOr(W, Mask);
@@ -1136,6 +1161,22 @@ Value *X86LiftContext::vop(StringRef Name, Value *A, Value *Bv,
     Value *O = B.CreateShuffleVector(X, Y, MO);
     return B.CreateBitCast(B.CreateAdd(E, O), IT);
   }
+  if (Name == "pmulh") {
+    // Packed 16-bit multiply, high half of each 32-bit product. Imm 1 is
+    // the signed form (pmulhw), 0 the unsigned one (pmulhuw).
+    bool Signed = Imm != 0;
+    unsigned W = A->getType()->getPrimitiveSizeInBits();
+    Type *IT = iN(W);
+    Type *VT = vecTyOf(B, IT, 16);
+    unsigned NL = llvm::cast<llvm::FixedVectorType>(VT)->getNumElements();
+    Type *WideT = FixedVectorType::get(iN(32), NL);
+    Value *X = As(toInt(A, W), VT);
+    Value *Y = As(toInt(Bv, W), VT);
+    Value *XW = Signed ? B.CreateSExt(X, WideT) : B.CreateZExt(X, WideT);
+    Value *YW = Signed ? B.CreateSExt(Y, WideT) : B.CreateZExt(Y, WideT);
+    Value *Hi = B.CreateLShr(B.CreateMul(XW, YW), 16);
+    return B.CreateBitCast(B.CreateTrunc(Hi, VT), IT);
+  }
   if (Name == "pshufb") {
     // Select each byte with a dynamic lane index. A control byte with its high
     // bit set produces zero.
@@ -1163,6 +1204,15 @@ Value *X86LiftContext::vop(StringRef Name, Value *A, Value *Bv,
                               static_cast<uint64_t>(Imm)),
         iN(128));
   }
+  if (Name == "pinsrb") {
+    // imm[3:0] selects the byte; a register source gives its low byte.
+    Type *VT = vecTyOf(B, iN(128), 8);
+    Value *Vec = As(I128, VT);
+    return B.CreateBitCast(
+        B.CreateInsertElement(Vec, B.CreateTrunc(toInt(Bv, 8), iN(8)),
+                              static_cast<uint64_t>(Imm & 15)),
+        iN(128));
+  }
   if (Name == "pmovmskb") {
     Type *VT = vecTyOf(B, iN(128), 8);
     Value *Vec = As(I128, VT);
@@ -1186,6 +1236,19 @@ Value *X86LiftContext::vop(StringRef Name, Value *A, Value *Bv,
     unsigned EB = static_cast<unsigned>(Imm) & 0xFF;
     Value *Scalar = toInt(A, EB);
     return B.CreateBitCast(B.CreateVectorSplat(W / EB, Scalar), iN(W));
+  }
+  if (Name == "pmovsx" || Name == "pmovzx") {
+    // Imm = width << 16 | source lane bits << 8 | result lane bits.
+    unsigned W = static_cast<unsigned>(static_cast<uint64_t>(Imm) >> 16);
+    unsigned SB = (static_cast<unsigned>(Imm) >> 8) & 0xFF;
+    unsigned DB = static_cast<unsigned>(Imm) & 0xFF;
+    unsigned N = W / DB;
+    Value *Low = toInt(A, N * SB);
+    auto *SrcT = FixedVectorType::get(iN(SB), N);
+    auto *DstT = FixedVectorType::get(iN(DB), N);
+    Value *Lanes = B.CreateBitCast(Low, SrcT);
+    Value *Wide = Name == "pmovsx" ? B.CreateSExt(Lanes, DstT) : B.CreateZExt(Lanes, DstT);
+    return B.CreateBitCast(Wide, iN(W));
   }
   if (Name == "vbroadcastb") {
     Value *X = toInt(A, 8);
@@ -1284,13 +1347,22 @@ Value *X86LiftContext::vop(StringRef Name, Value *A, Value *Bv,
   return nullptr;
 }
 
-void X86LiftContext::ptestOp(Value *A, Value *Bv) {
+void X86LiftContext::ptestOp(Value *A, Value *Bv, unsigned SignBits) {
   unsigned W = A->getType()->getIntegerBitWidth();
   Value *X = toInt(A, W), *Y = toInt(Bv, W);
   Value *Zero = constI(0, W);
-  flagWrite(ZF, B.CreateICmpEQ(B.CreateAnd(X, Y), Zero));
+  // VTESTPS/PD test only each element's sign bit.
+  Value *Keep = nullptr;
+  if (SignBits) {
+    APInt M(W, 0);
+    for (unsigned K = SignBits - 1; K < W; K += SignBits)
+      M.setBit(K);
+    Keep = ConstantInt::get(B.getContext(), M);
+  }
+  auto masked = [&](Value *V) { return Keep ? B.CreateAnd(V, Keep) : V; };
+  flagWrite(ZF, B.CreateICmpEQ(masked(B.CreateAnd(X, Y)), Zero));
   flagWrite(CF,
-            B.CreateICmpEQ(B.CreateAnd(B.CreateNot(X), Y), Zero));
+            B.CreateICmpEQ(masked(B.CreateAnd(B.CreateNot(X), Y)), Zero));
   flagWrite(OF, B.getFalse());
   flagWrite(SF, B.getFalse());
   flagWrite(AF, B.getFalse());
@@ -1435,51 +1507,43 @@ Value *X86LiftContext::lahfVal() {
 
 // ---- cmpxchg ------------------------------------------------------------------------
 
+// The memory forms are atomic (`lock cmpxchg` is how lock-free code claims
+// a cell): a load/select/store pair loses concurrent writes, and a retry
+// loop around it may hoist the load and spin on a stale value.
+static Value *atomicCmpXchg(IRBuilderBase &B, Value *Ptr, Value *Expected,
+                            Value *New) {
+  Value *Pair = B.CreateAtomicCmpXchg(Ptr, Expected, New, MaybeAlign(),
+                                      AtomicOrdering::SequentiallyConsistent,
+                                      AtomicOrdering::SequentiallyConsistent);
+  return B.CreateExtractValue(Pair, 0);
+}
+
 Value *X86LiftContext::cmpxchgOp(Value *Addr, Value *Expected, Value *New) {
-  Value *Old = memReadAddr(Addr, New->getType());
-  Value *Eq = B.CreateICmpEQ(Old, Expected);
-  // Flags come from the subtraction whether or not the store happens.
-  flagsSub(Old, Expected);
-  memWriteAddr(Addr, B.CreateSelect(Eq, New, Old));
+  Value *Old =
+      atomicCmpXchg(B, B.CreateIntToPtr(Addr, ptrTy()), Expected, New);
+  // Flags are `cmp acc, dest` whether or not the store happens.
+  flagsSub(Expected, Old);
   return Old;
 }
 
 void X86LiftContext::cmpxchgPair(Value *Addr, unsigned W) {
-  if (W == 64) {
-    Value *Acc = B.CreateOr(
-        B.CreateZExt(regRead(X86::EAX, iN(32)), iN(64)),
-        B.CreateShl(B.CreateZExt(regRead(X86::EDX, iN(32)), iN(64)),
-                    constI(32, 64)));
-    Value *New = B.CreateOr(
-        B.CreateZExt(regRead(X86::EBX, iN(32)), iN(64)),
-        B.CreateShl(B.CreateZExt(regRead(X86::ECX, iN(32)), iN(64)),
-                    constI(32, 64)));
-    Value *Old = memReadAddr(Addr, iN(64));
-    Value *Eq = B.CreateICmpEQ(Old, Acc);
-    flagWrite(ZF, Eq);
-    memWriteAddr(Addr, B.CreateSelect(Eq, New, Old));
-    Value *Res = B.CreateSelect(Eq, Acc, Old);
-    regWrite(X86::EAX, B.CreateTrunc(Res, iN(32)));
-    regWrite(X86::EDX, B.CreateTrunc(B.CreateLShr(Res, constI(32, 64)),
-                                     iN(32)));
-    return;
-  }
-  Value *Acc = B.CreateOr(
-      B.CreateZExt(regRead(X86::RAX, iN(64)), iN(128)),
-      B.CreateShl(B.CreateZExt(regRead(X86::RDX, iN(64)), iN(128)),
-                  constI(64, 128)));
-  Value *New = B.CreateOr(
-      B.CreateZExt(regRead(X86::RBX, iN(64)), iN(128)),
-      B.CreateShl(B.CreateZExt(regRead(X86::RCX, iN(64)), iN(128)),
-                  constI(64, 128)));
-  Value *Old = memReadAddr(Addr, iN(128));
-  Value *Eq = B.CreateICmpEQ(Old, Acc);
-  flagWrite(ZF, Eq);
-  memWriteAddr(Addr, B.CreateSelect(Eq, New, Old));
-  Value *Res = B.CreateSelect(Eq, Acc, Old);
-  regWrite(X86::RAX, B.CreateTrunc(Res, iN(64)));
-  regWrite(X86::RDX, B.CreateTrunc(B.CreateLShr(Res, constI(64, 128)),
-                                   iN(64)));
+  MCRegister AccLo = W == 64 ? X86::EAX : X86::RAX;
+  MCRegister AccHi = W == 64 ? X86::EDX : X86::RDX;
+  MCRegister NewLo = W == 64 ? X86::EBX : X86::RBX;
+  MCRegister NewHi = W == 64 ? X86::ECX : X86::RCX;
+  unsigned H = W / 2;
+  auto Join = [&](MCRegister Lo, MCRegister Hi) {
+    return B.CreateOr(
+        B.CreateZExt(regRead(Lo, iN(H)), iN(W)),
+        B.CreateShl(B.CreateZExt(regRead(Hi, iN(H)), iN(W)), constI(H, W)));
+  };
+  Value *Acc = Join(AccLo, AccHi);
+  Value *New = Join(NewLo, NewHi);
+  Value *Old = atomicCmpXchg(B, B.CreateIntToPtr(Addr, ptrTy()), Acc, New);
+  flagWrite(ZF, B.CreateICmpEQ(Old, Acc));
+  // On success the accumulator already holds the old value.
+  regWrite(AccLo, B.CreateTrunc(Old, iN(H)));
+  regWrite(AccHi, B.CreateTrunc(B.CreateLShr(Old, constI(H, W)), iN(H)));
 }
 
 // ---- atomics ---------------------------------------------------------------------------
@@ -1567,6 +1631,26 @@ void X86LiftContext::memSet(Value *Dst, Value *Val, Value *Len) {
   B.CreateMemSet(B.CreateIntToPtr(Dst, ptrTy()),
                  B.CreateTrunc(toInt(Val, 8), iN(8)),
                  zextOrTrunc(Len, iN(64)), MaybeAlign(1));
+}
+
+void X86LiftContext::memSetPattern(Value *Dst, Value *Val, Value *Count,
+                                   unsigned Bits) {
+  // rep stosw/stosd/stosq store the whole accumulator per element. A value
+  // whose bytes are all equal (0, 0xCCCCCCCC) is a plain memset.
+  Value *V = zextOrTrunc(toInt(Val, Bits), iN(Bits));
+  Value *N = zextOrTrunc(Count, iN(64));
+  if (auto *C = dyn_cast<ConstantInt>(V)) {
+    const APInt &X = C->getValue();
+    APInt Byte = X.trunc(8);
+    if (X == APInt::getSplat(Bits, Byte)) {
+      B.CreateMemSet(B.CreateIntToPtr(Dst, ptrTy()), constI(Byte.getZExtValue(), 8),
+                     B.CreateMul(N, constI(Bits / 8, 64)), MaybeAlign(1));
+      return;
+    }
+  }
+  B.CreateIntrinsic(Intrinsic::experimental_memset_pattern,
+                    {ptrTy(), iN(Bits), iN(64)},
+                    {B.CreateIntToPtr(Dst, ptrTy()), V, N, B.getFalse()});
 }
 
 // ---- prefixes ----------------------------------------------------------------------------

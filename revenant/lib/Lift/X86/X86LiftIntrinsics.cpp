@@ -123,10 +123,11 @@ Value *X86LiftContext::sha1Op(StringRef Kind, Value *A, Value *Bv,
                 : Kind == "msg1"   ? "x86.sha1msg1"
                                    : "x86.sha1msg2";
   if (Kind == "rnds4")
-    return toInt(B.CreateIntrinsic(x86Intrinsic(N), {DVT},
-                                   {X, Y, constI(Imm, 32)}),
+    return toInt(B.CreateIntrinsic(x86Intrinsic(N), ArrayRef<Type *>(),
+                                   {X, Y, constI(Imm, 8)}),
                  128);
-  return toInt(B.CreateIntrinsic(x86Intrinsic(N), {DVT}, {X, Y}), 128);
+  return toInt(B.CreateIntrinsic(x86Intrinsic(N), ArrayRef<Type *>(), {X, Y}),
+               128);
 }
 
 Value *X86LiftContext::sha256Op(StringRef Kind, Value *A, Value *Bv) {
@@ -135,13 +136,13 @@ Value *X86LiftContext::sha256Op(StringRef Kind, Value *A, Value *Bv) {
   if (Kind == "rnds2") {
     // SHA256RNDS2 uses XMM0 as the third operand implicitly.
     Value *X0 = vcast(regRead(X86::XMM0, iN(128)), DVT);
-    return toInt(
-        B.CreateIntrinsic(x86Intrinsic("x86.sha256rnds2"), {DVT},
-                          {X, Y, X0}),
-        128);
+    return toInt(B.CreateIntrinsic(x86Intrinsic("x86.sha256rnds2"),
+                                   ArrayRef<Type *>(), {X, Y, X0}),
+                 128);
   }
   StringRef N = Kind == "msg1" ? "x86.sha256msg1" : "x86.sha256msg2";
-  return toInt(B.CreateIntrinsic(x86Intrinsic(N), {DVT}, {X, Y}), 128);
+  return toInt(B.CreateIntrinsic(x86Intrinsic(N), ArrayRef<Type *>(), {X, Y}),
+               128);
 }
 
 // ---- scalar FMA -----------------------------------------------------------------
@@ -200,16 +201,24 @@ Value *X86LiftContext::cmpScalar(bool IsSD, Value *Merge, Value *A,
                                  Value *Bv, int64_t Imm) {
   Type *FT = IsSD ? static_cast<Type *>(Type::getDoubleTy(Ctx))
                   : static_cast<Type *>(Type::getFloatTy(Ctx));
-  Type *VT = vecTy(FT, 16 / (FT->getPrimitiveSizeInBits() / 8));
-  Value *X = vcast(A, VT), *Y = vcast(Bv, VT);
-  Value *R = B.CreateIntrinsic(
-      x86Intrinsic(IsSD ? "x86.sse2.cmp.sd" : "x86.sse.cmp.ss"), {VT},
-      {X, Y, constI(Imm, 8)});
-  // Lane 0 = mask, upper lanes from operand A (both SSE and VEX forms).
-  return B.CreateBitCast(B.CreateInsertElement(vcast(Merge, VT),
-                                               B.CreateExtractElement(R, 0ull),
-                                               uint64_t(0)),
-                         iN(128));
+  unsigned Bits = IsSD ? 64 : 32;
+  Type *VT = vecTy(FT, 128 / Bits);
+  Value *X = B.CreateExtractElement(vcast(A, VT), uint64_t(0));
+  Value *Y = B.CreateExtractElement(vcast(Bv, VT), uint64_t(0));
+  // The predicate's low four bits; bit 4 only flips the signaling flavor.
+  static const CmpInst::Predicate Preds[16] = {
+      CmpInst::FCMP_OEQ,   CmpInst::FCMP_OLT, CmpInst::FCMP_OLE,
+      CmpInst::FCMP_UNO,   CmpInst::FCMP_UNE, CmpInst::FCMP_UGE,
+      CmpInst::FCMP_UGT,   CmpInst::FCMP_ORD, CmpInst::FCMP_UEQ,
+      CmpInst::FCMP_ULT,   CmpInst::FCMP_ULE, CmpInst::FCMP_FALSE,
+      CmpInst::FCMP_ONE,   CmpInst::FCMP_OGE, CmpInst::FCMP_OGT,
+      CmpInst::FCMP_TRUE};
+  Value *C = B.CreateFCmp(Preds[Imm & 15], X, Y);
+  // Lane 0 = all ones or zero, upper lanes from the first source.
+  Value *Mask = B.CreateSExt(C, iN(Bits));
+  Type *IVT = vecTy(iN(Bits), 128 / Bits);
+  return B.CreateBitCast(
+      B.CreateInsertElement(vcast(Merge, IVT), Mask, uint64_t(0)), iN(128));
 }
 
 // ---- PCMPxSTRx ---------------------------------------------------------------------
