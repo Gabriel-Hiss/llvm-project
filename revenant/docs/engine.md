@@ -130,7 +130,54 @@ python test/meta-mode/invariant.py --exe <revenant-decompile.exe> --corpus <targ
 The `source` stage runs `rustc -Zrevenant-decompile=<file.ll> -` from the
 fork's stage-1 build (`REVENANT_RUSTC` overrides the path). rustc requires an
 input name, the fork never reads it, and the generated crate comes back on
-stdout.
+stdout. A pair-returning indirect call targets lifted code, so it calls
+through the Rust ABI (rax:rdx), not `extern "C"` (xmm0 for i128). The
+panic runtime entry `__rustc::__rust_start_panic` hands the payload's
+`Box<dyn Any + Send>` (from its vtable's `take_box`) to the host std's
+`resume_unwind`: a lifted throw carries the original image's canary,
+which the host catch rejects as foreign. LLVM's named float constants
+(`+inf`, `-qnan`, `nan(0x1)`) become `f64::from_bits`, and an `i1` call
+argument (or one whose callee prints the parameter as `bool`) is tested
+for its low bit, since no integer `as` reaches a `bool` parameter. The
+memory intrinsics and the C memory routines become `core::ptr::copy` and
+`write_bytes` behind a zero-length guard: a lifted caller hands `memcpy`
+equal pointers, or null with length 0, both of which `core::ptr`'s
+debug checks reject. A signed `icmp` on pointer operands (`len >= 0` on a
+pointer-typed value) compares them as `i64`: Rust orders raw pointers as
+unsigned addresses (a `null` operand is `0i64`, having no pointee type).
+`atomicrmw` is `AtomicUN::from_ptr(p).fetch_<op>(v, SeqCst)`, and `cmpxchg`
+calls the crate's `rv_cmpxchg_uN` (`compare_exchange` with SeqCst, either
+result is the old value); a 128-bit one is `rv_unsupported`.
+
+A call names its callee by the identifier the callee is printed under
+(its debug name, which the lift keeps when it renames a shared library
+name to `sub_<VA>`). A direct call whose arguments or result differ in
+number or in float-ness from the callee's declaration (a `.decl` bound to
+the definition, a library routine linked by name whose lifted signature
+is not the runtime's: backupD's `truncf(f64)` against a 4-parameter
+`truncf`) calls the callee's address as a function pointer typed from the
+call site, in the callee's own ABI (`extern "C"` for a declaration, Rust
+for a lifted definition); a variadic callee is always called directly.
+An indirect call types each argument from its own operand. A return
+prints as `bool` exactly when the IR returns `i1`, whatever the debug
+type says: the body returns an `i1` bare and casts other integers with
+`as _`, and neither reaches the other. `uitofp`/`sitofp` of an `i1` go
+through `u8`/`i8` (true is 1.0 and -1.0), since no `bool as f64` exists,
+and an undefined float (`truncf(float undef)`) is `0.0`.
+
+The fork must stay linear in the module and in each function: backupD's
+650 MB source IR, with one 193k-instruction function of byte shuffles,
+went from never finishing to 4 min. The dump shares one
+`ModuleSlotTracker`, never asks a `void` instruction for its slot, and
+takes every instruction's text from one print of the whole module (an
+annotation writer records each span): `Instruction::print` builds a writer
+that walks all global objects per call. In a body, fresh names resume
+their suffix per base; a pure value is cached for reuse only when bound
+(single-use chains would copy their subtree at every level); inside the
+dispatch loop a bound value reads its function-scope binding even before
+its block is printed (inlining it would unfold the DAG of its operands);
+spilled allocas index their mentions once; and the signedness walk is
+skipped when no param or local carries a DI type.
 
 ## Checking a binary
 
