@@ -58,6 +58,8 @@ public:
     else if (has(N, "NOOP") || has(N, "NOP")) O.Mn = JtMnemonic::Nop;
     else if (has(N, "INT3")) O.Mn = JtMnemonic::Int3;
     else if (has(N, "XCHG")) O.Mn = JtMnemonic::Xchg;
+    O.CondMove = N.starts_with("CMOV");
+    O.SignExt = N.starts_with("MOVSX");
     if (N == "JCC_1" || N == "JCC_2" || N == "JCC_4") {
       if (Count && MI.getOperand(Count - 1).isImm()) {
         switch (MI.getOperand(Count - 1).getImm()) {
@@ -127,12 +129,26 @@ public:
       O.Op0 = JtOpKind::Reg;
       O.Reg0 = Reg(0);
     }
+    // `dec eax` / `inc eax` rebase the index like `sub eax, 1` / `add eax,
+    // 1` (fmt's `dec eax; cmp eax, 0xe; ja` before its jump table).
+    if ((N.starts_with("DEC") || N.starts_with("INC")) && IsReg(0) &&
+        Count <= 2) {
+      O.Mn = N.starts_with("DEC") ? JtMnemonic::Sub : JtMnemonic::Add;
+      O.Op1 = JtOpKind::Imm;
+      O.Imm = 1;
+      O.ImmForm = JtImmForm::I32;
+      return O;
+    }
     if (IsReg(1) && !(N.contains("ri") && IsImm(2))) {
       O.Op1 = JtOpKind::Reg;
       unsigned Src = (N.contains("rr") && IsReg(2) && Reg(1) == Reg(0))
                          ? 2
                          : 1;
       O.Reg1 = Reg(Src);
+      // `movsx eax, bl` / `movzx eax, bx`: the index is only the low bits
+      // of the source register.
+      if (O.Mn == JtMnemonic::Mov || O.Mn == JtMnemonic::Movzx)
+        O.MemSize = has(N, "rr8") ? 1 : has(N, "rr16") ? 2 : 0;
     } else if (IsImm(1) || (N.contains("ri") && IsImm(2))) {
       O.Op1 = JtOpKind::Imm;
       unsigned ImmOp = IsImm(1) ? 1 : 2;
@@ -148,6 +164,27 @@ public:
 
   unsigned fullReg(unsigned Reg) const override {
     return Reg ? getX86SubSuperRegister(Reg, 64).id() : 0;
+  }
+
+  bool writesReg(const Instr &I, unsigned FullReg) const override {
+    if (!MII || !FullReg || I.Inst.getOpcode() >= MII->getNumOpcodes())
+      return false;
+    const MCInstrDesc &D = MII->get(I.Inst.getOpcode());
+    // A call clobbers the Win64 volatile registers; the callee preserves
+    // rbx, rbp, rsi, rdi and r12-r15.
+    if (D.isCall())
+      return FullReg == X86::RAX || FullReg == X86::RCX ||
+             FullReg == X86::RDX || FullReg == X86::R8 ||
+             FullReg == X86::R9 || FullReg == X86::R10 ||
+             FullReg == X86::R11;
+    for (unsigned K = 0; K < D.getNumDefs() && K < I.Inst.getNumOperands(); ++K)
+      if (I.Inst.getOperand(K).isReg() &&
+          fullReg(I.Inst.getOperand(K).getReg().id()) == FullReg)
+        return true;
+    for (MCPhysReg R : D.implicit_defs())
+      if (fullReg(R) == FullReg)
+        return true;
+    return false;
   }
 
   std::unique_ptr<JtFillDecoder> fillDecoder(const Image &Img) const override {

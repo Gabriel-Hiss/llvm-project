@@ -41,6 +41,9 @@ static CmpOperand memCmp(const JtInsn &I) {
   O.Index = I.MemIndex;
   O.Scale = I.MemScale;
   O.Disp = I.MemDisp;
+  if (I.MemSize == 1 || I.MemSize == 2 || I.MemSize == 4)
+    O.Size = static_cast<uint8_t>(I.MemSize);
+  O.Signed = I.SignExt;
   return O;
 }
 
@@ -278,110 +281,123 @@ static std::optional<uint64_t> vaNearestWrite(const JtInsnOps &Ops,
 
 /// The value flowing into `reg` at `Blocks[Dispatch]`'s entry, proven by
 /// walking the CFG backwards: every in-edge's last `lea`/`mov imm` write
-/// to `reg`, recursing into a predecessor that never writes it. Returns a
-/// value only when all resolved paths agree (join of equal bases); any
-/// untraceable write (non-constant producer), conflicting predecessors,
+/// to `reg`, recursing into a predecessor that never writes it. A full-width
+/// register copy (`mov r14, r15`, restoring a base a loop saved with `mov
+/// r15, r14` before reusing r14) continues the walk on the source register
+/// from the copy. Returns a value only when all resolved paths agree (join
+/// of equal bases); any other untraceable write, conflicting predecessors,
 /// or a walk that exceeds the bound makes it `None`. VA order can't prove
 /// this — a function may load a callee-saved base several times on
-/// different paths, and the VA-nearest one need not dominate the
-/// dispatch.
+/// different paths, and the VA-nearest one need not dominate the dispatch.
 static std::optional<uint64_t> flowBaseValue(const JtInsnOps &Ops,
                                              ArrayRef<Instr> Instrs,
                                              ArrayRef<BasicBlock> Blocks,
                                              size_t Dispatch, unsigned Reg) {
-  constexpr size_t MaxSteps = 128;
+  constexpr size_t MaxSteps = 256;
   std::optional<uint64_t> Result;
-  std::set<size_t> Visited;
-  std::vector<size_t> Todo;
-  bool Ambiguous = false;
+  // (block, register, end of the scan inside the block).
+  struct Item {
+    size_t Block;
+    unsigned Reg;
+    size_t End;
+  };
+  std::set<std::pair<size_t, unsigned>> Visited;
+  std::vector<Item> Todo;
 
-  // Constant produced by the last write to `reg` inside `range`, or
-  // `nullopt` when no write exists; `HasUntraceable` when the last write
-  // isn't a constant producer.
-  auto lastConstWrite = [&](size_t Lo, size_t Hi,
-                            bool &HasUntraceable) -> std::optional<uint64_t> {
-    HasUntraceable = false;
+  enum class Write { None, Const, Copy, Opaque };
+  // The last write to `R` inside [Lo, Hi): a constant, a full-width copy
+  // from another register (its position and source), or an opaque write.
+  auto lastWrite = [&](size_t Lo, size_t Hi, unsigned R, uint64_t &Value,
+                       unsigned &Src, size_t &At) -> Write {
     for (size_t I = Hi; I-- > Lo;) {
       JtInsn Ins = Ops.operands(Instrs[I]);
-      if (Ins.Op0 != JtOpKind::Reg || full(Ops, Ins.Reg0) != Reg)
+      if (Ins.Op0 != JtOpKind::Reg || full(Ops, Ins.Reg0) != R) {
+        if (Ops.writesReg(Instrs[I], R))
+          return Write::Opaque;
         continue;
-      if (Ins.Mn == JtMnemonic::Lea || Ins.Mn == JtMnemonic::Mov) {
-        if (Ins.Op1 == JtOpKind::Mem && Ins.MemIpRel)
-          return Ins.MemDisp;
-        if (Ins.Op1 == JtOpKind::Mem && full(Ops, Ins.MemBase) == 0)
-          return Ins.MemDisp;
-        if (Ins.Op1 == JtOpKind::Imm && Ins.ImmForm == JtImmForm::I64)
-          return (uint64_t)Ins.Imm;
       }
-      HasUntraceable = true;
-      return std::nullopt;
+      if (Ins.Mn == JtMnemonic::Lea || Ins.Mn == JtMnemonic::Mov) {
+        if (Ins.Op1 == JtOpKind::Mem && Ins.MemIpRel) {
+          Value = Ins.MemDisp;
+          return Write::Const;
+        }
+        if (Ins.Op1 == JtOpKind::Mem && full(Ops, Ins.MemBase) == 0) {
+          Value = Ins.MemDisp;
+          return Write::Const;
+        }
+        if (Ins.Op1 == JtOpKind::Imm && Ins.ImmForm == JtImmForm::I64) {
+          Value = (uint64_t)Ins.Imm;
+          return Write::Const;
+        }
+        // `mov r14, r15` copies all 64 bits; `mov r14d, r15d` and `cmov`
+        // do not carry a 64-bit base unchanged.
+        if (Ins.Mn == JtMnemonic::Mov && !Ins.CondMove &&
+            Ins.Op1 == JtOpKind::Reg && Ins.Reg0 == full(Ops, Ins.Reg0) &&
+            Ins.Reg1 == full(Ops, Ins.Reg1)) {
+          Src = full(Ops, Ins.Reg1);
+          At = I;
+          return Write::Copy;
+        }
+      }
+      return Write::Opaque;
     }
-    return std::nullopt;
+    return Write::None;
+  };
+
+  auto enqueuePreds = [&](size_t B, unsigned R) {
+    for (size_t I = 0; I < Blocks.size(); ++I)
+      for (const Edge &E : Blocks[I].Edges)
+        if (E.To == Blocks[B].Start && E.Kind != EdgeKind::TailCall) {
+          Todo.push_back({I, R, Blocks[I].InstrsEnd});
+          break;
+        }
   };
 
   // The producer can live inside the dispatch block itself, before the
   // tail window `loadedValue` scans (e.g. `lea` between an earlier jcc
   // and the table load). A write here overrides everything upstream.
-  {
-    bool Untraceable;
-    std::optional<uint64_t> V = lastConstWrite(Blocks[Dispatch].InstrsBegin,
-                                               Blocks[Dispatch].InstrsEnd,
-                                               Untraceable);
-    if (V)
-      return V;
-    if (Untraceable)
-      return std::nullopt;
-  }
-
-  // Seed with the in-edges of the dispatch block.
-  for (size_t I = 0; I < Blocks.size(); ++I) {
-    if (I == Dispatch)
-      continue;
-    for (const Edge &E : Blocks[I].Edges)
-      if (E.To == Blocks[Dispatch].Start) {
-        Todo.push_back(I);
-        break;
-      }
-  }
+  Todo.push_back({Dispatch, Reg, Blocks[Dispatch].InstrsEnd});
   size_t Steps = 0;
+  bool First = true;
   while (!Todo.empty()) {
-    size_t Bi = Todo.back();
+    Item It = Todo.back();
     Todo.pop_back();
-    if (!Visited.insert(Bi).second)
+    // A block re-entered at its end for the same register adds nothing.
+    if (It.End == Blocks[It.Block].InstrsEnd && !First &&
+        !Visited.insert({It.Block, It.Reg}).second)
       continue;
     if (++Steps > MaxSteps)
       return std::nullopt;
-    bool Untraceable;
-    std::optional<uint64_t> Hit = lastConstWrite(Blocks[Bi].InstrsBegin,
-                                                 Blocks[Bi].InstrsEnd,
-                                                 Untraceable);
-    if (Untraceable)
-      return std::nullopt;
-    if (Hit) {
-      if (!Result)
-        Result = Hit;
-      else if (*Result != *Hit) {
-        Ambiguous = true;
-        break;
-      }
-    } else {
-      // No write in this block: inherit from all its predecessors.
-      for (size_t I = 0; I < Blocks.size(); ++I) {
-        if (Visited.count(I))
-          continue;
-        for (const Edge &E : Blocks[I].Edges)
-          if (E.To == Blocks[Bi].Start) {
-            Todo.push_back(I);
-            break;
-          }
+    uint64_t Value = 0;
+    unsigned Src = 0;
+    size_t At = 0;
+    Write W = lastWrite(Blocks[It.Block].InstrsBegin, It.End, It.Reg, Value,
+                        Src, At);
+    // In the dispatch block only its own writes count; its in-edges seed the
+    // walk, and a loop back into it is an ordinary predecessor.
+    if (First) {
+      First = false;
+      if (W == Write::None) {
+        enqueuePreds(It.Block, It.Reg);
+        continue;
       }
     }
+    switch (W) {
+    case Write::Opaque:
+      return std::nullopt;
+    case Write::Const:
+      if (Result && *Result != Value)
+        return std::nullopt;
+      Result = Value;
+      break;
+    case Write::Copy:
+      Todo.push_back({It.Block, Src, At});
+      break;
+    case Write::None:
+      enqueuePreds(It.Block, It.Reg);
+      break;
+    }
   }
-  // A leftover `todo` means predecessor expansion was cut only by
-  // `visited` cycles — equal-value joins are idempotent, so `result`
-  // still describes every path that carried a provable write.
-  if (Ambiguous)
-    return std::nullopt;
   return Result;
 }
 
@@ -774,6 +790,151 @@ guardBound(const JtInsnOps &Ops, ArrayRef<Instr> Instrs,
   return std::tuple{Count, *Operand, WasSub};
 }
 
+/// Whole-CFG facts for the index trace: a value an instruction sets holds at
+/// the dispatch only when every path to the dispatch runs that instruction
+/// (its block dominates the dispatch) and no path from it to the dispatch
+/// rewrites the registers involved. Discovery resolves a table before the
+/// case blocks that loop back to the dispatch exist, so this runs once the
+/// CFG is complete.
+class TracePaths {
+public:
+  TracePaths(const JtInsnOps &Ops, ArrayRef<BasicBlock> Blocks,
+             ArrayRef<Instr> Instrs, size_t Dispatch, Va Entry)
+      : Ops(Ops), Blocks(Blocks), Instrs(Instrs), D(Dispatch),
+        BlockOf(Instrs.size(), SIZE_MAX), Succs(Blocks.size()),
+        Preds(Blocks.size()) {
+    std::map<Va, size_t> ByStart;
+    for (size_t I = 0; I < Blocks.size(); ++I) {
+      ByStart[Blocks[I].Start] = I;
+      for (size_t P = Blocks[I].InstrsBegin;
+           P < Blocks[I].InstrsEnd && P < Instrs.size(); ++P)
+        BlockOf[P] = I;
+    }
+    for (size_t I = 0; I < Blocks.size(); ++I)
+      for (const Edge &E : Blocks[I].Edges) {
+        if (E.Kind == EdgeKind::TailCall)
+          continue;
+        auto It = ByStart.find(E.To);
+        if (It == ByStart.end())
+          continue;
+        Succs[I].push_back(It->second);
+        Preds[It->second].push_back(I);
+      }
+    auto It = ByStart.find(Entry);
+    EntryBlock = It == ByStart.end() ? SIZE_MAX : It->second;
+  }
+
+  /// The one write of `Reg` that reaches `Pos` on every path, or nullopt
+  /// when several do or a path from a root reaches `Pos` without one.
+  std::optional<size_t> uniqueDef(size_t Pos, unsigned Reg) const {
+    size_t X = Pos < BlockOf.size() ? BlockOf[Pos] : SIZE_MAX;
+    if (X == SIZE_MAX)
+      return std::nullopt;
+    for (size_t P = Pos; P-- > Blocks[X].InstrsBegin;)
+      if (Ops.writesReg(Instrs[P], Reg))
+        return P;
+    std::optional<size_t> Def;
+    std::vector<char> Seen(Blocks.size(), 0);
+    std::vector<size_t> Work(Preds[X].begin(), Preds[X].end());
+    if (X == EntryBlock || Preds[X].empty())
+      return std::nullopt;
+    while (!Work.empty()) {
+      size_t B = Work.back();
+      Work.pop_back();
+      if (Seen[B])
+        continue;
+      Seen[B] = 1;
+      std::optional<size_t> Here;
+      for (size_t P = Blocks[B].InstrsEnd; P-- > Blocks[B].InstrsBegin;)
+        if (Ops.writesReg(Instrs[P], Reg)) {
+          Here = P;
+          break;
+        }
+      if (Here) {
+        if (Def && *Def != *Here)
+          return std::nullopt;
+        Def = Here;
+        continue;
+      }
+      if (B == EntryBlock || Preds[B].empty())
+        return std::nullopt;
+      Work.insert(Work.end(), Preds[B].begin(), Preds[B].end());
+    }
+    return Def;
+  }
+
+  /// The value relation set at `Pos` holds at dispatch entry: none of
+  /// `Regs` (64-bit registers) is written on a path from `Pos` to it,
+  /// except by the chain steps the trace already took (`Steps`).
+  bool holds(size_t Pos, ArrayRef<unsigned> Regs,
+             ArrayRef<size_t> Steps) const {
+    size_t X = Pos < BlockOf.size() ? BlockOf[Pos] : SIZE_MAX;
+    if (X == D)
+      return true;
+    if (X == SIZE_MAX)
+      return false;
+    // Blocks that reach the dispatch without passing `X` again: a path
+    // back through `X` runs `Pos` again and sets the value anew.
+    std::vector<char> Reach(Blocks.size(), 0);
+    if (!dominates(X, Reach))
+      return false;
+    auto Writes = [&](size_t P) {
+      if (llvm::is_contained(Steps, P))
+        return false;
+      for (unsigned R : Regs)
+        if (R && Ops.writesReg(Instrs[P], R))
+          return true;
+      return false;
+    };
+    for (size_t P = Pos + 1; P < Blocks[X].InstrsEnd; ++P)
+      if (Writes(P))
+        return false;
+    std::vector<char> Seen(Blocks.size(), 0);
+    std::vector<size_t> Work(Succs[X].begin(), Succs[X].end());
+    while (!Work.empty()) {
+      size_t B = Work.back();
+      Work.pop_back();
+      if (B == D || B == X || Seen[B] || !Reach[B])
+        continue;
+      Seen[B] = 1;
+      for (size_t P = Blocks[B].InstrsBegin; P < Blocks[B].InstrsEnd; ++P)
+        if (Writes(P))
+          return false;
+      Work.insert(Work.end(), Succs[B].begin(), Succs[B].end());
+    }
+    return true;
+  }
+
+private:
+  /// Every path from the entry to the dispatch passes block `X`. `Reach`
+  /// receives the blocks that reach the dispatch without passing `X`.
+  bool dominates(size_t X, std::vector<char> &Reach) const {
+    if (EntryBlock == SIZE_MAX)
+      return false;
+    std::vector<size_t> Work{D};
+    while (!Work.empty()) {
+      size_t B = Work.back();
+      Work.pop_back();
+      if (B == X || Reach[B])
+        continue;
+      Reach[B] = 1;
+      // The entry, or another root (a funclet, an extra discovery root).
+      if (B == EntryBlock || Preds[B].empty())
+        return false;
+      Work.insert(Work.end(), Preds[B].begin(), Preds[B].end());
+    }
+    return true;
+  }
+
+  const JtInsnOps &Ops;
+  ArrayRef<BasicBlock> Blocks;
+  ArrayRef<Instr> Instrs;
+  size_t D;
+  size_t EntryBlock = SIZE_MAX;
+  std::vector<size_t> BlockOf;
+  std::vector<std::vector<size_t>> Succs, Preds;
+};
+
 /// Walk the index register back through mov/movsxd/movzx and offset ops.
 /// When the index was produced by a `movzx b, byte [base + i]` load, the
 /// switch is two-level: `FirstTable` = that byte table.
@@ -782,7 +943,10 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
                              const BasicBlock &Dispatch,
                              const TableAccess &Access,
                              std::optional<CmpOperand> CmpOp,
-                             bool GuardWasSub) {
+                             bool GuardWasSub,
+                             const BasicBlock *GuardB = nullptr,
+                             const TracePaths *Paths = nullptr,
+                             std::optional<uint64_t> GuardCount = std::nullopt) {
   int64_t Offset = 0;
   // `cur` is the location currently holding the index value.
   CmpOperand Cur = regCmp(full(Ops, Access.IndexReg));
@@ -806,9 +970,87 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
     Lo = std::min(Classic, Access.Origin->first);
     Hi = std::max(Dispatch.InstrsEnd, Access.Origin->second);
   }
+  // The guard may sit anywhere in decode order (md4c's block-type switch:
+  // its guard is a join block laid out before unrelated code). Then the
+  // linear window holds another block's writes: scan the dispatch block,
+  // then the guard block, both backwards.
+  SmallVector<size_t, 64> Order;
+  bool SplitGuard = GuardB && GuardB->InstrsEnd != Dispatch.InstrsBegin &&
+                    GuardB->InstrsEnd <= Instrs.size() &&
+                    !(Access.Origin &&
+                      Access.Origin->first <= GuardB->InstrsEnd &&
+                      GuardB->InstrsEnd <= Access.Origin->second);
+  if (SplitGuard) {
+    for (size_t P = Dispatch.InstrsEnd; P-- > Dispatch.InstrsBegin;)
+      Order.push_back(P);
+    // A trampoline predecessor runs between the guard and the dispatch.
+    if (Access.Origin && Access.Origin->second <= Instrs.size() &&
+        (Access.Origin->first < Dispatch.InstrsBegin ||
+         Access.Origin->second > Dispatch.InstrsEnd))
+      for (size_t P = Access.Origin->second; P-- > Access.Origin->first;)
+        if (P < Dispatch.InstrsBegin || P >= Dispatch.InstrsEnd)
+          Order.push_back(P);
+    for (size_t P = GuardB->InstrsEnd; P-- > GuardB->InstrsBegin;)
+      Order.push_back(P);
+  } else {
+    for (size_t P = Hi; P-- > Lo;)
+      Order.push_back(P);
+  }
   bool MatchedCmp = false;
   bool StopScan = false;
-  for (size_t Pos = Hi; Pos-- > Lo && !StopScan;) {
+  // The lifter reads the traced location at dispatch-block entry: only a
+  // write between the trace point and that entry invalidates it.
+  auto writtenAfter = [&](size_t Pos, unsigned Reg) {
+    size_t End = SplitGuard && Pos >= GuardB->InstrsBegin &&
+                         Pos < GuardB->InstrsEnd
+                     ? GuardB->InstrsEnd
+                     : Dispatch.InstrsBegin;
+    for (size_t J = Pos + 1; J < End; ++J) {
+      JtInsn W = Ops.operands(Instrs[J]);
+      if (W.Op0 == JtOpKind::Reg && full(Ops, W.Reg0) == Reg &&
+          W.Mn != JtMnemonic::Cmp)
+        return true;
+    }
+    return false;
+  };
+  // The table load (`movsxd rax, [rcx + r14*4]`) reads the index; what
+  // runs from it to the jump (`add rax, rcx`) only forms the target.
+  size_t LoadPos = SIZE_MAX;
+  for (size_t P = Lo; P < Hi && P < Instrs.size(); ++P) {
+    JtInsn L = Ops.operands(Instrs[P]);
+    if ((L.Mn == JtMnemonic::Mov || L.Mn == JtMnemonic::Movsxd) &&
+        L.Op1 == JtOpKind::Mem && L.MemScale > 1 &&
+        full(Ops, L.MemIndex) == Access.IndexReg)
+      LoadPos = P;
+  }
+  // An instruction outside the dispatch block that writes the traced
+  // register in a way the walk does not model (`mov r14d, 5`, `xor r14d,
+  // r14d`, a call) ends the trace there: the location then holds a value
+  // the walk cannot follow further back, and an older producer in decode
+  // order (rustc's `lea r14, [r10 + 4]` on another path) is not the index
+  // on every path into the dispatch. Inside the dispatch block the lifter
+  // reads the entry value, which such a write has not touched yet.
+  auto unmodelledWrite = [&](size_t Pos, unsigned Reg) {
+    if (LoadPos == SIZE_MAX ||
+        (Pos >= Dispatch.InstrsBegin && Pos < Dispatch.InstrsEnd) ||
+        (Access.Origin && Pos >= LoadPos && Pos < Access.Origin->second))
+      return false;
+    return Ops.writesReg(Instrs[Pos], Reg);
+  };
+  // With the whole CFG: a step relating the traced register to `Regs` at
+  // `Pos` must hold on every path to the dispatch. The writes of steps
+  // already taken (in-place `sub`s on the location) are part of the chain.
+  std::vector<size_t> Steps;
+  auto pathBreaks = [&](size_t Pos, std::initializer_list<unsigned> Regs) {
+    bool B = Paths && !Paths->holds(Pos, ArrayRef<unsigned>(Regs.begin(),
+                                                            Regs.end()),
+                                    Steps);
+    if (!B)
+      Steps.push_back(Pos);
+    return B;
+  };
+  for (size_t K = 0; K < Order.size() && !StopScan; ++K) {
+    size_t Pos = Order[K];
     JtInsn Ins = Ops.operands(Instrs[Pos]);
     // The guard's compare on the tracked location (real `cmp`, or `sub`
     // when the subtraction doubles as the bound check).
@@ -821,11 +1063,17 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
         Ins.Op1 == JtOpKind::Imm && Ins.Op0 == JtOpKind::Reg && CmpOp &&
         *CmpOp == regCmp(full(Ops, Ins.Reg0))) {
       MatchedCmp = true;
+      Steps.push_back(Pos);
       continue;
     }
     if (Cur.Tag == CmpOperand::Kind::Reg) {
-      if (Ins.Op0 != JtOpKind::Reg || full(Ops, Ins.Reg0) != Cur.Reg)
+      if (Ins.Op0 != JtOpKind::Reg || full(Ops, Ins.Reg0) != Cur.Reg) {
+        if (unmodelledWrite(Pos, Cur.Reg)) {
+          StopScan = true;
+          break;
+        }
         continue;
+      }
       bool MovFam = Ins.Mn == JtMnemonic::Mov ||
                     Ins.Mn == JtMnemonic::Movsxd ||
                     Ins.Mn == JtMnemonic::Movzx;
@@ -842,18 +1090,62 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
         // earlier. A constant from far away in decode order belongs to some
         // other switch while this register holds a runtime pointer (a text
         // buffer, a struct field).
-        const unsigned BaseReg = full(Ops, Ins.MemBase);
-        std::optional<uint64_t> BaseVal =
-            strictLoadedValue(Ops, Instrs, Lo, Pos, BaseReg);
+        unsigned BaseReg = full(Ops, Ins.MemBase);
+        unsigned IndexReg = full(Ops, Ins.MemIndex);
+        // The constant a register holds at the load. With the whole CFG it
+        // is the one write that reaches the load, a `lea reg, [rip + k]` or
+        // `mov reg, imm64`. Before that, the nearest write by address
+        // stands in for it: decode order is breadth-first, so the window
+        // may show another block's `lea rax, [table]` right before a load
+        // whose guard block set rax with `mov eax, ebp`.
+        auto constOf = [&](unsigned Reg, bool Window) -> std::optional<uint64_t> {
+          if (Paths) {
+            std::optional<size_t> J = Paths->uniqueDef(Pos, Reg);
+            if (!J)
+              return std::nullopt;
+            return strictLoadedValue(Ops, Instrs, *J, *J + 1, Reg);
+          }
+          if (!Window)
+            return strictLoadedValue(Ops, Instrs, 0, Pos, Reg);
+          std::optional<size_t> Near;
+          for (size_t J = 0; J < Instrs.size(); ++J)
+            if (Instrs[J].Addr < Instrs[Pos].Addr &&
+                (!Near || Instrs[J].Addr > Instrs[*Near].Addr) &&
+                Ops.writesReg(Instrs[J], Reg))
+              Near = J;
+          if (!Near || *Near < Lo)
+            return std::nullopt;
+          return strictLoadedValue(Ops, Instrs, *Near, *Near + 1, Reg);
+        };
+        std::optional<uint64_t> BaseVal = constOf(BaseReg, true);
+        // `[rax + r12]` with r12 the table: x86 encodes either register in
+        // either slot. The index register holding a constant (`lea r12,
+        // [table]`, hoisted anywhere earlier) while the base does not makes
+        // the base the index.
         if (!BaseVal) {
-          BaseVal = strictLoadedValue(Ops, Instrs, 0, Pos, BaseReg);
+          std::optional<uint64_t> IndexVal = constOf(IndexReg, true);
+          if (!IndexVal && !Paths)
+            IndexVal = constOf(IndexReg, false);
+          if (IndexVal && *IndexVal != Ctx.Img.Base.Value &&
+              Ctx.Img.read(Va(*IndexVal + Ins.MemDisp), 1)) {
+            BaseVal = IndexVal;
+            std::swap(BaseReg, IndexReg);
+          }
+        }
+        if (!BaseVal && !Paths) {
+          BaseVal = constOf(BaseReg, false);
           if (BaseVal && *BaseVal != Ctx.Img.Base.Value)
             BaseVal = std::nullopt;
         }
         // No constant base: only an RVA-shaped displacement (the base
         // register then holds the image base) can still name a table. A
-        // zero displacement is a runtime pointer, such as a text buffer.
-        if (!BaseVal && Ins.MemDisp == 0) {
+        // zero displacement is a runtime pointer, such as a text buffer,
+        // and so is the image base itself (its bytes are the PE header).
+        if ((!BaseVal || *BaseVal == Ctx.Img.Base.Value) && Ins.MemDisp == 0) {
+          StopScan = true;
+          break;
+        }
+        if (pathBreaks(Pos, {Cur.Reg, IndexReg})) {
           StopScan = true;
           break;
         }
@@ -863,7 +1155,7 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
           break;
         }
         FirstTable = Va(Ft);
-        Cur = regCmp(full(Ops, Ins.MemIndex));
+        Cur = regCmp(IndexReg);
         continue;
       }
       // The nearest indexed byte load is the table; an older one (the
@@ -877,18 +1169,143 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
       // jump value, not the index — skip it.
       if (MovFam && Ins.Op1 == JtOpKind::Mem && Ins.MemIndex != 0)
         continue;
-      if (MovFam && Ins.Op1 == JtOpKind::Mem) {
-        // Index loaded from a memory slot: track the slot.
+      bool InDispatch =
+          Pos >= Dispatch.InstrsBegin && Pos < Dispatch.InstrsEnd;
+      // Inside the dispatch block the lifter's entry read sees a register
+      // before the block rewrote it: a base written between the entry and
+      // `Pos` no longer holds the value there.
+      auto writtenInDispatchBefore = [&](unsigned Reg) {
+        for (size_t J = Dispatch.InstrsBegin; J < Pos; ++J) {
+          JtInsn W = Ops.operands(Instrs[J]);
+          if (W.Op0 == JtOpKind::Reg && full(Ops, W.Reg0) == Reg &&
+              W.Mn != JtMnemonic::Cmp)
+            return true;
+        }
+        return false;
+      };
+      if (MovFam && !InDispatch && Ins.MemSize && Ins.MemSize < 4 &&
+          (Ins.Op1 == JtOpKind::Mem || Ins.Op1 == JtOpKind::Reg)) {
+        // `movzx edx, byte [rcx + 8]`, `movsx eax, bl` before the dispatch:
+        // the index stays in the register it was extended into, which is
+        // what the table load reads; the slot may be stored to on the way
+        // to the dispatch. Later in-place adds on it are already in `Shift`.
+        StopScan = true;
+        break;
+      } else if (MovFam && Ins.Op1 == JtOpKind::Mem && Ins.CondMove) {
+        // `cmov cur, [m]`: the slot is the index on one condition only.
+        StopScan = true;
+        break;
+      } else if (MovFam && Ins.Op1 == JtOpKind::Mem) {
+        // Index loaded from a memory slot: track the slot when the lifter
+        // can read it again at the dispatch. Before the dispatch block the
+        // slot's address registers must survive until then; the load itself
+        // may overwrite its base (yaml's `mov ecx, [rcx]`), and then the
+        // loaded register is the index.
+        auto Clobbered = [&](unsigned R) {
+          return R && (R == Cur.Reg || writtenAfter(Pos, R));
+        };
+        // Inside the dispatch block the lifter reads the slot at block
+        // entry: an address register the block wrote before the load
+        // (`mov rdx, rcx; mov rax, [rdx]`) names another slot there.
+        auto WrittenInBlock = [&](unsigned R) {
+          if (!R)
+            return false;
+          for (size_t J = Dispatch.InstrsBegin; J < Pos; ++J)
+            if (Ops.writesReg(Instrs[J], R))
+              return true;
+          return false;
+        };
+        if ((!InDispatch && !Ins.MemIpRel &&
+             (Clobbered(full(Ops, Ins.MemBase)) ||
+              Clobbered(full(Ops, Ins.MemIndex)))) ||
+            (InDispatch && (WrittenInBlock(full(Ops, Ins.MemBase)) ||
+                            WrittenInBlock(full(Ops, Ins.MemIndex)))) ||
+            pathBreaks(Pos, {Cur.Reg, full(Ops, Ins.MemBase),
+                             full(Ops, Ins.MemIndex)})) {
+          StopScan = true;
+          break;
+        }
         Cur = memCmp(Ins);
         Shift = 0;
       } else if (MovFam && Ins.Op1 == JtOpKind::Reg) {
+        // `cmov cur, src` copies only when its condition holds. When one of
+        // its two values is a constant that fails the guard (`mov eax, 4;
+        // cmovae rax, rdx; cmp rax, 3; ja`, or `sub rax, 2; cmovb rax, rbx`
+        // with rbx = 4), that value never reaches the table, and the other
+        // one is the index.
+        if (Ins.CondMove) {
+          const unsigned Src = full(Ops, Ins.Reg1);
+          // The constant `Reg` holds at `Pos`: the one write of it that
+          // reaches `Pos` is `mov reg, imm`. Discovery's CFG is partial, so
+          // only the whole-CFG trace can tell; until then the cmov stops it.
+          auto ConstAt = [&](unsigned Reg) -> std::optional<uint64_t> {
+            std::optional<size_t> J = Paths ? Paths->uniqueDef(Pos, Reg)
+                                            : std::nullopt;
+            if (!J)
+              return std::nullopt;
+            JtInsn W = Ops.operands(Instrs[*J]);
+            if (W.Mn != JtMnemonic::Mov || W.CondMove ||
+                W.Op0 != JtOpKind::Reg || full(Ops, W.Reg0) != Reg ||
+                W.Op1 != JtOpKind::Imm || W.Imm < 0)
+              return std::nullopt;
+            return (uint64_t)W.Imm;
+          };
+          const bool Bounded = MatchedCmp && CmpOp && *CmpOp == Cur &&
+                               Pending == 0 && Shift == 0 && GuardCount;
+          auto Fails = [&](std::optional<uint64_t> K) {
+            return Bounded && K && *K >= *GuardCount;
+          };
+          if (Fails(ConstAt(Src))) {
+            // The copied constant fails the guard: the index is `cur` as
+            // it was before the cmov.
+            Steps.push_back(Pos);
+            continue;
+          }
+          if (!Fails(ConstAt(Cur.Reg))) {
+            StopScan = true;
+            break;
+          }
+        }
+        // The lifter reads the traced location at the dispatch: a source
+        // register written again before then (clang -O0 `mov ecx, eax`
+        // after spilling the argument) no longer holds the value, so the
+        // trace stays on the current location.
+        if ((InDispatch ? writtenInDispatchBefore(full(Ops, Ins.Reg1))
+                        : writtenAfter(Pos, full(Ops, Ins.Reg1))) ||
+            pathBreaks(Pos, {Cur.Reg, full(Ops, Ins.Reg1)})) {
+          StopScan = true;
+          break;
+        }
         Cur = regCmp(full(Ops, Ins.Reg1));
         Shift = 0;
+      } else if (Ins.Mn == JtMnemonic::Lea && Ins.Op1 == JtOpKind::Mem &&
+                 Ins.MemBase && !Ins.MemIndex && !Ins.MemIpRel) {
+        // `lea ecx, [rax - 0x101]` (lua's token switch): the index is
+        // another register plus a constant. The trace ends on that
+        // register: the window is linear, and a load further back may sit
+        // in a block that is no predecessor (lua's binop switch).
+        unsigned Base = full(Ops, Ins.MemBase);
+        if ((InDispatch ? writtenInDispatchBefore(Base)
+                        : writtenAfter(Pos, Base)) ||
+            pathBreaks(Pos, {Cur.Reg, Base})) {
+          StopScan = true;
+          break;
+        }
+        int64_t Disp = (int64_t)(int32_t)Ins.MemDisp;
+        Pending += Disp;
+        Offset -= Disp;
+        Cur = regCmp(Base);
+        Shift = 0;
+        StopScan = true;
+        break;
       } else if (Ins.Mn == JtMnemonic::Sub && Ins.Op1 == JtOpKind::Imm) {
         // `sub cur, K` on the guard's operand is the bound check itself
         // (clang -O0 `sub rax,9; ja`), not a base offset.
         if (!MatchedCmp && CmpOp && *CmpOp == Cur) {
           MatchedCmp = true;
+        } else if (pathBreaks(Pos, {Cur.Reg})) {
+          StopScan = true;
+          break;
         } else {
           // cur = cur_old - K: the earlier value was larger.
           Pending -= immVal(Ins);
@@ -896,17 +1313,28 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
           Shift += immVal(Ins);
         }
       } else if (Ins.Mn == JtMnemonic::Add && Ins.Op1 == JtOpKind::Imm) {
+        if (pathBreaks(Pos, {Cur.Reg})) {
+          StopScan = true;
+          break;
+        }
         Pending += immVal(Ins);
         Offset -= immVal(Ins);
         Shift -= immVal(Ins);
-      } else if (Ins.Mn == JtMnemonic::And && Ins.Op1 == JtOpKind::Imm) {
-        // `and cur, MASK` caps the case value at MASK (GCC `-O0` masked
-        // dispatch: `and eax,7Fh`, no `cmp` guard). The mask is a bound,
-        // not a value shift: the trace stays on `cur` with no offset
-        // change.
-      } else if (Ins.Mn == JtMnemonic::Shr && Ins.Op1 == JtOpKind::Imm) {
-        // `shr cur, K` keeps the low masked bits: no offset change
-        // either.
+      } else if ((Ins.Mn == JtMnemonic::And || Ins.Mn == JtMnemonic::Shr ||
+                  Ins.Mn == JtMnemonic::Shl || Ins.Mn == JtMnemonic::Imul ||
+                  Ins.Mn == JtMnemonic::Xchg) &&
+                 (Pos < Dispatch.InstrsBegin || Pos >= Dispatch.InstrsEnd)) {
+        // `and cur, MASK` before the dispatch (lua's `and eax, 0x7f`
+        // opcode field) changes the value: the masked register, read at
+        // dispatch entry, is the index, and its source (the whole
+        // instruction word) is not. Inside the dispatch block the entry
+        // value is still unmasked (`mov eax, ecx; and eax, 1; jmp
+        // [r9 + rax*8]`), so the trace goes on to the source.
+        StopScan = true;
+        break;
+      } else if (unmodelledWrite(Pos, Cur.Reg)) {
+        StopScan = true;
+        break;
       }
     } else {
       // Writes to the tracked memory slot.
@@ -916,11 +1344,21 @@ static IndexTrace traceIndex(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
         continue;
       if (Ins.Mn == JtMnemonic::Mov && Ins.Op1 == JtOpKind::Reg) {
         // `mov [m], reg` — the slot was stored from a register.
+        if (writtenAfter(Pos, full(Ops, Ins.Reg1))) {
+          StopScan = true;
+          break;
+        }
         Cur = regCmp(full(Ops, Ins.Reg1));
       } else if (Ins.Mn == JtMnemonic::Sub && Ins.Op1 == JtOpKind::Imm) {
         Offset += immVal(Ins);
       } else if (Ins.Mn == JtMnemonic::Add && Ins.Op1 == JtOpKind::Imm) {
         Offset -= immVal(Ins);
+      } else if (Ins.Mn == JtMnemonic::Mov && Ins.Op1 == JtOpKind::Imm &&
+                 (Pos < Dispatch.InstrsBegin || Pos >= Dispatch.InstrsEnd)) {
+        // `mov [m], 5`: a constant stored on this path; the slot read at
+        // the dispatch is the index, whatever an older store wrote.
+        StopScan = true;
+        break;
       }
     }
   }
@@ -1171,7 +1609,7 @@ unboundedEntries(const JumpTableCtx &Ctx, const TableAccess &Access,
 static std::optional<JumpTableInfo>
 resolveUnbounded(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
                  ArrayRef<Instr> Instrs, const BasicBlock &B,
-                 const TableAccess &Access) {
+                 const TableAccess &Access, const TracePaths *Paths) {
   // Without .pdata there is no code region to bound the walk; the
   // section itself becomes the region (in_own falls back).
   uint64_t Cap = 4096;
@@ -1182,7 +1620,7 @@ resolveUnbounded(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
       Cap = std::min<uint64_t>(Cap, 65536);
   }
   IndexTrace It = traceIndex(Ctx, Ops, Instrs, B, Access, std::nullopt,
-                             false);
+                             false, nullptr, Paths);
   Va EnumBase = It.Tr.Kind == Trace::TwoLevel ? It.Tr.FirstTable
                                                : Access.Table;
   auto LimIt = Ctx.Limits.find(EnumBase);
@@ -1243,7 +1681,7 @@ resolveUnbounded(const JumpTableCtx &Ctx, const JtInsnOps &Ops,
 std::optional<JumpTableInfo>
 resolveJumpTable(const JumpTableCtx &Ctx, const TargetHooks &Hooks,
                  ArrayRef<BasicBlock> Blocks, ArrayRef<Instr> Instrs,
-                 size_t Dispatch) {
+                 size_t Dispatch, std::optional<Va> PathEntry) {
   const JtInsnOps *Ops = Hooks.jumpTableInsnOps();
   if (!Ops || Dispatch >= Blocks.size() ||
       Blocks[Dispatch].InstrsEnd == 0 ||
@@ -1259,6 +1697,10 @@ resolveJumpTable(const JumpTableCtx &Ctx, const TargetHooks &Hooks,
   auto Access = describeTable(Ctx, *Ops, Blocks, Instrs, Dispatch, Jmp);
   if (!Access)
     return std::nullopt;
+  std::optional<TracePaths> Paths;
+  if (PathEntry)
+    Paths.emplace(*Ops, Blocks, Instrs, Dispatch, *PathEntry);
+  const TracePaths *P = Paths ? &*Paths : nullptr;
 
   // Guard: a predecessor block ending in a jcc that lands on this
   // block. Several jcc predecessors may exist (a shared dispatch tail,
@@ -1276,14 +1718,15 @@ resolveJumpTable(const JumpTableCtx &Ctx, const TargetHooks &Hooks,
       continue;
     auto &[Count, CmpOp, WasSub] = *Gb;
     IndexTrace It =
-        traceIndex(Ctx, *Ops, Instrs, B, *Access, CmpOp, WasSub);
+        traceIndex(Ctx, *Ops, Instrs, B, *Access, CmpOp, WasSub,
+                   &Blocks[Guard], P, Count);
     if (It.Tr.Kind == Trace::Unmatched)
       continue;
     Picked = std::tuple{Guard, Count, CmpOp, WasSub, It};
     break;
   }
   if (!Picked)
-    return resolveUnbounded(Ctx, *Ops, Instrs, B, *Access);
+    return resolveUnbounded(Ctx, *Ops, Instrs, B, *Access, P);
   auto &[Guard, Count, GuardCmpOp, GuardWasSub, It] = *Picked;
   Trace Tr = It.Tr;
 
@@ -1385,7 +1828,7 @@ resolveJumpTable(const JumpTableCtx &Ctx, const TargetHooks &Hooks,
       EnumBase = Tr.FirstTable;
     }
   } else {
-    return resolveUnbounded(Ctx, *Ops, Instrs, B, *Access);
+    return resolveUnbounded(Ctx, *Ops, Instrs, B, *Access, P);
   }
   if (Targets.empty())
     return std::nullopt;

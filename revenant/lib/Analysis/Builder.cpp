@@ -699,6 +699,50 @@ struct Builder {
         Own.emplace_back(Va(0), It->second.second);
     }
     analysis_detail::buildChunks(F, Own);
+    retraceSwitchIndexes();
+  }
+
+  /// Discovery resolves each table before the case blocks that loop back to
+  /// its dispatch exist, so a producer of the index found in decode order
+  /// may sit on one path only. Over the whole CFG, re-resolve each switch:
+  /// when it reaches the same targets, its index location and case values
+  /// take the whole-CFG trace.
+  void retraceSwitchIndexes() {
+    const std::vector<Range> Ranges = codeRegion();
+    const std::set<Va> LocalRefs(RipRefs.begin(), RipRefs.end());
+    JumpTableCtx Ctx{Img, Ranges, LocalRefs, SharedRipRefs, Limits};
+    for (size_t I = 0; I < F.Blocks.size(); ++I) {
+      BasicBlock &D = F.Blocks[I];
+      if (!D.SwitchIndex)
+        continue;
+      std::optional<JumpTableInfo> R =
+          resolveJumpTable(Ctx, Hooks, F.Blocks, F.Instrs, I, Start);
+      if (!R || !R->IndexLoc || *R->IndexLoc == *D.SwitchIndex)
+        continue;
+      std::map<Va, const std::vector<int64_t> *> Cases;
+      for (const auto &[Target, Values] : R->Targets)
+        Cases[Target] = &Values;
+      // Same targets, each reached by as many case values: only the
+      // numbering moves. A different bound would send real indices to the
+      // default edge.
+      std::map<Va, size_t> Old;
+      for (const Edge &E : D.Edges)
+        if (E.Kind == EdgeKind::Switch)
+          Old[E.To] = E.SwitchValues.size();
+        else if (E.Kind == EdgeKind::TailCall)
+          Old[E.To] = SIZE_MAX;
+      if (Old.size() != Cases.size() ||
+          !llvm::all_of(Old, [&](const auto &KV) {
+            auto It = Cases.find(KV.first);
+            return It != Cases.end() &&
+                   (KV.second == SIZE_MAX || It->second->size() == KV.second);
+          }))
+        continue;
+      for (Edge &E : D.Edges)
+        if (E.Kind == EdgeKind::Switch)
+          E.SwitchValues = *Cases[E.To];
+      D.SwitchIndex = R->IndexLoc;
+    }
   }
   std::vector<Range> ownCodeRanges() const {
     auto It = PdataGroups.find(Start);

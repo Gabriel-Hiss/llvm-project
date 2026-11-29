@@ -128,10 +128,15 @@ struct JtInsn {
   uint64_t MemDisp = 0;
   /// Whether the address base is instruction pointer relative.
   bool MemIpRel = false;
-  /// Byte size of a `mov`/`movzx`/`movsxd` memory load (0 when unknown).
+  /// Byte size of a `mov`/`movzx`/`movsx`/`movsxd` source: a memory load,
+  /// or a narrow register (`movsx eax, bl` = 1). 0 when unknown or full.
   uint32_t MemSize = 0;
+  /// `movsx`/`movsxd`: the narrow source is sign-extended.
+  bool SignExt = false;
   /// Condition code for `JtCond`-mapped jcc opcodes.
   JtCond Cond = JtCond::Other;
+  /// `cmov`: a `Mov` that copies only when its condition holds.
+  bool CondMove = false;
 };
 
 /// What `extend_filler_tail` needs from one decode: byte length, whether
@@ -163,6 +168,9 @@ public:
   /// 64-bit parent register (iced `full_register`); pass-through for
   /// registers that have no wider parent, 0 for "no register".
   virtual unsigned fullReg(unsigned Reg) const = 0;
+  /// Whether `I` writes 64-bit register `FullReg` or any part of it:
+  /// explicit and implicit defs; a call clobbers the volatile registers.
+  virtual bool writesReg(const Instr &I, unsigned FullReg) const = 0;
   /// A fresh byte-stream decoder over `img` for filler tail scans.
   virtual std::unique_ptr<JtFillDecoder>
   fillDecoder(const Image &Img) const = 0;
@@ -196,11 +204,15 @@ struct JumpTableCtx {
 };
 
 /// Try to resolve the indirect `jmp` terminating `Blocks[Dispatch]`
-/// through a jump table (Rust `jump_table::resolve`).
+/// through a jump table (Rust `jump_table::resolve`). With `PathEntry` (the
+/// function's entry block start, given once `Blocks` is the whole CFG), an
+/// index-trace step counts only when its block dominates the dispatch and no
+/// path from it to the dispatch rewrites the registers it relates.
 std::optional<JumpTableInfo>
 resolveJumpTable(const JumpTableCtx &Ctx, const TargetHooks &Hooks,
                  llvm::ArrayRef<BasicBlock> Blocks,
-                 llvm::ArrayRef<Instr> Instrs, size_t Dispatch);
+                 llvm::ArrayRef<Instr> Instrs, size_t Dispatch,
+                 std::optional<Va> PathEntry = std::nullopt);
 
 /// Byte spans of the jump table feeding `Blocks[Dispatch]`'s indirect
 /// jump, for dispatches `resolveJumpTable` left unresolved (Rust
