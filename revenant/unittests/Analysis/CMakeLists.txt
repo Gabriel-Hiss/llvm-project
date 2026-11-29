@@ -18,6 +18,7 @@ revenant_add_unittest(RevenantUnitTests RevenantAnalysisTests
 
 revenant_add_unittest(RevenantUnitTests RevenantClassifyTests
   ClassifyTest.cpp
+  PairReturnsTest.cpp
   PARTIAL_SOURCES_INTENDED)
 
 target_link_libraries(RevenantAnalysisTests PRIVATE
@@ -32,6 +33,9 @@ target_link_libraries(RevenantClassifyTests PRIVATE
   RevenantObject
   RevenantTargetX86
   RevenantDisasm)
+# PairReturnsTest reaches the scanner's private header.
+target_include_directories(RevenantClassifyTests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../lib/CAPI)
 
 target_compile_definitions(RevenantClassifyTests PRIVATE
   REVENANT_TEST_C_O2="C:/Users/User/RustroverProjects/Revenant/target/parity/c-o2/c-o2.exe"
