@@ -672,6 +672,70 @@ TEST(LiftFunction, RecursiveLeafPreservesSiblingRegs) {
   EXPECT_TRUE(FoundCall) << "no call_ptr call in main";
 }
 
+TEST(LiftFunction, CallKeepsRegistersNoNestedCalleeWrites) {
+  // MSVC built SQLite's `sqlite3RowSetTest` to store through r11 after
+  // calling the static `rowSetListToTree`, which calls a helper and never
+  // writes r11. Undefining r11 at the call made the store UB and deleted the
+  // rest of the caller.
+  //   A: mov r11, rcx; call B; mov [r11], rax; ret
+  //   B: call C; ret
+  //   C: mov eax, 1; ret
+  std::vector<uint8_t> Code(0x26, 0xcc);
+  const std::vector<uint8_t> A = {0x49, 0x89, 0xcb, 0xe8, 0x08, 0x00, 0x00,
+                                  0x00, 0x49, 0x89, 0x03, 0xc3};
+  const std::vector<uint8_t> B = {0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3};
+  const std::vector<uint8_t> Cc = {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3};
+  std::copy(A.begin(), A.end(), Code.begin());
+  std::copy(B.begin(), B.end(), Code.begin() + 0x10);
+  std::copy(Cc.begin(), Cc.end(), Code.begin() + 0x20);
+  auto Img = std::make_shared<Image>();
+  Img->Base = Va(0x140000000);
+  Section Sec;
+  Sec.Name = ".text";
+  Sec.SecVa = Va(0x140001000);
+  Sec.Vsize = Code.size();
+  Sec.Data = Code;
+  Sec.Flags = SectionFlags::rx();
+  Img->Sections.push_back(Sec);
+  auto D = Disasm::create(*Img);
+  ASSERT_TRUE(!!D) << toString(D.takeError());
+  Program P = emptyProgram(Img);
+  auto add = [&](uint64_t Off, const std::vector<uint8_t> &Bytes) {
+    FuncRecord R = singleBlockFunc(
+        P, D->decodeSlice(Va(Sec.SecVa.Value + Off), Bytes));
+    return P.Functions.emplace(R.Start, R).first->second;
+  };
+  const FuncRecord RA = add(0, A);
+  add(0x10, B);
+  add(0x20, Cc);
+  lift::Signatures Sigs;
+  lift::Signature SA;
+  SA.Params = {{lift::ParamLoc::reg(llvm::X86::RCX), 64, false, std::nullopt}};
+  Sigs.Funcs.emplace(RA.Start, SA);
+  lift::Signature SB;
+  SB.Ret = lift::RetLoc{false, 64};
+  Sigs.Funcs.emplace(Va(0x140001010), SB);
+  llvm::LLVMContext C;
+  llvm::Module M("nested_clobber", C);
+  auto Lifted = lift::liftFunction(M, P, RA, *D, &Sigs, nullptr,
+                                   /*RunPasses=*/true);
+  ASSERT_FALSE(!Lifted) << toString(Lifted.takeError());
+  ASSERT_FALSE(verifyModule(M, &llvm::errs()));
+  const llvm::StoreInst *Store = nullptr;
+  for (llvm::BasicBlock &BB : *Lifted->Fn)
+    for (llvm::Instruction &I : BB)
+      if (auto *S = llvm::dyn_cast<llvm::StoreInst>(&I))
+        Store = S;
+  std::string Text;
+  llvm::raw_string_ostream(Text) << *Lifted->Fn;
+  ASSERT_NE(Store, nullptr) << "the store after the call was deleted:\n"
+                            << Text;
+  const llvm::Value *Ptr = Store->getPointerOperand()->stripPointerCasts();
+  if (auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr))
+    Ptr = ITP->getOperand(0);
+  EXPECT_EQ(Ptr, Lifted->Fn->getArg(0)) << "r11 still holds the argument";
+}
+
 TEST(LiftFunction, WritableDataGlobalIsNotConstant) {
   // Writable image data (a stored-to slot such as the security cookie) keeps
   // the file's bytes as its initializer but must not be `constant`, or the
@@ -819,6 +883,245 @@ TEST(LiftFunction, OutgoingStackArgumentIsReadAtTheCallSite) {
           Call = CB;
   ASSERT_NE(Call, nullptr);
   EXPECT_FALSE(llvm::isa<llvm::UndefValue>(Call->getArgOperand(4)));
+}
+
+TEST(LiftFunction, RegisterLoadedImportIsCalledDirectly) {
+  // minecalc-o3 0x140004280 loads `mov rdi, [CloseHandle]` (0x1400042a0)
+  // and calls rdi. The IAT slot's file bytes are the hint/name RVA: lifted
+  // as image data, the call target folded to that number and the
+  // recompiled program jumped to it.
+  auto Fx = open(REVENANT_TEST_PARITY "/minecalc-o3/minecalc.exe");
+  ASSERT_TRUE(Fx.has_value());
+  Program P = analyze(*Fx->Pe, *createX86TargetHooks());
+  auto It = P.Functions.find(Va(0x140004280));
+  ASSERT_NE(It, P.Functions.end());
+  llvm::LLVMContext C;
+  llvm::Module M("iat_register_load", C);
+  auto Lifted = lift::liftFunction(M, P, It->second, *Fx->Dis, nullptr, nullptr,
+                                   /*RunPasses=*/true);
+  ASSERT_FALSE(!Lifted) << toString(Lifted.takeError());
+  ASSERT_FALSE(verifyModule(M, &llvm::errs()));
+  bool CallsImport = false;
+  for (llvm::BasicBlock &BB : *Lifted->Fn)
+    for (llvm::Instruction &I : BB)
+      if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        auto *Callee = CB->getCalledOperand()->stripPointerCasts();
+        EXPECT_FALSE(llvm::isa<llvm::ConstantExpr>(Callee) &&
+                     llvm::isa<llvm::ConstantInt>(
+                         llvm::cast<llvm::ConstantExpr>(Callee)->getOperand(0)))
+            << "call through a constant address";
+        if (auto *F = llvm::dyn_cast<llvm::Function>(Callee))
+          CallsImport |= F->getName() == "CloseHandle";
+      }
+  EXPECT_TRUE(CallsImport);
+}
+
+TEST(LiftFunction, FuncletOwnsItsBodyAmongParentBytes) {
+  // minecalc-o0's cleanup funclet 0x1400021f0 jumps to its drop loop at
+  // 0x1400021d9, inside the parent's .pdata range but never reached by the
+  // parent's flow. As a tail call to no function, the lifted funclet
+  // trapped whenever a panic unwound through the parent.
+  auto Fx = open(REVENANT_TEST_PARITY "/minecalc-o0/minecalc.exe");
+  ASSERT_TRUE(Fx.has_value());
+  Program P = analyze(*Fx->Pe, *createX86TargetHooks());
+  auto It = P.Functions.find(Va(0x1400021f0));
+  ASSERT_NE(It, P.Functions.end());
+  const FuncRecord &F = It->second;
+  const Va Loop(0x1400021d9);
+  bool Owns = false;
+  for (const BlockRec &B : F.Blocks)
+    Owns |= P.Img->Base.wrappingAdd(B.Start) == Loop;
+  EXPECT_TRUE(Owns) << "funclet does not own its loop block";
+}
+
+TEST(LiftFunction, StackArgumentOfRealignedFrameReadsTheStoredSlot) {
+  // backupD's sub_14020E330 realigns rsp (`and rsp, -0x80`), stores a
+  // call's fifth argument at [rsp+0x20] and calls. The stores address the
+  // realigned frame; the call read the argument from the static frame
+  // instead, which nothing wrote, and the callee dropped a null Arc.
+  //   push rbp; mov rbp, rsp; and rsp, -0x80; sub rsp, 0x40
+  //   mov [rsp+0x20], rcx; call callee; mov rsp, rbp; pop rbp; ret
+  //   callee: ret
+  const std::vector<uint8_t> Code = {
+      0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0x80, 0x48, 0x83, 0xec,
+      0x40, 0x48, 0x89, 0x4c, 0x24, 0x20, 0xe8, 0x05, 0x00, 0x00, 0x00,
+      0x48, 0x89, 0xec, 0x5d, 0xc3, 0xc3};
+  auto Img = std::make_shared<Image>();
+  Img->Base = Va(0x140000000);
+  Section Sec;
+  Sec.Name = ".text";
+  Sec.SecVa = Va(0x140001000);
+  Sec.Vsize = Code.size();
+  Sec.Data = Code;
+  Sec.Flags = SectionFlags::rx();
+  Img->Sections.push_back(Sec);
+  auto D = Disasm::create(*Img);
+  ASSERT_TRUE(!!D) << toString(D.takeError());
+  std::vector<Instr> Block = D->decodeSlice(
+      Sec.SecVa, llvm::ArrayRef<uint8_t>(Code).drop_back());
+  Program P = emptyProgram(Img);
+  FuncRecord R = singleBlockFunc(P, Block);
+  const Va Callee(0x14000101b);
+  P.Functions[Callee] = singleBlockFunc(P, D->decodeSlice(Callee, {0xc3}));
+  lift::Signatures Sigs;
+  lift::Signature Caller;
+  Caller.Params.push_back(
+      {lift::ParamLoc::reg(llvm::X86::RCX), 64, false, std::nullopt});
+  Sigs.Funcs[R.Start] = Caller;
+  lift::Signature S;
+  S.Params.push_back({lift::ParamLoc::stack(0x28), 64, false, std::nullopt});
+  Sigs.Funcs[Callee] = S;
+  llvm::LLVMContext C;
+  llvm::Module M("realigned_stack_arg", C);
+  auto Lifted = lift::liftFunction(M, P, R, *D, &Sigs, nullptr,
+                                   /*RunPasses=*/true);
+  ASSERT_FALSE(!Lifted) << toString(Lifted.takeError());
+  ASSERT_FALSE(verifyModule(M, &llvm::errs()));
+  const llvm::CallBase *Call = nullptr;
+  for (llvm::BasicBlock &BB : *Lifted->Fn)
+    for (llvm::Instruction &I : BB)
+      if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I))
+        if (CB->arg_size() == 1)
+          Call = CB;
+  ASSERT_NE(Call, nullptr);
+  EXPECT_EQ(Call->getArgOperand(0)->stripPointerCasts(), Lifted->Fn->getArg(0))
+      << "the fifth argument is the value the caller stored";
+}
+
+TEST(LiftFunction, LockedCompareExchangeStaysAtomic) {
+  // tokio's mutexes claim a cell with `lock cmpxchg`. Lifted as a load,
+  // select and store, a concurrent write between them was lost and a retry
+  // loop spun on a hoisted load; backupD's recompiled runtime hung or
+  // resumed a finished future.
+  //   lock cmpxchg [rcx], rdx; lock cmpxchg8b [rcx]; ret
+  const std::vector<uint8_t> Code = {0xf0, 0x48, 0x0f, 0xb1, 0x11, 0xf0,
+                                     0x0f, 0xc7, 0x09, 0xc3};
+  auto Img = std::make_shared<Image>();
+  Img->Base = Va(0x140000000);
+  Section Sec;
+  Sec.Name = ".text";
+  Sec.SecVa = Va(0x140001000);
+  Sec.Vsize = Code.size();
+  Sec.Data = Code;
+  Sec.Flags = SectionFlags::rx();
+  Img->Sections.push_back(Sec);
+  auto D = Disasm::create(*Img);
+  ASSERT_TRUE(!!D) << toString(D.takeError());
+  std::vector<Instr> Block = D->decodeSlice(Sec.SecVa, Code);
+  Program P = emptyProgram(Img);
+  FuncRecord R = singleBlockFunc(P, Block);
+  llvm::LLVMContext C;
+  llvm::Module M("locked_cmpxchg", C);
+  auto Lifted = lift::liftFunction(M, P, R, *D, nullptr, nullptr,
+                                   /*RunPasses=*/true);
+  ASSERT_FALSE(!Lifted) << toString(Lifted.takeError());
+  ASSERT_FALSE(verifyModule(M, &llvm::errs()));
+  std::vector<unsigned> Widths;
+  unsigned Stores = 0;
+  for (llvm::BasicBlock &BB : *Lifted->Fn)
+    for (llvm::Instruction &I : BB) {
+      if (auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+        EXPECT_EQ(CX->getSuccessOrdering(),
+                  llvm::AtomicOrdering::SequentiallyConsistent);
+        Widths.push_back(CX->getNewValOperand()->getType()->getIntegerBitWidth());
+      }
+      Stores += llvm::isa<llvm::StoreInst>(I);
+    }
+  EXPECT_EQ(Widths, (std::vector<unsigned>{64, 64}));
+  EXPECT_EQ(Stores, 0u) << "the exchange writes memory only through cmpxchg";
+}
+
+TEST(LiftFunction, LockedBitTestAndSetIsAtomicOr) {
+  // tokio's channel blocks publish ready slots with `lock bts [reg+0x80], 0`.
+  // Lifted as a load, or and store, a concurrent sender's bit was lost.
+  //   lock bts qword [rcx+0x80], 0; lock btr dword [rcx], edx; ret
+  const std::vector<uint8_t> Code = {0xf0, 0x48, 0x0f, 0xba, 0xa9, 0x80,
+                                     0x00, 0x00, 0x00, 0x00, 0xf0, 0x0f,
+                                     0xb3, 0x11, 0xc3};
+  auto Img = std::make_shared<Image>();
+  Img->Base = Va(0x140000000);
+  Section Sec;
+  Sec.Name = ".text";
+  Sec.SecVa = Va(0x140001000);
+  Sec.Vsize = Code.size();
+  Sec.Data = Code;
+  Sec.Flags = SectionFlags::rx();
+  Img->Sections.push_back(Sec);
+  auto D = Disasm::create(*Img);
+  ASSERT_TRUE(!!D) << toString(D.takeError());
+  std::vector<Instr> Block = D->decodeSlice(Sec.SecVa, Code);
+  Program P = emptyProgram(Img);
+  FuncRecord R = singleBlockFunc(P, Block);
+  llvm::LLVMContext C;
+  llvm::Module M("locked_bts", C);
+  auto Lifted = lift::liftFunction(M, P, R, *D, nullptr, nullptr,
+                                   /*RunPasses=*/true);
+  ASSERT_FALSE(!Lifted) << toString(Lifted.takeError());
+  ASSERT_FALSE(verifyModule(M, &llvm::errs()));
+  std::vector<std::pair<llvm::AtomicRMWInst::BinOp, unsigned>> Ops;
+  unsigned Stores = 0;
+  for (llvm::BasicBlock &BB : *Lifted->Fn)
+    for (llvm::Instruction &I : BB) {
+      if (auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I))
+        Ops.push_back({RMW->getOperation(),
+                       RMW->getType()->getIntegerBitWidth()});
+      Stores += llvm::isa<llvm::StoreInst>(I);
+    }
+  EXPECT_EQ(Ops, (std::vector<std::pair<llvm::AtomicRMWInst::BinOp, unsigned>>{
+                     {llvm::AtomicRMWInst::Or, 64},
+                     {llvm::AtomicRMWInst::And, 32}}));
+  EXPECT_EQ(Stores, 0u) << "the bit is written only through atomicrmw";
+}
+
+TEST(LiftFunction, StringGlobalCoversAWiderRead) {
+  // sha2's SHA-NI rounds add their constants straight from memory, and the
+  // string scan reads `Ts\ne` at the head of one 16-byte row (Rust text has
+  // no NUL to end it). A 4-byte string global left the row's last 12 bytes
+  // undefined; the optimizer folded them to zero and every digest changed.
+  //   paddd xmm0, [rip + 0xff8] (-> 0x140002000); ret
+  const std::vector<uint8_t> Code = {0x66, 0x0f, 0xfe, 0x05, 0xf8,
+                                     0x0f, 0x00, 0x00, 0xc3};
+  const std::vector<uint8_t> Row = {0x54, 0x73, 0x0a, 0x65, 0xbb, 0x0a,
+                                    0x6a, 0x76, 0x2e, 0xc9, 0xc2, 0x81,
+                                    0x85, 0x2c, 0x72, 0x92};
+  auto Img = std::make_shared<Image>();
+  Img->Base = Va(0x140000000);
+  Section Text;
+  Text.Name = ".text";
+  Text.SecVa = Va(0x140001000);
+  Text.Vsize = Code.size();
+  Text.Data = Code;
+  Text.Flags = SectionFlags::rx();
+  Img->Sections.push_back(Text);
+  Section Data;
+  Data.Name = ".rdata";
+  Data.SecVa = Va(0x140002000);
+  Data.Vsize = Row.size();
+  Data.Data = Row;
+  Data.Flags = SectionFlags::r();
+  Img->Sections.push_back(Data);
+  auto D = Disasm::create(*Img);
+  ASSERT_TRUE(!!D) << toString(D.takeError());
+  std::vector<Instr> Block = D->decodeSlice(Text.SecVa, Code);
+  Program P = emptyProgram(Img);
+  (*P.Strings)[Data.SecVa] = "Ts\ne";
+  FuncRecord R = singleBlockFunc(P, Block);
+  llvm::LLVMContext C;
+  llvm::Module M("string_wide_read", C);
+  auto Lifted = lift::liftFunction(M, P, R, *D, nullptr, nullptr,
+                                   /*RunPasses=*/false);
+  ASSERT_FALSE(!Lifted) << toString(Lifted.takeError());
+  ASSERT_FALSE(verifyModule(M, &llvm::errs()));
+  const llvm::GlobalVariable *Row16 = nullptr;
+  for (const llvm::GlobalVariable &G : M.globals())
+    if (ir::getGlobalVA(G) == Data.SecVa.Value)
+      Row16 = &G;
+  ASSERT_NE(Row16, nullptr);
+  auto *Init = llvm::dyn_cast<llvm::ConstantDataArray>(Row16->getInitializer());
+  ASSERT_NE(Init, nullptr);
+  llvm::StringRef Bytes = Init->getRawDataValues();
+  EXPECT_EQ(Bytes, llvm::StringRef(reinterpret_cast<const char *>(Row.data()),
+                                   Row.size()));
 }
 
 } // end anonymous namespace
