@@ -63,6 +63,7 @@ add_llvm_library(RevenantClangCore DISABLE_LLVM_LINK_LLVM_DYLIB
   BinaryFormat
   Core
   Support
+  TransformUtils
   )
 
 clang_target_link_libraries(RevenantClangCore PRIVATE

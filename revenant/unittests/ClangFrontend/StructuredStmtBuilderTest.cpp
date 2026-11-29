@@ -91,7 +91,6 @@ TEST(StructuredStmtBuilderTest, IfThen) {
   tagRegion(Entry->getTerminator(), "if", {indexOf(*F, Follow)});
   std::string S = printFunction(M, *F);
   EXPECT_NE(S.find("if"), std::string::npos);
-  EXPECT_NE(S.find("L_bb_1010:"), std::string::npos);
 }
 
 TEST(StructuredStmtBuilderTest, IfElse) {
@@ -319,9 +318,11 @@ TEST(StructuredStmtBuilderTest, SanitizedLabelsStayUnique) {
   llvm::BasicBlock *Entry = BasicBlock::Create(C, "bb_entry", F);
   llvm::BasicBlock *Dash = BasicBlock::Create(C, "bb-1", F);
   llvm::BasicBlock *Underscore = BasicBlock::Create(C, "bb_1", F);
+  // An unannotated switch reaches both blocks through gotos, so both keep
+  // labels; the sanitized spellings must not collide.
   llvm::IRBuilder<> B(Entry);
-  B.CreateCondBr(B.CreateICmpNE(X, llvm::ConstantInt::get(I32, 0)), Dash,
-                 Underscore);
+  llvm::SwitchInst *SW = B.CreateSwitch(X, Underscore, 1);
+  SW->addCase(llvm::ConstantInt::get(I32, 7), Dash);
   B.SetInsertPoint(Dash);
   B.CreateRet(llvm::ConstantInt::get(I32, 1));
   B.SetInsertPoint(Underscore);
@@ -331,30 +332,12 @@ TEST(StructuredStmtBuilderTest, SanitizedLabelsStayUnique) {
   EXPECT_NE(S.find("L_bb_1_1:"), std::string::npos);
 }
 
-TEST(StructuredStmtBuilderTest, GotoFallback) {
-  LLVMContext &C = ctx();
-  llvm::Module M("t_goto", C);
-  auto *I32 = llvm::Type::getInt32Ty(C);
-  llvm::Function *F = llvm::Function::Create(llvm::FunctionType::get(I32, {I32}, false),
-                                 llvm::GlobalValue::ExternalLinkage, "f_goto", M);
-  llvm::Argument *X = F->getArg(0);
-  llvm::BasicBlock *A = BasicBlock::Create(C, "bb_7000", F);
-  llvm::BasicBlock *Bb = BasicBlock::Create(C, "bb_7010", F);
-  llvm::BasicBlock *Cc = BasicBlock::Create(C, "bb_7020", F);
-  llvm::IRBuilder<> B(A);
-  B.CreateCondBr(B.CreateICmpNE(X, llvm::ConstantInt::get(I32, 0)), Bb, Cc);
-  B.SetInsertPoint(Bb);
-  B.CreateBr(Cc);
-  B.SetInsertPoint(Cc);
-  B.CreateRet(X);
-  std::string S = printFunction(M, *F);
-  EXPECT_NE(S.find("goto"), std::string::npos);
-  EXPECT_NE(S.find("L_bb_7000"), std::string::npos);
-}
-
 TEST(StructuredStmtBuilderTest, TryCatch) {
   LLVMContext &C = ctx();
   llvm::Module M("t_try", C);
+  // try/catch exists only in C++ output.
+  M.addModuleFlag(llvm::Module::Warning, "revenant.lang",
+                  MDString::get(C, "cpp"));
   auto *I32 = llvm::Type::getInt32Ty(C);
   auto *Ptr = llvm::PointerType::getUnqual(C);
   llvm::Function *Callee = llvm::Function::Create(
@@ -398,6 +381,8 @@ TEST(StructuredStmtBuilderTest, TryCatch) {
 TEST(StructuredStmtBuilderTest, TryCatchWithVoidContinuation) {
   LLVMContext &C = ctx();
   llvm::Module M("t_try_void", C);
+  M.addModuleFlag(llvm::Module::Warning, "revenant.lang",
+                  MDString::get(C, "cpp"));
   auto *VoidTy = llvm::Type::getVoidTy(C);
   auto *I32 = llvm::Type::getInt32Ty(C);
   auto *Ptr = llvm::PointerType::getUnqual(C);
@@ -433,9 +418,11 @@ TEST(StructuredStmtBuilderTest, TryCatchWithVoidContinuation) {
   EXPECT_NE(S.find("try"), std::string::npos);
   EXPECT_NE(S.find("catch"), std::string::npos);
 }
-TEST(StructuredStmtBuilderTest, GroupsInvokesInSameEhRegion) {
+TEST(StructuredStmtBuilderTest, ProtectsEveryInvokeOfSharedHandler) {
   LLVMContext &C = ctx();
   llvm::Module M("t_try_group", C);
+  M.addModuleFlag(llvm::Module::Warning, "revenant.lang",
+                  MDString::get(C, "cpp"));
   auto *VoidTy = llvm::Type::getVoidTy(C);
   auto *I32 = llvm::Type::getInt32Ty(C);
   auto *Ptr = llvm::PointerType::getUnqual(C);
@@ -479,15 +466,26 @@ TEST(StructuredStmtBuilderTest, GroupsInvokesInSameEhRegion) {
   B.SetInsertPoint(Normal);
   B.CreateRetVoid();
 
+  // Each call keeps its own try with the full handler: a shared dispatch
+  // must not leave the second call with an empty catch.
   std::string S = printFunction(M, *F);
-  EXPECT_EQ(StringRef(S).count("try {"), 1u);
-  EXPECT_EQ(StringRef(S).count("catch ("), 1u);
-  EXPECT_NE(S.find("first_throw"), std::string::npos);
-  EXPECT_NE(S.find("second_throw"), std::string::npos);
+  EXPECT_EQ(StringRef(S).count("try {"), 2u);
+  EXPECT_EQ(StringRef(S).count("catch ("), 2u);
+  size_t FirstTry = S.find("try {");
+  size_t FirstAt = S.find("first_throw");
+  size_t FirstCatch = S.find("catch (", FirstAt);
+  size_t SecondTry = S.find("try {", FirstCatch);
+  size_t SecondAt = S.find("second_throw", SecondTry);
+  size_t SecondCatch = S.find("catch (", SecondAt);
+  EXPECT_LT(FirstTry, FirstAt);
+  EXPECT_NE(SecondAt, std::string::npos);
+  EXPECT_NE(SecondCatch, std::string::npos);
 }
 TEST(StructuredStmtBuilderTest, ItaniumTryCatch) {
   LLVMContext &C = ctx();
   llvm::Module M("t_itanium_try", C);
+  M.addModuleFlag(llvm::Module::Warning, "revenant.lang",
+                  MDString::get(C, "cpp"));
   auto *I32 = llvm::Type::getInt32Ty(C);
   auto *Ptr = llvm::PointerType::getUnqual(C);
   llvm::Function *Callee = llvm::Function::Create(

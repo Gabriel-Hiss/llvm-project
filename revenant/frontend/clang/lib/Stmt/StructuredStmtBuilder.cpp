@@ -28,17 +28,23 @@
 #include "revenant/Clang/TypeBuilder.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/StmtCXX.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Support/Casting.h"
 
 using namespace clang;
@@ -47,6 +53,109 @@ using namespace llvm;
 namespace revenant::clangx {
 
 namespace {
+
+/// Gives every unwind edge its own EH dispatch: an unwind destination
+/// shared by several invokes (one cleanup for every call in a scope), or by
+/// several cleanups that unwind on to it (an unwind-map chain), is cloned,
+/// with its funclet blocks, for each edge but the first. The builder spells
+/// a handler inside the try of its invoke, so a shared handler would print
+/// in one try and be missing (no rethrow either) from the others. Cloning a
+/// cleanup gives the pad it unwinds to a second user, so this runs to a
+/// fixed point. Clones go after the original blocks, so the region indices
+/// of the original CFG stay valid.
+void uniqueEHPads(Function &F) {
+  for (bool Changed = true; Changed;) {
+  Changed = false;
+  MapVector<BasicBlock *, SmallVector<Instruction *, 4>> Users;
+  for (BasicBlock &BB : F) {
+    if (auto *II = dyn_cast<InvokeInst>(BB.getTerminator()))
+      Users[II->getUnwindDest()].push_back(II);
+    else if (auto *CR = dyn_cast<CleanupReturnInst>(BB.getTerminator());
+             CR && CR->hasUnwindDest())
+      Users[CR->getUnwindDest()].push_back(CR);
+  }
+  for (auto &[Dispatch, Invokes] : Users) {
+    if (Invokes.size() < 2)
+      continue;
+    // The funclet: the dispatch, its handlers and what they reach before
+    // returning (catchret), finishing (cleanupret) or unwinding further.
+    // A block other code also reaches (a shared noreturn tail) is not the
+    // funclet's own: the clone branches to the one copy.
+    DominatorTree DT(F);
+    SmallVector<BasicBlock *, 8> Blocks;
+    SmallPtrSet<BasicBlock *, 8> Inside;
+    SmallVector<BasicBlock *, 8> Work{Dispatch};
+    while (!Work.empty()) {
+      BasicBlock *BB = Work.pop_back_val();
+      if (!DT.dominates(Dispatch, BB) || !Inside.insert(BB).second)
+        continue;
+      Blocks.push_back(BB);
+      Instruction *T = BB->getTerminator();
+      if (auto *SW = dyn_cast<CatchSwitchInst>(T)) {
+        for (BasicBlock *H : SW->handlers())
+          Work.push_back(H);
+      } else if (auto *II = dyn_cast<InvokeInst>(T)) {
+        Work.push_back(II->getNormalDest());
+      } else if (!isa<CatchReturnInst>(T) && !isa<CleanupReturnInst>(T) &&
+                 !isa<ResumeInst>(T)) {
+        for (BasicBlock *Succ : successors(BB))
+          Work.push_back(Succ);
+      }
+    }
+    // A value the funclet defines and code outside reads would lose its
+    // dominating definition in a clone.
+    bool Escapes = false;
+    for (BasicBlock *BB : Blocks)
+      for (Instruction &I : *BB)
+        for (User *U : I.users())
+          if (auto *UI = dyn_cast<Instruction>(U);
+              UI && !Inside.contains(UI->getParent()) && !isa<PHINode>(UI))
+            Escapes = true;
+    if (Escapes)
+      continue;
+    Changed = true;
+    for (size_t K = 1; K < Invokes.size(); ++K) {
+      ValueToValueMapTy VMap;
+      SmallVector<BasicBlock *, 8> Clones;
+      for (BasicBlock *BB : Blocks) {
+        BasicBlock *C = CloneBasicBlock(BB, VMap, ".eh" + Twine(K), &F);
+        VMap[BB] = C;
+        Clones.push_back(C);
+      }
+      remapInstructionsInBlocks(Clones, VMap);
+      BasicBlock *From = Invokes[K]->getParent();
+      auto *NewDispatch = cast<BasicBlock>(VMap[Dispatch]);
+      for (PHINode &Phi : Dispatch->phis())
+        Phi.removeIncomingValue(From, /*DeletePHIIfEmpty=*/false);
+      for (PHINode &Phi : NewDispatch->phis())
+        for (unsigned I = Phi.getNumIncomingValues(); I-- > 0;)
+          if (Phi.getIncomingBlock(I) != From)
+            Phi.removeIncomingValue(I, /*DeletePHIIfEmpty=*/false);
+      if (auto *II = dyn_cast<InvokeInst>(Invokes[K]))
+        II->setUnwindDest(NewDispatch);
+      else
+        cast<CleanupReturnInst>(Invokes[K])->setUnwindDest(NewDispatch);
+      for (size_t B = 0; B < Blocks.size(); ++B) {
+        // Edges out of the funclet (the catch continuation) gain the
+        // clone as a predecessor.
+        for (BasicBlock *Succ : successors(Clones[B])) {
+          if (Inside.contains(Succ) || llvm::is_contained(Clones, Succ))
+            continue;
+          for (PHINode &Phi : Succ->phis()) {
+            int Index = Phi.getBasicBlockIndex(Blocks[B]);
+            if (Index >= 0)
+              Phi.addIncoming(
+                  MapValue(Phi.getIncomingValue(Index), VMap), Clones[B]);
+          }
+        }
+        // Region annotations index the original CFG.
+        for (Instruction &I : *Clones[B])
+          I.setMetadata("revenant.region", nullptr);
+      }
+    }
+  }
+  }
+}
 
 enum class RegionKind { If, While, DoWhile, For, Loop, Switch };
 
@@ -66,6 +175,11 @@ struct Region {
   Stmt *ForInit = nullptr;
   Expr *ForStep = nullptr;
   bool ForPiecesAttempted = false;
+  /// The stores a printed `for` header replaces. Claimed (skipped as
+  /// statements) only when that header is built: a loop printed some other
+  /// way keeps them.
+  StoreInst *ForInitStore = nullptr;
+  StoreInst *ForStepStore = nullptr;
   /// Pure loop-exit ifs can be emitted at each predecessor; keep the body
   /// after the first emission so ExprBuilder's one-shot temp assignments
   /// are reused as AST nodes, not silently omitted.
@@ -136,7 +250,7 @@ private:
 
   // ---- queries -------------------------------------------------------
   BasicBlock *blockOf(int64_t Idx) {
-    return Idx >= 0 && uint64_t(Idx) < Blocks.size() ? Blocks[Idx] : nullptr;
+    return Idx >= 0 && uint64_t(Idx) < Layout.size() ? Layout[Idx] : nullptr;
   }
   Region *regionOf(BasicBlock *BB) {
     auto It = Regions.find(BB);
@@ -144,9 +258,6 @@ private:
   }
   /// Smallest region strictly containing BB (BB may be a header itself).
   Region *enclosingRegion(BasicBlock *BB);
-  /// Whether To is emitted immediately after From inside Rgn: either the
-  /// next member in block order, or the region follow.
-  bool flowsIntoNext(BasicBlock *To, BasicBlock *From, const Region *Rgn);
   Expr *caseValue(const ConstantInt *V, QualType CT);
   /// When any IR case needs the high bit, widen a signed switch
   /// condition to its unsigned type (same bit-pattern dispatch, but
@@ -156,6 +267,14 @@ private:
   LabelDecl *labelFor(BasicBlock *BB);
   void ensureLabel(BasicBlock *BB) { NeededLabels.insert(BB); }
   Stmt *gotoTo(BasicBlock *BB);
+  /// The loop body ends with the latch's own exit test (a conditional
+  /// while-latch, see emitLoop); edges to the latch must not skip it.
+  static bool latchTestsExit(const Region &Loop) {
+    if (!Loop.Latch || Loop.Kind == RegionKind::For || Loop.ForShape)
+      return false;
+    auto *BI = dyn_cast<BranchInst>(Loop.Latch->getTerminator());
+    return BI && BI->isConditional();
+  }
 
   // ---- emission ------------------------------------------------------
   void emitBlockStmts(BasicBlock *BB, SmallVectorImpl<Stmt *> &Out);
@@ -168,10 +287,15 @@ private:
   Stmt *emitIf(Region &R, const Region *Outer);
   Stmt *emitLoop(Region &R, const Region *Outer);
   Stmt *emitSwitch(Region &R, const Region *Outer);
-  /// Try/catch from native LLVM EH pads (no region annotation needed).
-  /// Null when BB does not end in an invoke into a catchswitch or
-  /// landingpad/cleanuppad dispatch.
-  Stmt *tryTry(BasicBlock *BB);
+  /// The try statement for one invoke: the call as the protected body, one
+  /// handler per EH pad, each spelling its funclet's blocks with every exit
+  /// as a goto (catchret) or a rethrow (cleanupret/resume). Null when the
+  /// unwind destination has no handler this builder knows.
+  Stmt *tryTry(InvokeInst *II);
+  /// The handler's blocks: the pad block and everything reachable from it
+  /// without leaving through catchret, cleanupret or an invoke's unwind.
+  void handlerBlocks(BasicBlock *Pad, SmallVectorImpl<BasicBlock *> &Out);
+  void emitHandler(BasicBlock *Pad, SmallVectorImpl<Stmt *> &Out);
   VarDecl *catchVariable(MDNode *TypeMD);
   void emitCatchBlockStmts(BasicBlock *BB, SmallVectorImpl<Stmt *> &Out);
   Expr *condOf(BranchInst *BI, BasicBlock *ContinueSucc);
@@ -199,7 +323,12 @@ private:
   ExprScope *Scope = nullptr;
   ASTContext *AST = nullptr;
 
+  /// Emission order: reverse post-order, so a region's entry block prints
+  /// before the members it reaches (a later-laid-out preheader must not
+  /// fall after the loop it initializes). Unreachable blocks go last.
   SmallVector<BasicBlock *, 32> Blocks;
+  /// Function layout order: region annotations index blocks by position.
+  SmallVector<BasicBlock *, 32> Layout;
   DenseMap<const BasicBlock *, LabelDecl *> Labels;
   DenseSet<const IdentifierInfo *> LabelNames;
   SmallPtrSet<BasicBlock *, 8> NeededLabels;
@@ -216,7 +345,8 @@ private:
   DenseSet<Instruction *> ForClaimed;
   SmallVector<Region *, 4> ActiveLoops;
   DenseMap<StoreInst *, BasicBlock *> ReturnStoreFollows;
-  /// Invoke blocks already emitted inside a try statement.
+  /// EH dispatch and handler blocks: they print inside the try statement
+  /// of the invoke that unwinds to them, never on their own.
   SmallPtrSet<BasicBlock *, 8> EHClaimed;
   /// Blocks whose code already printed: nested if regions sharing one
   /// follow each claim the shared tail in their arm sets, so without
@@ -414,7 +544,10 @@ void StructuredStmtBuilder::computeLoopMembers(Region &R) {
     bool ReachesLatch = false;
     while (!Stack.empty() && !ReachesLatch) {
       BasicBlock *N = Stack.pop_back_val();
-      if (N == Exit)
+      // A path back through the header is the next iteration (or an outer
+      // loop re-entering this one, lua's upvalue scan): it does not make a
+      // block part of this loop's body.
+      if (N == Exit || N == R.Header)
         continue;
       if (N == R.Latch) {
         ReachesLatch = true;
@@ -423,7 +556,7 @@ void StructuredStmtBuilder::computeLoopMembers(Region &R) {
       if (!Seen.insert(N).second)
         continue;
       for (BasicBlock *S : successors(N))
-        if (S != Exit)
+        if (S != Exit && S != R.Header)
           Stack.push_back(S);
     }
     if (ReachesLatch)
@@ -515,6 +648,14 @@ void StructuredStmtBuilder::collectReturnStores() {
                      ? dyn_cast<AllocaInst>(ReturnLoad->getPointerOperand())
                      : nullptr;
     if (!Slot || ReturnLoad->isVolatile() || ReturnLoad->isAtomic())
+      continue;
+    // `return v` in place of the jump skips the follow block: it may hold
+    // nothing but the slot read (an out-parameter store before the `ret`
+    // must still run).
+    if (llvm::any_of(*R.Follow, [&](Instruction &I) {
+          return &I != ReturnLoad && &I != RI && !isa<PHINode>(I) &&
+                 !isa<DbgInfoIntrinsic>(I) && I.mayHaveSideEffects();
+        }))
       continue;
 
     bool SlotEscapes = false;
@@ -617,25 +758,6 @@ Region *StructuredStmtBuilder::enclosingRegion(BasicBlock *BB) {
   Enclosing[BB] = Best;
   return Best;
 }
-bool StructuredStmtBuilder::flowsIntoNext(BasicBlock *To, BasicBlock *From,
-                                          const Region *Rgn) {
-  if (!Rgn)
-    return false;
-  // "Next emitted" is the next member in block order. Edges landing
-  // mid-region need a real terminator; only the tail member may fall
-  // through to the region follow.
-  bool AfterFrom = false;
-  for (BasicBlock *BB : Blocks) {
-    if (BB == From) {
-      AfterFrom = true;
-      continue;
-    }
-    if (AfterFrom && Rgn->Members.contains(BB))
-      return BB == To;
-  }
-  // From is the last member: flow continues at Follow.
-  return To == Rgn->Follow;
-}
 
 /// Non-terminator statements of a block (phis, debug intrinsics and
 /// instructions claimed by a for-header are skipped). Instructions the
@@ -676,12 +798,16 @@ Expr *StructuredStmtBuilder::caseValue(const ConstantInt *V, QualType CT) {
     CT = AST->getPromotedIntegerType(CT);
   if (!CT->isIntegerType())
     CT = AST->IntTy;
+  // The condition's own signedness decides how a case value extends: an
+  // `unsigned char` condition promotes to int holding 0..255, so case 0xFF
+  // is 255, not -1.
+  const bool Signed = CT->isSignedIntegerType();
   // Promote small int types to int to avoid Ui8/Ui16 suffixes
   if (CT->isIntegerType() && AST->getTypeSize(CT) < 32)
     CT = AST->IntTy;
   unsigned W = (unsigned)AST->getIntWidth(CT);
   APInt Raw = V->getValue();
-  if (CT->isSignedIntegerType())
+  if (Signed)
     Raw = Raw.sextOrTrunc(W);
   else if (Raw.getBitWidth() != W)
     Raw = Raw.zextOrTrunc(W);
@@ -759,6 +885,11 @@ Stmt *StructuredStmtBuilder::emitTerminator(BasicBlock *BB,
         return gotoTo(Target);
       return nullptr;
     }
+    // A while-latch that also leaves the loop prints its exit test at the
+    // end of the body; `continue` would jump past it (yaml's block-map
+    // loop, whose `BLOCK_MAP_END` arm only clears the keep-going flag).
+    if (latchTestsExit(*Loop))
+      return gotoTo(Target);
     return new (*AST) ContinueStmt(SourceLocation());
   };
   auto inlineLoopFollowIf = [&](BasicBlock *Target) -> Stmt * {
@@ -876,8 +1007,6 @@ Stmt *StructuredStmtBuilder::emitTerminator(BasicBlock *BB,
         // The latch's backedge is implicit in the loop construct.
         if (isLoopKind(Rgn->Kind) && S == Rgn->Header)
           return nullptr;
-        if (flowsIntoNext(S, BB, Rgn))
-          return nullptr;
       }
       if (Stmt *Transfer = loopTransfer(S))
         return Transfer;
@@ -906,8 +1035,6 @@ Stmt *StructuredStmtBuilder::emitTerminator(BasicBlock *BB,
         if ((isLoopKind(Rgn->Kind) || Rgn->Kind == RegionKind::Switch) &&
             S == Rgn->Follow)
           return new (*AST) BreakStmt(SourceLocation());
-        if (flowsIntoNext(S, BB, Rgn))
-          return nullptr;
       }
       if (Stmt *Transfer = loopTransfer(S))
         return Transfer;
@@ -962,8 +1089,31 @@ Stmt *StructuredStmtBuilder::emitTerminator(BasicBlock *BB,
     return SW;
   }
 
-  // invoke/callbr/indirectbr and friends: emit a null statement; leaves
-  // the output compilable until those terminators get real lowering.
+  // An invoke is its call inside a try, then the normal edge.
+  if (auto *II = dyn_cast<InvokeInst>(T)) {
+    SmallVector<Stmt *, 2> Body;
+    if (Stmt *Try = tryTry(II))
+      Body.push_back(Try);
+    else if (Stmt *Call = Exprs->instr(*II, *Scope))
+      Body.push_back(Call);
+    Body.push_back(gotoTo(II->getNormalDest()));
+    return CompoundStmt::Create(*AST, Body, FPOptionsOverride(),
+                                SourceLocation(), SourceLocation());
+  }
+  // A catch funclet returns to its continuation in the parent.
+  if (auto *CR = dyn_cast<CatchReturnInst>(T))
+    return gotoTo(CR->getSuccessor());
+  // A cleanup that finishes while unwinding continues the unwind: inside
+  // the catch-all its try spells, that is a rethrow.
+  if (isa<CleanupReturnInst>(T) || isa<ResumeInst>(T)) {
+    if (!Ctx.isCPlusPlus())
+      return nullptr;
+    return new (*AST) CXXThrowExpr(nullptr, AST->VoidTy, SourceLocation(),
+                                   /*IsThrownVariableInScope=*/false);
+  }
+
+  // callbr/indirectbr and friends: emit a null statement; leaves the
+  // output compilable until those terminators get real lowering.
   return new (*AST) NullStmt(SourceLocation(), false);
 }
 
@@ -978,7 +1128,8 @@ void StructuredStmtBuilder::emitMembers(
       prepareForLoop(*Loop);
   }
   for (BasicBlock *BB : Blocks) {
-    if (!Set.contains(BB))
+    // EH dispatch and handler blocks print inside their invoke's try.
+    if (!Set.contains(BB) || EHClaimed.contains(BB))
       continue;
     bool DeferIntoLoop = false;
     for (auto &KV : Regions) {
@@ -1012,6 +1163,10 @@ void StructuredStmtBuilder::emitMembers(
       prepareForLoop(*PreheaderLoop);
       if (!Emitted.insert(BB).second)
         continue;
+      // The loop header prints right after this preheader.
+      if (PreheaderLoop->ForShape || PreheaderLoop->Kind == RegionKind::For)
+        if (PreheaderLoop->ForInitStore)
+          ForClaimed.insert(PreheaderLoop->ForInitStore);
       bool Labeled = NeededLabels.contains(BB);
       size_t Start = Out.size();
       emitBlockStmts(BB, Out);
@@ -1109,10 +1264,12 @@ Stmt *StructuredStmtBuilder::emitIf(Region &R, const Region *Outer) {
   BasicBlock *TS = BI->getSuccessor(0), *FS = BI->getSuccessor(1);
   auto armMembers = [&](BasicBlock *Arm) {
     SmallPtrSet<BasicBlock *, 8> Out;
-    if (Arm == R.Follow)
+    // Blocks the arm's entry dominates run only after it: without the
+    // entry among the members (fmt's `%` arm, whose switch the annotation
+    // left outside) the arm is a jump, not a fall into a case body.
+    if (Arm == R.Follow || !R.Members.contains(Arm))
       return Out;
-    if (R.Members.contains(Arm))
-      Out.insert(Arm);
+    Out.insert(Arm);
     for (BasicBlock *BB : Blocks)
       if (BB != Arm && R.Members.contains(BB) && DT->dominates(Arm, BB))
         Out.insert(BB);
@@ -1200,6 +1357,8 @@ Stmt *StructuredStmtBuilder::emitIf(Region &R, const Region *Outer) {
         continue;
       return gotoTo(Target);
     }
+    if (latchTestsExit(*Loop))
+      return gotoTo(Target);
     return new (*AST) ContinueStmt(SourceLocation());
   };
   auto emitArm = [&](BasicBlock *Arm,
@@ -1221,8 +1380,13 @@ Stmt *StructuredStmtBuilder::emitIf(Region &R, const Region *Outer) {
     }
     if (Stmt *Transfer = activeLoopTransfer(Arm))
       return Transfer;
-    if (Arm == R.Follow || Mem.empty())
-      return nullptr;
+    // Even the follow is a jump: it is not always the next statement.
+    if (Arm == R.Follow)
+      return gotoTo(Arm);
+    // An arm that leaves the region somewhere other than the follow is a
+    // jump: dropping it would fall through into the follow instead.
+    if (Mem.empty())
+      return gotoTo(Arm);
     SmallVector<Stmt *, 8> SS;
     emitMembers(R, Mem, SS);
     if (SS.size() == 1)
@@ -1293,6 +1457,12 @@ Stmt *StructuredStmtBuilder::tryForPieces(Region &R, Expr *&Step) {
   }
   if (!Pre || !R.Latch)
     return nullptr;
+  // Every other edge back to the header prints as `continue`, which runs
+  // the step: a block that jumps there itself (fmt's parser storing the
+  // resumed position into the IV) would step once more than the binary.
+  for (BasicBlock *P : predecessors(R.Header))
+    if (P != Pre && P != R.Latch)
+      return nullptr;
   R.Preheader = Pre;
 
   auto lastStore = [](BasicBlock *BB) -> StoreInst * {
@@ -1320,6 +1490,12 @@ Stmt *StructuredStmtBuilder::tryForPieces(Region &R, Expr *&Step) {
   auto *StepLd = dyn_cast<LoadInst>(Upd->getOperand(0));
   if (!StepLd || StepLd->getPointerOperand() != IV)
     return nullptr;
+  // The step is the latch's only effect: another store there (the pointer
+  // twin of the IV, lua's upvalue scan) would be lost from the `for` header.
+  for (Instruction &I : *R.Latch)
+    if (&I != StepStore && !I.isTerminator() && I.mayHaveSideEffects() &&
+        !isa<DbgInfoIntrinsic>(I))
+      return nullptr;
   StoreInst *InitStore = nullptr;
   for (Instruction &I : *Pre)
     if (auto *Store = dyn_cast<StoreInst>(&I);
@@ -1352,9 +1528,14 @@ Stmt *StructuredStmtBuilder::tryForPieces(Region &R, Expr *&Step) {
   if (!RefsIV)
     return nullptr;
 
-  ForClaimed.insert(InitStore);
-  ForClaimed.insert(StepStore);
+  R.ForInitStore = InitStore;
+  R.ForStepStore = StepStore;
+  // IV is the induction slot's alloca: its value() is `&iv`; the init and
+  // step write the variable itself.
   Expr *IVe = Exprs->value(IV, *Scope);
+  if (auto *AddrOf = dyn_cast<clang::UnaryOperator>(IVe);
+      AddrOf && AddrOf->getOpcode() == UO_AddrOf)
+    IVe = AddrOf->getSubExpr();
   Expr *InitE = Exprs->value(InitStore->getValueOperand(), *Scope);
   QualType T = IVe->getType();
   Stmt *Init = clang::BinaryOperator::Create(*AST, IVe, InitE, BO_Assign, T,
@@ -1379,7 +1560,9 @@ Stmt *StructuredStmtBuilder::tryForPieces(Region &R, Expr *&Step) {
   return Init;
 }
 void StructuredStmtBuilder::prepareForLoop(Region &R) {
-  if (R.ForPiecesAttempted ||
+  // A degraded loop prints as labels and gotos: claiming its init and step
+  // stores for a `for` header that never prints would drop them.
+  if (R.ForPiecesAttempted || R.Degraded ||
       (R.Kind != RegionKind::For && R.Kind != RegionKind::Loop &&
        R.Kind != RegionKind::While))
     return;
@@ -1406,6 +1589,17 @@ Stmt *StructuredStmtBuilder::emitLoop(Region &R, const Region *Outer) {
   Stmt *Init = nullptr;
   SmallVector<Stmt *, 8> Body;
   SmallVector<Stmt *, 8> LatchBody;
+  // A latch ending in an invoke (`++it` of a range-for over a container
+  // with cleanups) makes its call there; the normal edge is the backedge.
+  auto emitLatchInvoke = [&](BasicBlock *Latch, SmallVectorImpl<Stmt *> &Out) {
+    auto *II = dyn_cast<InvokeInst>(Latch->getTerminator());
+    if (!II)
+      return;
+    if (Stmt *Try = tryTry(II))
+      Out.push_back(Try);
+    else if (Stmt *Call = Exprs->instr(*II, *Scope))
+      Out.push_back(Call);
+  };
   // Header temporaries named by the condition are assigned in the condition
   // itself so they are refreshed before every test, including the first.
   SmallVector<Expr *, 8> ConditionSeeds;
@@ -1413,6 +1607,12 @@ Stmt *StructuredStmtBuilder::emitLoop(Region &R, const Region *Outer) {
   prepareForLoop(R);
   Init = R.ForInit;
   Step = R.ForStep;
+  if (R.ForInitStore && (R.Kind == RegionKind::For || R.ForShape)) {
+    // A preheader printed elsewhere already ran the init statement.
+    if (!ForClaimed.contains(R.ForInitStore))
+      Init = nullptr;
+    ForClaimed.insert(R.ForStepStore);
+  }
 
   if (R.Kind == RegionKind::DoWhile) {
     // Body first, test last: condition comes from the latch's conditional
@@ -1481,7 +1681,65 @@ Stmt *StructuredStmtBuilder::emitLoop(Region &R, const Region *Outer) {
 
   // Generic loops run until an explicit break; other loop kinds test at the header.
   auto *BI = dyn_cast<BranchInst>(R.Header->getTerminator());
-  if (R.Kind == RegionKind::Loop) {
+  // `while (c)` evaluates only `c` before the body. The header runs its
+  // whole block before the test, so a header statement that does not feed
+  // the condition (a call, a store, a value used past the test) must stay
+  // ahead of it: emit `while (1) { header; if (!c) break; ... }` instead.
+  bool TestOnly = true;
+  if (R.Kind != RegionKind::Loop && BI && BI->isConditional()) {
+    SmallPtrSet<Instruction *, 8> Feeds;
+    SmallVector<Instruction *, 8> Work;
+    if (auto *C = dyn_cast<Instruction>(BI->getCondition());
+        C && C->getParent() == R.Header)
+      Work.push_back(C);
+    while (!Work.empty()) {
+      Instruction *I = Work.pop_back_val();
+      if (!Feeds.insert(I).second)
+        continue;
+      for (Use &Op : I->operands())
+        if (auto *OI = dyn_cast<Instruction>(Op.get());
+            OI && OI->getParent() == R.Header && !isa<PHINode>(OI))
+          Work.push_back(OI);
+    }
+    for (Instruction &I : *R.Header) {
+      if (I.isTerminator() || isa<PHINode>(I) || isa<DbgInfoIntrinsic>(&I) ||
+          ForClaimed.contains(&I))
+        continue;
+      if (!Feeds.contains(&I) || I.mayWriteToMemory())
+        TestOnly = false;
+    }
+  }
+  // The successor that reaches the latch without passing the header again
+  // continues the loop. The region's follow and members can both miss the
+  // exit edge (an inner loop exiting to the outer loop's latch, which the
+  // outer iteration leads back here from).
+  auto ReachesLatch = [&](BasicBlock *From) {
+    if (!R.Latch)
+      return false;
+    SmallPtrSet<BasicBlock *, 16> Seen;
+    SmallVector<BasicBlock *, 16> Work{From};
+    while (!Work.empty()) {
+      BasicBlock *BB = Work.pop_back_val();
+      if (BB == R.Latch)
+        return true;
+      if (BB == R.Header || !Seen.insert(BB).second)
+        continue;
+      for (BasicBlock *Succ : successors(BB))
+        Work.push_back(Succ);
+    }
+    return false;
+  };
+  BasicBlock *Cont = nullptr;
+  if (R.Kind != RegionKind::Loop && BI && BI->isConditional()) {
+    BasicBlock *S0 = BI->getSuccessor(0), *S1 = BI->getSuccessor(1);
+    bool L0 = ReachesLatch(S0), L1 = ReachesLatch(S1);
+    Cont = L0 != L1 ? (L0 ? S0 : S1) : (S0 == R.Follow ? S1 : S0);
+    // `while (c) body` leaves to the code after the loop: an exit edge to
+    // another block needs the header inside the loop with its own goto.
+    if ((Cont == S0 ? S1 : S0) != R.Follow)
+      TestOnly = false;
+  }
+  if (R.Kind == RegionKind::Loop || !TestOnly) {
     Cond = R.ForShape
                ? nullptr
                : IntegerLiteral::Create(*AST, APInt(32, 1), AST->IntTy,
@@ -1490,10 +1748,6 @@ Stmt *StructuredStmtBuilder::emitLoop(Region &R, const Region *Outer) {
     if (Stmt *T = emitTerminator(R.Header, &R))
       Body.push_back(T);
   } else if (BI && BI->isConditional()) {
-    // Continuing edge is the successor that is not the exit.
-    BasicBlock *Cont = BI->getSuccessor(0) == R.Follow
-                           ? BI->getSuccessor(1)
-                           : BI->getSuccessor(0);
     Cond = condOf(BI, Cont);
     // Header definitions named by the condition must run before every test.
     // Put the assignments in a comma expression so both while and for forms
@@ -1560,6 +1814,16 @@ Stmt *StructuredStmtBuilder::emitLoop(Region &R, const Region *Outer) {
                                 LabelStmt(SourceLocation(), labelFor(BB),
                                           new (*AST) NullStmt(SourceLocation())));
       emitBlockStmts(BB, LatchBody);
+      emitLatchInvoke(BB, LatchBody);
+      // A latch that also leaves the loop (`if (state == 0) continue;`
+      // with the other states handled after the loop) keeps its exit test;
+      // the backedge arm is implicit. A for-loop's step sits in the
+      // increment, after this test, so only while-loops take it.
+      if (auto *LBI = dyn_cast<BranchInst>(BB->getTerminator());
+          LBI && LBI->isConditional() && R.Kind != RegionKind::For &&
+          !R.ForShape)
+        if (Stmt *T = emitTerminator(BB, &R))
+          LatchBody.push_back(T);
       continue;
     }
     if (Region *Nested = regionOf(BB); Nested && !Nested->Degraded) {
@@ -1652,6 +1916,10 @@ Stmt *StructuredStmtBuilder::emitSwitch(Region &R, const Region *Outer) {
             Mem.insert(BB);
         }
       emitMembers(R, Mem, SS);
+    } else if (D != R.Follow) {
+      // A destination outside the region (a case block that rejoins past
+      // the follow) is a jump, not a break to the follow.
+      SS.push_back(gotoTo(D));
     }
     // Implicit break when the body does not already transfer control and
     // does not end in a goto into another case destination
@@ -1732,6 +2000,18 @@ Stmt *StructuredStmtBuilder::emitRegionHeader(Region &R,
   case RegionKind::Switch:
     S = emitSwitch(R, Outer);
     break;
+  }
+  // A loop or switch left by `break` continues at its follow, which need
+  // not be the next statement printed: jump there explicitly and let
+  // elideFallthroughGotos drop the jump when it is.
+  // An EH pad, or a block only its handler reaches, is entered only by
+  // unwinding: a region whose exits all leave through invokes has no
+  // normal follow edge.
+  if (R.Kind != RegionKind::If && R.Follow && !R.Follow->isEHPad() &&
+      !EHClaimed.contains(R.Follow)) {
+    Stmt *Parts[] = {S, gotoTo(R.Follow)};
+    S = CompoundStmt::Create(*AST, Parts, FPOptionsOverride(),
+                             SourceLocation(), SourceLocation());
   }
   if (NeededLabels.contains(R.Header))
     return new (*AST) LabelStmt(SourceLocation(), labelFor(R.Header), S);
@@ -1832,50 +2112,79 @@ VarDecl *StructuredStmtBuilder::catchVariable(MDNode *TypeMD) {
                          AST->getTrivialTypeSourceInfo(CatchType), SC_None);
 }
 
+void StructuredStmtBuilder::handlerBlocks(BasicBlock *Pad,
+                                          SmallVectorImpl<BasicBlock *> &Out) {
+  SmallPtrSet<BasicBlock *, 8> Seen;
+  SmallVector<BasicBlock *, 8> Work{Pad};
+  while (!Work.empty()) {
+    BasicBlock *BB = Work.pop_back_val();
+    // A block the normal path also reaches prints outside, where the
+    // handler's goto (a jump out of a handler is legal) reaches its label.
+    if ((BB != Pad && DT && !DT->dominates(Pad, BB)) || !Seen.insert(BB).second)
+      continue;
+    Out.push_back(BB);
+    Instruction *T = BB->getTerminator();
+    if (!T || isa<CatchReturnInst>(T) || isa<CleanupReturnInst>(T) ||
+        isa<ResumeInst>(T))
+      continue;
+    if (auto *II = dyn_cast<InvokeInst>(T)) {
+      Work.push_back(II->getNormalDest());
+      continue;
+    }
+    for (BasicBlock *Succ : successors(BB))
+      Work.push_back(Succ);
+  }
+}
+
+/// A handler's blocks as labeled statements. Each block ends in its own
+/// terminator: gotos inside the handler, a goto out on catchret (legal: a
+/// jump may leave a handler), a rethrow on cleanupret/resume.
+void StructuredStmtBuilder::emitHandler(BasicBlock *Pad,
+                                        SmallVectorImpl<Stmt *> &Out) {
+  SmallVector<BasicBlock *, 8> Members;
+  handlerBlocks(Pad, Members);
+  for (BasicBlock *BB : Members) {
+    if (!Emitted.insert(BB).second)
+      continue;
+    SmallVector<Stmt *, 8> Body;
+    emitCatchBlockStmts(BB, Body);
+    if (Stmt *T = emitTerminator(BB, nullptr))
+      Body.push_back(T);
+    Out.push_back(new (*AST) LabelStmt(
+        SourceLocation(), labelFor(BB),
+        CompoundStmt::Create(*AST, Body, FPOptionsOverride(),
+                             SourceLocation(), SourceLocation())));
+  }
+}
+
 /// Try statement from an invoke whose unwind edge reaches EH pads.
 /// Shapes (mirroring clang -cc1 lowering, x86_64-pc-windows-msvc):
 /// - MSVC/Itanium catch: dispatch holds catchswitch (or landingpad with
 ///   catch clauses); each handler block holds a catchpad. Emits
-///   `try { invoke-call } catch (...) { handler }`.
+///   `try { call } catch (T &e) { handler; goto continuation; }`.
 /// - SEH: dispatch holds catchswitch, handler catchpad has a single null
 ///   selector. Personality __C_specific_handler selects __try/__except;
 ///   the filter expression stays opaque (constant 1).
-/// - Cleanup-only (cleanuppad/cleanupret, landingpad cleanup): one
-///   catch-all handler spelling the unwind-only semantics.
-/// An SEH shape in a C module on a non-MSVC triple emits the protected body
-/// alone (see the gate below): neither __try nor try/catch is valid C there.
-Stmt *StructuredStmtBuilder::tryTry(BasicBlock *BB) {
-  auto *II = dyn_cast<InvokeInst>(BB->getTerminator());
-  if (!II)
-    return nullptr;
+/// - Cleanup-only (cleanuppad/cleanupret, landingpad cleanup): a catch-all
+///   handler that runs the cleanup and rethrows.
+/// An SEH shape in a C module on a non-MSVC triple emits the call alone
+/// (see the gate below): neither __try nor try/catch is valid C there.
+Stmt *StructuredStmtBuilder::tryTry(InvokeInst *II) {
   BasicBlock *Dispatch = II->getUnwindDest();
-  if (!Dispatch || EHClaimed.contains(BB))
+  if (!Dispatch)
     return nullptr;
-  // Dispatch must hold exactly one EH pad instruction.
-  CatchSwitchInst *SW = nullptr;
-  LandingPadInst *LP = nullptr;
-  CleanupPadInst *CP = nullptr;
-  for (Instruction &I : *Dispatch) {
-    if (isa<CatchSwitchInst>(I))
-      SW = cast<CatchSwitchInst>(&I);
-    else if (isa<LandingPadInst>(I))
-      LP = cast<LandingPadInst>(&I);
-    else if (isa<CleanupPadInst>(I))
-      CP = cast<CleanupPadInst>(&I);
-  }
-  unsigned Pads = (SW ? 1 : 0) + (LP ? 1 : 0) + (CP ? 1 : 0);
-  if (Pads != 1)
+  Instruction *PadI = &*Dispatch->getFirstNonPHIIt();
+  auto *SW = dyn_cast<CatchSwitchInst>(PadI);
+  auto *LP = dyn_cast<LandingPadInst>(PadI);
+  auto *CP = dyn_cast<CleanupPadInst>(PadI);
+  if (!SW && !LP && !CP)
     return nullptr;
-
-  // Collect handler blocks: catchswitch handlers, or the single pad
-  // block for landingpad/cleanuppad dispatches.
   SmallVector<BasicBlock *, 2> Handlers;
-  if (SW) {
+  if (SW)
     for (BasicBlock *H : SW->handlers())
       Handlers.push_back(H);
-  } else {
+  else
     Handlers.push_back(Dispatch);
-  }
   if (Handlers.empty())
     return nullptr;
 
@@ -1885,170 +2194,292 @@ Stmt *StructuredStmtBuilder::tryTry(BasicBlock *BB) {
   bool IsSehShape = false;
   if (Fn && Fn->hasPersonalityFn()) {
     llvm::StringRef Triple = Fn->getParent()->getTargetTriple().str();
-    if (const auto *GV = dyn_cast<GlobalValue>(
+    if (const auto *PF = dyn_cast<llvm::Function>(
             Fn->getPersonalityFn()->stripPointerCasts()))
-      IsSehShape = GV->getName() == "__C_specific_handler";
+      IsSehShape =
+          PF->getName() == "__C_specific_handler" ||
+          PF->getFnAttribute("revenant.link-name").getValueAsString() ==
+              "__C_specific_handler";
     if (Triple.contains("msvc") && IsSehShape)
       IsSEH = true;
   }
 
-  // A decoded try-table entry can protect several invoke sites. Gather the
-  // calls carrying its region ID and emit one AST try around them, using the
-  // first site's shared handler set.
-  SmallVector<InvokeInst *, 8> RegionInvokes{II};
-  SmallVector<BasicBlock *, 8> RegionBlocks{BB};
-  if (MDNode *Region = II->getMetadata("revenant.eh.region")) {
-    for (BasicBlock *Candidate : Blocks) {
-      if (Candidate == BB || EHClaimed.contains(Candidate))
-        continue;
-      auto *Other = dyn_cast<InvokeInst>(Candidate->getTerminator());
-      if (!Other || Other->getMetadata("revenant.eh.region") != Region)
-        continue;
-      RegionInvokes.push_back(Other);
-      RegionBlocks.push_back(Candidate);
-    }
-  }
-
-  // Try body: spell each invoke's call through a scratch CallInst so
-  // ExprBuilder (which only takes CallInst) prints the real calls.
-  SmallVector<Stmt *, 8> TryBody;
-  for (InvokeInst *Protected : RegionInvokes) {
-    SmallVector<Value *, 8> Args(Protected->args());
-    CallInst *ScratchCall = CallInst::Create(
-        Protected->getFunctionType(), Protected->getCalledOperand(), Args);
-    ScratchCall->setCallingConv(Protected->getCallingConv());
-    ScratchCall->setAttributes(Protected->getAttributes());
-    if (Stmt *S = Exprs->instr(*ScratchCall, *Scope))
-      TryBody.push_back(S);
-    delete ScratchCall;
-  }
-
-  for (BasicBlock *Protected : RegionBlocks) {
-    EHClaimed.insert(Protected);
-    BasicBlock *ProtectedDispatch =
-        cast<InvokeInst>(Protected->getTerminator())->getUnwindDest();
-    EHClaimed.insert(ProtectedDispatch);
-    for (Instruction &I : *ProtectedDispatch)
-      if (auto *ProtectedSwitch = dyn_cast<CatchSwitchInst>(&I))
-        for (BasicBlock *H : ProtectedSwitch->handlers())
-          EHClaimed.insert(H);
-  }
+  SmallVector<Stmt *, 2> TryBody;
+  if (Stmt *Call = Exprs->instr(*II, *Scope))
+    TryBody.push_back(Call);
+  if (TryBody.empty())
+    TryBody.push_back(new (*AST) NullStmt(SourceLocation(), false));
+  auto compound = [&](ArrayRef<Stmt *> Body) {
+    return CompoundStmt::Create(*AST, Body, FPOptionsOverride(),
+                                SourceLocation(), SourceLocation());
+  };
 
   // A C translation unit has no spelling for an SEH handler off an MSVC
   // target: `__try/__except` is an MSVC extension and try/catch is C++.
   // MinGW gcc images unwind through __C_specific_handler as well, so their
-  // CRT startup reaches this shape on a gnu triple. Keep the protected
-  // body: the handler only runs on the exceptional path, so the normal
-  // path stays exact and the TU stays compilable.
+  // CRT startup reaches this shape on a gnu triple. Keep the call: the
+  // handler only runs on the exceptional path, so the normal path stays
+  // exact and the TU stays compilable.
   if (IsSehShape && !IsSEH && !Ctx.isCPlusPlus())
-    return CompoundStmt::Create(*AST, TryBody, FPOptionsOverride(),
-                                SourceLocation(), SourceLocation());
+    return compound(TryBody);
+  // C has no try/catch: a C++ EH shape (statically linked C++ runtime
+  // code a C program reaches) keeps its normal path only.
+  if (!IsSehShape && !Ctx.isCPlusPlus())
+    return compound(TryBody);
 
   if (IsSEH && CP && CP->getMetadata("revenant.finally")) {
     SmallVector<Stmt *, 4> FinallyBody;
     emitCatchBlockStmts(Dispatch, FinallyBody);
+    Emitted.insert(Dispatch);
     if (FinallyBody.empty())
       FinallyBody.push_back(new (*AST) NullStmt(SourceLocation(), false));
-    CompoundStmt *TryC = CompoundStmt::Create(
-        *AST, TryBody, FPOptionsOverride(), SourceLocation(), SourceLocation());
-    CompoundStmt *HC = CompoundStmt::Create(
-        *AST, FinallyBody, FPOptionsOverride(), SourceLocation(),
-        SourceLocation());
-    Stmt *Handler = SEHFinallyStmt::Create(*AST, SourceLocation(), HC);
-    return SEHTryStmt::Create(*AST, false, SourceLocation(), TryC, Handler);
+    Stmt *Handler =
+        SEHFinallyStmt::Create(*AST, SourceLocation(), compound(FinallyBody));
+    return SEHTryStmt::Create(*AST, false, SourceLocation(),
+                              compound(TryBody), Handler);
   }
   if (IsSEH) {
     SmallVector<Stmt *, 4> HandlerBody;
     for (BasicBlock *H : Handlers)
-      emitCatchBlockStmts(H, HandlerBody);
+      emitHandler(H, HandlerBody);
     if (HandlerBody.empty())
       HandlerBody.push_back(new (*AST) NullStmt(SourceLocation(), false));
-    CompoundStmt *TryC = CompoundStmt::Create(
-        *AST, TryBody, FPOptionsOverride(), SourceLocation(), SourceLocation());
-    CompoundStmt *HC = CompoundStmt::Create(
-        *AST, HandlerBody, FPOptionsOverride(), SourceLocation(),
-        SourceLocation());
     // Filter expression is opaque (real filters stay asm calls); emit 1.
     Expr *Filter = IntegerLiteral::Create(*AST, APInt(32, 1), AST->IntTy,
                                           SourceLocation());
-    Stmt *Handler = SEHExceptStmt::Create(*AST, SourceLocation(), Filter, HC);
-    return SEHTryStmt::Create(*AST, false, SourceLocation(), TryC, Handler);
+    Stmt *Handler = SEHExceptStmt::Create(*AST, SourceLocation(), Filter,
+                                          compound(HandlerBody));
+    return SEHTryStmt::Create(*AST, false, SourceLocation(),
+                              compound(TryBody), Handler);
   }
 
-  // C++ try/catch (MSVC catchpad, MinGW landingpad, cleanuppad): one handler
-  // Preserve catch types recovered from MSVC RTTI metadata.
-  SmallVector<Stmt *, 2> CatchStmts;
-  for (BasicBlock *H : Handlers) {
-    VarDecl *ExceptionDecl = nullptr;
-    for (Instruction &I : *H) {
-      if (auto *Pad = dyn_cast<CatchPadInst>(&I))
-        ExceptionDecl = catchVariable(Pad->getMetadata("revenant.catchtype"));
-      else if (auto *LP = dyn_cast<LandingPadInst>(&I))
-        ExceptionDecl = catchVariable(LP->getMetadata("revenant.catchtype"));
-      if (ExceptionDecl)
-        break;
-    }
-    SmallVector<Stmt *, 4> HandlerBody;
-    emitCatchBlockStmts(H, HandlerBody);
-    if (auto *CR = dyn_cast<CatchReturnInst>(H->getTerminator())) {
-      BasicBlock *Continuation = CR->getSuccessor();
-      for (Instruction &I : *Continuation) {
-        auto *ReturnValue = dyn_cast<PHINode>(&I);
-        if (!ReturnValue)
-          continue;
-        bool Returned = false;
-        for (User *U : ReturnValue->users())
-          if (auto *RI = dyn_cast<ReturnInst>(U))
-            Returned |= RI->getReturnValue() == ReturnValue;
-        int Index = ReturnValue->getBasicBlockIndex(H);
-        if (!Returned || Index < 0)
-          continue;
-        Expr *Value = Exprs->retVal(ReturnValue->getIncomingValue(Index),
-                                    *Scope);
-        HandlerBody.push_back(
-            ReturnStmt::Create(*AST, SourceLocation(), Value, nullptr));
-        break;
-      }
-    }
-    if (auto *CR = dyn_cast<CatchReturnInst>(H->getTerminator())) {
-      BasicBlock *Continuation = CR->getSuccessor();
-      SmallPtrSet<BasicBlock *, 8> Seen;
-      for (unsigned Depth = 0; Continuation && Depth != 8 &&
-                               Seen.insert(Continuation).second;
-           ++Depth) {
-        auto *RI = dyn_cast<ReturnInst>(Continuation->getTerminator());
-        if (RI) {
-          Value *ReturnValue = RI->getReturnValue();
-          if (ReturnValue)
-            if (auto *Load = dyn_cast<LoadInst>(ReturnValue))
-              for (Instruction &I : *H)
-                if (auto *Store = dyn_cast<StoreInst>(&I);
-                    Store &&
-                    Store->getPointerOperand() == Load->getPointerOperand())
-                  ReturnValue = Store->getValueOperand();
-          if (ReturnValue)
-            HandlerBody.push_back(ReturnStmt::Create(
-                *AST, SourceLocation(), Exprs->retVal(ReturnValue, *Scope),
-                nullptr));
+  // C++ try/catch (MSVC catchpad, MinGW landingpad, cleanuppad). Catch
+  // types come from MSVC RTTI metadata; a pad without one is catch (...).
+  auto catchesFor = [&](ArrayRef<BasicBlock *> Pads) {
+    SmallVector<Stmt *, 2> CatchStmts;
+    for (BasicBlock *H : Pads) {
+      VarDecl *ExceptionDecl = nullptr;
+      CatchPadInst *CatchPad = nullptr;
+      for (Instruction &I : *H) {
+        if (auto *Pad = dyn_cast<CatchPadInst>(&I)) {
+          CatchPad = Pad;
+          ExceptionDecl = catchVariable(Pad->getMetadata("revenant.catchtype"));
+        } else if (auto *Land = dyn_cast<LandingPadInst>(&I))
+          ExceptionDecl = catchVariable(Land->getMetadata("revenant.catchtype"));
+        if (ExceptionDecl)
           break;
+      }
+      SmallVector<Stmt *, 4> HandlerBody;
+      // A reference catch's body reads the caught object through the frame
+      // slot the runtime filled (the catchpad's object operand): fill it
+      // with the object's address, `*(void **)slot = (void *)&e;`.
+      if (ExceptionDecl && CatchPad && CatchPad->arg_size() == 3 &&
+          !isa<ConstantPointerNull>(CatchPad->getArgOperand(2)))
+        if (Expr *Slot = Exprs->value(CatchPad->getArgOperand(2), *Scope)) {
+          QualType VoidPtr = AST->VoidPtrTy;
+          QualType VoidPtrPtr = AST->getPointerType(VoidPtr);
+          Expr *SlotPtr = CStyleCastExpr::Create(
+              *AST, VoidPtrPtr, VK_PRValue, CK_BitCast,
+              new (*AST) ParenExpr(SourceLocation(), SourceLocation(), Slot), nullptr,
+              FPOptionsOverride(), AST->getTrivialTypeSourceInfo(VoidPtrPtr),
+              SourceLocation(), SourceLocation());
+          Expr *Target = clang::UnaryOperator::Create(
+              *AST, SlotPtr, UO_Deref, VoidPtr, VK_LValue, OK_Ordinary,
+              SourceLocation(), false, FPOptionsOverride());
+          QualType Object = ExceptionDecl->getType().getNonReferenceType();
+          Expr *Ref = DeclRefExpr::Create(*AST, NestedNameSpecifierLoc(),
+                                          SourceLocation(), ExceptionDecl, false,
+                                          SourceLocation(), Object, VK_LValue);
+          Expr *Address = clang::UnaryOperator::Create(
+              *AST, Ref, UO_AddrOf, AST->getPointerType(Object), VK_PRValue,
+              OK_Ordinary, SourceLocation(), false, FPOptionsOverride());
+          Expr *AsVoid = CStyleCastExpr::Create(
+              *AST, VoidPtr, VK_PRValue, CK_BitCast, Address, nullptr,
+              FPOptionsOverride(), AST->getTrivialTypeSourceInfo(VoidPtr),
+              SourceLocation(), SourceLocation());
+          HandlerBody.push_back(clang::BinaryOperator::Create(
+              *AST, Target, AsVoid, BO_Assign, VoidPtr, VK_LValue, OK_Ordinary,
+              SourceLocation(), FPOptionsOverride()));
         }
-        auto *BI = dyn_cast<BranchInst>(Continuation->getTerminator());
-        if (!BI || BI->isConditional())
-          break;
-        Continuation = BI->getSuccessor(0);
+      emitHandler(H, HandlerBody);
+      if (HandlerBody.empty())
+        HandlerBody.push_back(new (*AST) NullStmt(SourceLocation(), false));
+      CatchStmts.push_back(new (*AST) CXXCatchStmt(SourceLocation(),
+                                                   ExceptionDecl,
+                                                   compound(HandlerBody)));
+    }
+    return CatchStmts;
+  };
+  Stmt *Try = CXXTryStmt::Create(*AST, SourceLocation(), compound(TryBody),
+                                 catchesFor(Handlers));
+  // A cleanup that unwinds on inside this function (to the next cleanup,
+  // or to the catch of an enclosing try) rethrows into a try around it, so
+  // the cleanups run innermost first and the catch last, as the runtime
+  // unwinds the frame before calling it.
+  for (auto *Pad = CP; Pad;) {
+    BasicBlock *Next = nullptr;
+    for (User *U : Pad->users())
+      if (auto *CR = dyn_cast<CleanupReturnInst>(U))
+        Next = CR->getUnwindDest();
+    if (!Next)
+      break;
+    Instruction *NextPad = &*Next->getFirstNonPHIIt();
+    SmallVector<BasicBlock *, 2> NextHandlers;
+    if (auto *NextSW = dyn_cast<CatchSwitchInst>(NextPad))
+      NextHandlers.append(NextSW->handler_begin(), NextSW->handler_end());
+    else if (isa<CleanupPadInst>(NextPad))
+      NextHandlers.push_back(Next);
+    else
+      break;
+    Try = CXXTryStmt::Create(*AST, SourceLocation(), compound({Try}),
+                             catchesFor(NextHandlers));
+    Pad = dyn_cast<CleanupPadInst>(NextPad);
+  }
+  return Try;
+}
+
+/// The builder spells every edge as a `goto`. Removes each goto whose
+/// target label is the statement control reaches anyway once the goto is
+/// gone, then each label no goto names any more.
+class FallthroughElision {
+public:
+  FallthroughElision(ASTContext &A, CompoundStmt *Body) : A(A), Body(Body) {}
+
+  void run() {
+    record(Body, nullptr);
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (GotoStmt *G : Gotos) {
+        if (Dead.contains(G))
+          continue;
+        Stmt *Next = next(G);
+        if (!Next || !labels(Next, G->getLabel()))
+          continue;
+        auto *Null = new (A) NullStmt(G->getGotoLoc());
+        if (!replace(G, Null))
+          continue;
+        Parent[Null] = Parent[G];
+        Dead.insert(G);
+        Changed = true;
       }
     }
-    if (HandlerBody.empty())
-      HandlerBody.push_back(new (*AST) NullStmt(SourceLocation(), false));
-    CompoundStmt *HC = CompoundStmt::Create(
-        *AST, HandlerBody, FPOptionsOverride(), SourceLocation(),
-        SourceLocation());
-    CatchStmts.push_back(
-        new (*AST) CXXCatchStmt(SourceLocation(), ExceptionDecl, HC));
+    DenseMap<LabelDecl *, unsigned> Uses;
+    for (GotoStmt *G : Gotos)
+      if (!Dead.contains(G))
+        ++Uses[G->getLabel()];
+    for (LabelStmt *L : Labels)
+      if (!Uses.lookup(L->getDecl()))
+        replace(L, L->getSubStmt());
   }
-  CompoundStmt *TryC = CompoundStmt::Create(
-      *AST, TryBody, FPOptionsOverride(), SourceLocation(), SourceLocation());
-  return CXXTryStmt::Create(*AST, SourceLocation(), TryC, CatchStmts);
+
+private:
+  ASTContext &A;
+  CompoundStmt *Body;
+  DenseMap<Stmt *, Stmt *> Parent;
+  SmallVector<GotoStmt *, 32> Gotos;
+  SmallVector<LabelStmt *, 32> Labels;
+  SmallPtrSet<GotoStmt *, 32> Dead;
+
+  void record(Stmt *S, Stmt *P) {
+    if (!S)
+      return;
+    Parent[S] = P;
+    if (auto *G = dyn_cast<GotoStmt>(S))
+      Gotos.push_back(G);
+    if (auto *L = dyn_cast<LabelStmt>(S))
+      Labels.push_back(L);
+    // Expressions hold no statements that matter here.
+    if (isa<Expr>(S))
+      return;
+    for (Stmt *C : S->children())
+      record(C, S);
+  }
+
+  /// Whether `S`, a label chain at the fallthrough point, names `L`.
+  static bool labels(Stmt *S, LabelDecl *L) {
+    while (auto *LS = dyn_cast<LabelStmt>(S)) {
+      if (LS->getDecl() == L)
+        return true;
+      S = LS->getSubStmt();
+    }
+    return false;
+  }
+
+  /// The statement `S` starts executing with: itself, or the first
+  /// statement inside a compound (an empty one passes control on).
+  Stmt *first(Stmt *S) {
+    if (auto *CS = dyn_cast<CompoundStmt>(S))
+      return CS->body_empty() ? next(CS) : first(CS->body_front());
+    if (isa<NullStmt>(S))
+      return next(S);
+    return S;
+  }
+
+  /// The statement control reaches when `S` completes normally, or null
+  /// when that is not a statement (loop back edge, function end).
+  Stmt *next(Stmt *S) {
+    Stmt *P = Parent.lookup(S);
+    if (!P)
+      return nullptr;
+    if (auto *CS = dyn_cast<CompoundStmt>(P)) {
+      Stmt **It = llvm::find(CS->body(), S);
+      if (It != CS->body_end() && It + 1 != CS->body_end())
+        return first(*(It + 1));
+      return next(CS);
+    }
+    if (isa<IfStmt>(P) || isa<LabelStmt>(P) || isa<SwitchStmt>(P))
+      return next(P);
+    if (isa<SwitchCase>(P)) {
+      // A case body falls into the statement after the case label.
+      return next(P);
+    }
+    return nullptr;
+  }
+
+  bool replace(Stmt *Old, Stmt *New) {
+    Stmt *P = Parent.lookup(Old);
+    if (!P)
+      return false;
+    if (auto *CS = dyn_cast<CompoundStmt>(P)) {
+      for (Stmt *&C : CS->body())
+        if (C == Old) {
+          C = New;
+          Parent[New] = P;
+          return true;
+        }
+      return false;
+    }
+    if (auto *If = dyn_cast<IfStmt>(P)) {
+      if (If->getThen() == Old)
+        If->setThen(New);
+      else if (If->getElse() == Old)
+        If->setElse(New);
+      else
+        return false;
+    } else if (auto *L = dyn_cast<LabelStmt>(P)) {
+      L->setSubStmt(New);
+    } else if (auto *W = dyn_cast<WhileStmt>(P)) {
+      W->setBody(New);
+    } else if (auto *F = dyn_cast<ForStmt>(P)) {
+      F->setBody(New);
+    } else if (auto *D = dyn_cast<DoStmt>(P)) {
+      D->setBody(New);
+    } else if (auto *Sw = dyn_cast<SwitchStmt>(P)) {
+      Sw->setBody(New);
+    } else if (auto *C = dyn_cast<CaseStmt>(P)) {
+      C->setSubStmt(New);
+    } else if (auto *D = dyn_cast<DefaultStmt>(P)) {
+      D->setSubStmt(New);
+    } else {
+      return false;
+    }
+    Parent[New] = P;
+    return true;
+  }
+};
+
+void elideFallthroughGotos(ASTContext &A, CompoundStmt *Body) {
+  FallthroughElision(A, Body).run();
 }
 
 CompoundStmt *StructuredStmtBuilder::buildBody(Function &F, FunctionDecl *FD,
@@ -2071,26 +2502,47 @@ CompoundStmt *StructuredStmtBuilder::buildBody(Function &F, FunctionDecl *FD,
   EHClaimed.clear();
   Emitted.clear();
   ActiveLoops.clear();
+  Layout.clear();
+  uniqueEHPads(F);
   for (BasicBlock &BB : F)
-    Blocks.push_back(&BB);
+    Layout.push_back(&BB);
+  {
+    SmallPtrSet<BasicBlock *, 32> Reached;
+    for (BasicBlock *BB : ReversePostOrderTraversal<Function *>(&F)) {
+      Blocks.push_back(BB);
+      Reached.insert(BB);
+    }
+    for (BasicBlock *BB : Layout)
+      if (!Reached.contains(BB))
+        Blocks.push_back(BB);
+  }
+  // Every edge may print as a goto, and a goto can be built after its
+  // target already printed: label every block, and let
+  // elideFallthroughGotos drop the labels nothing jumps to.
+  for (BasicBlock *BB : Blocks)
+    NeededLabels.insert(BB);
 
   DT = std::make_unique<DominatorTree>(F);
   PDT = std::make_unique<PostDominatorTree>(F);
   Exprs.beginFunction(F, FD, Scope);
   collectRegions();
 
+  // Claim every EH pad and the blocks of its funclet up front.
+  for (BasicBlock *BB : Blocks) {
+    if (!BB->isEHPad())
+      continue;
+    EHClaimed.insert(BB);
+    if (isa<CatchSwitchInst>(BB->getFirstNonPHIIt()))
+      continue;
+    SmallVector<BasicBlock *, 8> Members;
+    handlerBlocks(BB, Members);
+    EHClaimed.insert(Members.begin(), Members.end());
+  }
+
   SmallVector<Stmt *, 32> Stmts;
   for (BasicBlock *BB : Blocks) {
-    // Native LLVM EH pads print as try/catch before region logic runs:
-    // they carry no region annotation and must not degrade to labels.
-    if (!EHClaimed.contains(BB)) {
-      if (Stmt *Try = tryTry(BB)) {
-        Stmts.push_back(Try);
-        continue;
-      }
-    } else {
-      continue; // dispatch/handler block already inside a try statement
-    }
+    if (EHClaimed.contains(BB))
+      continue;
     Region *Parent = enclosingRegion(BB);
     if (Region *R = regionOf(BB);
         R && !R->Degraded && (!Parent || !Parent->Degraded)) {
@@ -2131,7 +2583,7 @@ CompoundStmt *StructuredStmtBuilder::buildBody(Function &F, FunctionDecl *FD,
                           LabelStmt(SourceLocation(), labelFor(BB), Inner));
   }
   for (BasicBlock *BB : Blocks) {
-    if (!Emitted.insert(BB).second)
+    if (EHClaimed.contains(BB) || !Emitted.insert(BB).second)
       continue;
     SmallVector<Stmt *, 8> Body;
     emitBlockStmts(BB, Body);
@@ -2144,8 +2596,46 @@ CompoundStmt *StructuredStmtBuilder::buildBody(Function &F, FunctionDecl *FD,
     Stmts.push_back(
         new (*AST) LabelStmt(SourceLocation(), labelFor(BB), Block));
   }
-  return CompoundStmt::Create(*AST, Stmts, FPOptionsOverride(),
-                              SourceLocation(), SourceLocation());
+  // A goto can name a block whose code printed folded into another
+  // statement (a return store, a for header) and never got its own label.
+  // Print such a block on its own at the end, labeled, until every goto
+  // names a printed label.
+  for (;;) {
+    DenseSet<LabelDecl *> Declared, Named;
+    SmallVector<Stmt *, 64> Work(Stmts.begin(), Stmts.end());
+    while (!Work.empty()) {
+      Stmt *S = Work.pop_back_val();
+      if (!S || isa<Expr>(S))
+        continue;
+      if (auto *L = dyn_cast<LabelStmt>(S))
+        Declared.insert(L->getDecl());
+      if (auto *G = dyn_cast<GotoStmt>(S))
+        Named.insert(G->getLabel());
+      for (Stmt *C : S->children())
+        Work.push_back(C);
+    }
+    bool Added = false;
+    for (BasicBlock *BB : Blocks) {
+      LabelDecl *L = labelFor(BB);
+      if (!Named.contains(L) || Declared.contains(L) || EHClaimed.contains(BB))
+        continue;
+      SmallVector<Stmt *, 8> Body;
+      emitBlockStmts(BB, Body);
+      if (Stmt *T = emitTerminator(BB, nullptr))
+        Body.push_back(T);
+      Stmts.push_back(new (*AST) LabelStmt(
+          SourceLocation(), L,
+          CompoundStmt::Create(*AST, Body, FPOptionsOverride(),
+                               SourceLocation(), SourceLocation())));
+      Added = true;
+    }
+    if (!Added)
+      break;
+  }
+  CompoundStmt *Out = CompoundStmt::Create(*AST, Stmts, FPOptionsOverride(),
+                                           SourceLocation(), SourceLocation());
+  elideFallthroughGotos(*AST, Out);
+  return Out;
 }
 
 } // namespace
