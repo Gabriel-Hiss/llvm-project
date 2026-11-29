@@ -334,9 +334,9 @@ static std::string normKey(StringRef Name) {
   return Key;
 }
 
-/// Win64 register-slot width for a demangled parameter type. Everything
-/// non-scalar (pointers, references, aggregates by value) takes one
-/// 64-bit slot; only scalar spelling narrows the hint.
+/// Win64 register-slot width hint from a demangled type's scalar spelling;
+/// normalizeLibrarySlot then corrects pointers, references and tag types
+/// (`floating_point_value &` is an address, not a double).
 static uint32_t slotBits(StringRef Type) {
   Type = Type.trim();
   if (Type.contains("char") || Type.contains("bool"))
@@ -409,6 +409,7 @@ prototypeFromDemangled(StringRef Demangled) {
       Param.Float = (P.contains("float") || P.contains("double")) &&
                     !P.contains('*') && !P.contains('&') &&
                     !P.contains('(') && !P.contains('[');
+      normalizeLibrarySlot(Param.Type, Param.Bits, Param.Float);
       Proto.Params.push_back(std::move(Param));
     }
 
@@ -467,6 +468,8 @@ prototypeFromDemangled(StringRef Demangled) {
       !Ret.contains('(') && (Ret.contains("float") || Ret.contains("double"));
   Proto.ReturnBits = Proto.ReturnVoid ? 0 : slotBits(Ret);
   Proto.ReturnType = Ret.str();
+  if (!Proto.ReturnVoid)
+    normalizeLibrarySlot(Proto.ReturnType, Proto.ReturnBits, Proto.ReturnFloat);
   return Proto;
 }
 

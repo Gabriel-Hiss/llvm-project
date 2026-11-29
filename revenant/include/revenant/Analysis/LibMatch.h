@@ -10,6 +10,7 @@
 #include "revenant/Core/Va.h"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -38,6 +39,12 @@ struct LibraryPrototype {
   bool VarArgs = false;
   std::vector<LibraryParam> Params;
 };
+
+/// Corrects a Win64 slot hint by what the C type spelling proves: a
+/// pointer, reference, array or function takes a 64-bit integer slot, an
+/// enum a 32-bit integer, a class/struct/union by value a 64-bit integer
+/// slot. Other spellings (typedefs, builtins) keep the recorded hint.
+void normalizeLibrarySlot(llvm::StringRef Type, uint32_t &Bits, bool &Float);
 
 struct LibraryFunction {
   std::string Name;
@@ -85,6 +92,14 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
 void extendLibraryMatchesByCalleeEvidence(const Program &P,
                                            const LibraryDatabase &DB,
                                            std::vector<LibraryMatch> &Matches);
+
+/// The one database record each matched function is: its only candidate,
+/// candidates that all share a name, or the one whose callees agree best
+/// with what the function calls (a lone `jmp`'s target counts), ties going
+/// to the single plain C name. Functions left ambiguous are absent.
+std::map<Va, uint32_t> chooseLibraryMatches(const Program &P,
+                                            llvm::ArrayRef<LibraryMatch> Matches,
+                                            const LibraryDatabase &DB);
 
 /// Attach matched names and prototypes to the existing program and inferred
 /// signatures. Ambiguous byte matches are omitted unless callee evidence picks

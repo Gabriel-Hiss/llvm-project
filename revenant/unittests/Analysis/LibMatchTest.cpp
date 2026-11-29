@@ -8,6 +8,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "revenant/Analysis/LibMatch.h"
+#include "revenant/Analysis/Signatures.h"
+#include "revenant/Core/Program.h"
 
 #include "gtest/gtest.h"
 
@@ -295,5 +297,41 @@ TEST(LibMatchTest, ErrorCarriesParserMessage) {
   std::string Msg = loadErr(dbOf(minimalEntry()) + " blah");
   EXPECT_NE(Msg.find("malformed JSON at byte"), std::string::npos) << Msg;
   EXPECT_NE(Msg.find("text after end of document"), std::string::npos) << Msg;
+}
+
+// A by-value class return may come back through a hidden pointer that the
+// decorated name does not show: the body's own signature stays, while a
+// scalar prototype still replaces it.
+TEST(LibMatchTest, ClassReturnKeepsInferredHiddenPointer) {
+  LibraryDatabase DB;
+  auto add = [&](std::string Name, std::string RetTy, uint32_t ParamBits) {
+    LibraryFunction F;
+    F.Name = std::move(Name);
+    LibraryPrototype P;
+    P.ReturnType = std::move(RetTy);
+    P.ReturnBits = 64;
+    if (ParamBits)
+      P.Params.push_back({"x", "int", ParamBits, false});
+    F.Prototype = P;
+    DB.Functions.push_back(std::move(F));
+  };
+  add("find_or_allocate_unused_stream_nolock", "class __crt_stdio_stream", 0);
+  add("scalar", "int", 32);
+  Program P;
+  Signatures Sigs;
+  Param Hidden;
+  Hidden.Loc = ParamLoc::reg(7);
+  Hidden.Bits = 64;
+  const Va A(0x140001000), B(0x140002000);
+  Sigs.Funcs[A].Params = {Hidden};
+  Sigs.Funcs[B].Params = {Hidden, Hidden};
+  applyLibraryMatches(P, Sigs, {{A, 0}, {B, 1}}, DB);
+  ASSERT_EQ(Sigs.Funcs[A].Params.size(), 1u);
+  EXPECT_EQ(Sigs.Funcs[A].Params[0].Bits, 64u);
+  EXPECT_NE(Sigs.Funcs[A].SigSource, Signature::Source::Library);
+  ASSERT_EQ(Sigs.Funcs[B].Params.size(), 1u);
+  EXPECT_EQ(Sigs.Funcs[B].Params[0].Bits, 32u);
+  EXPECT_EQ(Sigs.Funcs[B].SigSource, Signature::Source::Library);
+  EXPECT_EQ((*P.Names)[A], "find_or_allocate_unused_stream_nolock");
 }
 

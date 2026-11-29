@@ -30,6 +30,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Endian.h"
 
 using namespace llvm;
 
@@ -617,6 +618,10 @@ static Expected<LibraryPrototype> parsePrototypeFast(JParser &J) {
   if (!ReturnType || !ReturnBits || !ReturnFloat || !ReturnVoid || !VarArgs ||
       HasParams != std::optional<bool>(true))
     return invalidDB("prototype is missing required fields");
+  for (LibraryParam &Param : P.Params)
+    normalizeLibrarySlot(Param.Type, Param.Bits, Param.Float);
+  if (!P.ReturnVoid)
+    normalizeLibrarySlot(P.ReturnType, P.ReturnBits, P.ReturnFloat);
   return P;
 }
 
@@ -944,6 +949,40 @@ static uint32_t parseTypeBits(StringRef Type, uint32_t Fallback) {
 
 } // namespace
 
+void normalizeLibrarySlot(StringRef Type, uint32_t &Bits, bool &Float) {
+  Type = Type.trim();
+  if (Type.empty())
+    return;
+  // Template arguments name other types (`source<char> &`): look past them.
+  std::string Outer;
+  int Depth = 0;
+  for (char C : Type) {
+    if (C == '<')
+      ++Depth;
+    else if (C == '>' && Depth > 0)
+      --Depth;
+    else if (!Depth)
+      Outer.push_back(C);
+  }
+  StringRef O(Outer);
+  if (O.find_first_of("*&[(") != StringRef::npos) {
+    Bits = 64;
+    Float = false;
+    return;
+  }
+  for (StringRef Q : {"const ", "volatile "})
+    while (O.consume_front(Q))
+      O = O.ltrim();
+  if (O.starts_with("enum ")) {
+    Bits = 32;
+    Float = false;
+  } else if (O.starts_with("class ") || O.starts_with("struct ") ||
+             O.starts_with("union ")) {
+    Bits = 64;
+    Float = false;
+  }
+}
+
 Expected<LibraryDatabase> LibraryDatabase::load(StringRef Path) {
   auto Buffer = MemoryBuffer::getFile(Path);
   if (!Buffer)
@@ -1032,7 +1071,11 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
   if (!P.Img)
     return Matches;
   for (const auto &[Start, Record] : P.Functions) {
-    if (Record.Chunks.size() != 1 || Record.Chunks[0].first != Start)
+    // A function with cold chunks elsewhere (libcpmt's `~_Lockit` jumps to
+    // `LeaveCriticalSection(&_Lock0)` placed far away) matches by its
+    // entry chunk: in the object the jump to the cold block is a masked
+    // relocation, so the record holds exactly that chunk.
+    if (Record.Chunks.empty() || Record.Chunks[0].first != Start)
       continue;
     uint64_t Size = Record.Chunks[0].second - Start;
     if (Size > SIZE_MAX)
@@ -1045,14 +1088,22 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
       RawPrefix |= uint64_t(Raw[B]) << (8 * B);
     const uint64_t InSize =
         Size >= 8 ? ~uint64_t(0) : (uint64_t(1) << (8 * Size)) - 1;
+    // The object's section may pad past the next 16-byte boundary (ucrt's
+    // `_free_base`: 60 code bytes, 20 of int3); every byte past the image
+    // function must be padding.
     for (auto It = BySize.lower_bound(Size);
-         It != BySize.end() && It->first - Size <= 15; ++It) {
+         It != BySize.end() && It->first - Size <= 63; ++It) {
       for (uint32_t Index : It->second) {
         const Prefix &Pre = Prefixes[Index];
         if ((RawPrefix ^ Pre.Bytes) & Pre.Mask & InSize)
           continue;
         const LibraryFunction &F = DB.Functions[Index];
         if (F.Size != F.Bytes.size())
+          continue;
+        // An entry chunk that is mostly relocations (a lone `jmp` into the
+        // body) says nothing: 16 fixed bytes, as for a prefix match.
+        if (Record.Chunks.size() > 1 &&
+            F.Size - F.MaskedRelocations.size() < 16)
           continue;
         if (std::any_of(F.MaskedRelocations.begin(),
                         F.MaskedRelocations.end(),
@@ -1077,6 +1128,86 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
           Matches.push_back({Start, Index});
       }
     }
+  }
+  // Hand-written CRT objects (vcruntime memset/memcpy/strcmp) put several
+  // labels in one section: the database holds each label's bytes, while
+  // discovery sees one function spanning the whole section. A record whose
+  // bytes open an unmatched function, with enough fixed bytes to be
+  // distinctive and one name among all such records, names that function.
+  // Those objects are named after the routine (`memcpy.obj`); a compiled
+  // object (`exe_wmain.obj` holding `__scrt_common_main_seh`) also opens
+  // its variants' bodies (`exe_main.obj`) and must not name them. A long
+  // UCRT prefix is distinctive whatever the object: a compiled function
+  // whose cold blocks the linker placed right after its body (ucrt's
+  // `common_fsopen<char>`: 152 bytes in the record, 185 in the image with
+  // the tail that returns through `_errno`) opens its own record. The
+  // startup objects stay out: as library code, `__scrt_common_main_seh`
+  // would hide the user entry the startup walk follows through it.
+  // 16 fixed bytes: vcruntime's `memcpy` record holds 30 (46 bytes, 16 of
+  // them relocations), ucrt's `strlen` and `strncmp` records 16.
+  constexpr uint64_t MinPrefixBytes = 16;
+  constexpr uint64_t LongPrefixBytes = 64;
+  auto routineObject = [](const LibraryFunction &F) {
+    StringRef Member(F.Member);
+    Member = Member.substr(Member.find_last_of("\\/") + 1);
+    return Member.consume_back_insensitive(".obj") &&
+           StringRef(F.Archive).ends_with_insensitive(".lib") &&
+           Member.equals_insensitive(F.Name);
+  };
+  // The records eligible as a prefix, by size: which records qualify does
+  // not depend on the function, and a binary with hundreds of thousands of
+  // functions (backupD) would otherwise filter the whole database for each.
+  std::vector<uint32_t> PrefixRecords;
+  for (const auto &[RecordSize, Indices] : BySize)
+    for (uint32_t Index : Indices) {
+      const LibraryFunction &F = DB.Functions[Index];
+      if (F.Size != F.Bytes.size() ||
+          F.Size - F.MaskedRelocations.size() < MinPrefixBytes ||
+          (!routineObject(F) &&
+           (F.Size - F.MaskedRelocations.size() < LongPrefixBytes ||
+            !StringRef(F.Archive).contains_insensitive("libucrt"))))
+        continue;
+      PrefixRecords.push_back(Index);
+    }
+  std::set<Va> Named;
+  for (const LibraryMatch &M : Matches)
+    Named.insert(M.Start);
+  for (const auto &[Start, Record] : P.Functions) {
+    if (Named.count(Start) || Record.Chunks.empty() ||
+        Record.Chunks[0].first != Start)
+      continue;
+    uint64_t Size = Record.Chunks[0].second - Start;
+    auto Raw = P.Img->dataAt(Start, static_cast<size_t>(Size));
+    uint64_t RawPrefix = 0;
+    for (unsigned B = 0; B < 8 && B < Raw.size(); ++B)
+      RawPrefix |= uint64_t(Raw[B]) << (8 * B);
+    std::optional<uint32_t> Found;
+    bool Ambiguous = false;
+    for (uint32_t Index : PrefixRecords) {
+      const LibraryFunction &F = DB.Functions[Index];
+      if (F.Size >= Size)
+        break;
+      if (F.Size > Raw.size())
+        continue;
+      // Every eligible record holds at least 16 bytes, so its whole
+      // eight-byte prefix lies inside the function.
+      if ((RawPrefix ^ Prefixes[Index].Bytes) & Prefixes[Index].Mask)
+        continue;
+      bool Equal = true;
+      for (uint64_t I = 0; I < F.Size && Equal; ++I)
+        if (!std::binary_search(F.MaskedRelocations.begin(),
+                                F.MaskedRelocations.end(),
+                                static_cast<uint32_t>(I)))
+          Equal = Raw[I] == F.Bytes[I];
+      if (!Equal)
+        continue;
+      if (Found && DB.Functions[*Found].Name != F.Name)
+        Ambiguous = true;
+      if (!Found || F.Size > DB.Functions[*Found].Size)
+        Found = Index;
+    }
+    if (Found && !Ambiguous)
+      Matches.push_back({Start, *Found});
   }
   return Matches;
 }
@@ -1205,11 +1336,9 @@ void extendLibraryMatchesByCalleeEvidence(const Program &P,
   } while (Changed);
 }
 
-void applyLibraryMatches(Program &P, Signatures &Sigs,
-                         ArrayRef<LibraryMatch> Matches,
-                         const LibraryDatabase &DB) {
-  if (!P.Names)
-    P.Names = std::make_shared<std::map<Va, std::string>>();
+std::map<Va, uint32_t> chooseLibraryMatches(const Program &P,
+                                            ArrayRef<LibraryMatch> Matches,
+                                            const LibraryDatabase &DB) {
   std::map<Va, std::vector<uint32_t>> ByStart;
   for (const LibraryMatch &M : Matches)
     if (M.FunctionIndex < DB.Functions.size())
@@ -1240,38 +1369,78 @@ void applyLibraryMatches(Program &P, Signatures &Sigs,
         Record = &RecordIt->second;
       if (!Record)
         continue;
+      // A thunk (`jmp rel32` alone) calls nothing: its jump target is the
+      // callee evidence (`_localtime64_s` is `jmp common_localtime_s`).
+      std::vector<Va> Callees(Record->CallTargets.begin(),
+                              Record->CallTargets.end());
+      if (Record->Chunks.size() == 1 && Record->Chunks[0].first == Start &&
+          Record->Chunks[0].second - Start == 5 && P.Img)
+        if (auto Code = P.Img->dataAt(Start, 5); Code.size() == 5 && Code[0] == 0xE9)
+          Callees.push_back(Start.wrappingAdd(static_cast<uint64_t>(
+              5 + static_cast<int64_t>(static_cast<int32_t>(
+                      support::endian::read32le(&Code[1]))))));
       int BestScore = 0;
-      std::optional<uint32_t> Best;
-      bool Tie = false;
+      std::vector<uint32_t> Best;
       for (uint32_t Candidate : Candidates) {
         const LibraryFunction &F = DB.Functions[Candidate];
         int Score = 0;
         std::set<std::string> Known;
         for (const std::string &Callee : F.Callees)
           Known.insert(nameKey(Callee));
-        for (Va Callee : Record->CallTargets) {
+        for (Va Callee : Callees) {
+          // A `sub_` placeholder in the name table says nothing; the match
+          // chosen for that callee does.
           std::string Name;
-          if (auto It = P.Names->find(Callee); It != P.Names->end())
-            Name = It->second;
-          else if (auto It = Chosen.find(Callee); It != Chosen.end())
-            Name = DB.Functions[It->second].Name;
+          if (P.Names)
+            if (auto It = P.Names->find(Callee);
+                It != P.Names->end() && !StringRef(It->second).starts_with("sub_"))
+              Name = It->second;
+          if (Name.empty())
+            if (auto It = Chosen.find(Callee); It != Chosen.end())
+              Name = DB.Functions[It->second].Name;
           if (!Name.empty() && Known.count(nameKey(Name)))
             ++Score;
         }
         if (Score > BestScore) {
           BestScore = Score;
-          Best = Candidate;
-          Tie = false;
+          Best.assign(1, Candidate);
         } else if (Score == BestScore && Score > 0) {
-          Tie = true;
+          Best.push_back(Candidate);
         }
       }
-      if (Best && !Tie) {
-        Chosen[Start] = *Best;
+      // Bodies that compile to the same code tie (a CRT entry point and the
+      // header templates that forward to the same worker: `_localtime64_s`
+      // and `__crt_integer_traits<__int64>::localtime_s<...>` are one
+      // `jmp common_localtime_s<__int64>`). The one plain C name among them
+      // is the library's symbol, which the source links by name.
+      if (Best.size() > 1) {
+        std::vector<uint32_t> Plain;
+        for (uint32_t Candidate : Best) {
+          StringRef N(DB.Functions[Candidate].Name);
+          if (!N.contains("::") && !N.contains('<') &&
+              llvm::none_of(Plain, [&](uint32_t Other) {
+                return DB.Functions[Other].Name == N;
+              }))
+            Plain.push_back(Candidate);
+        }
+        if (Plain.size() == 1)
+          Best = Plain;
+      }
+      if (Best.size() == 1) {
+        Chosen[Start] = Best.front();
         Changed = true;
       }
     }
   } while (Changed);
+  return Chosen;
+}
+
+void applyLibraryMatches(Program &P, Signatures &Sigs,
+                         ArrayRef<LibraryMatch> Matches,
+                         const LibraryDatabase &DB) {
+  if (!P.Names)
+    P.Names = std::make_shared<std::map<Va, std::string>>();
+  std::map<Va, uint32_t> Chosen = chooseLibraryMatches(P, Matches, DB);
 
   std::set<std::string> UsedNames;
   for (const auto &[Address, Name] : *P.Names)
@@ -1297,6 +1466,18 @@ void applyLibraryMatches(Program &P, Signatures &Sigs,
     }
     auto SigIt = Sigs.Funcs.find(Start);
     if (SigIt == Sigs.Funcs.end() || !F.Prototype)
+      continue;
+    // MSVC x64 returns a class, struct or union through a hidden pointer
+    // (rcx, or rdx after `this`) unless it is a POD of 1, 2, 4 or 8 bytes,
+    // and the decorated name says neither. The UCRT's
+    // `find_or_allocate_unused_stream_nolock()` returns `__crt_stdio_stream`
+    // through rcx: lifted without it, every store through the result was
+    // UB and the optimizer deleted all of its returns. The signature the
+    // body itself shows stays.
+    StringRef RetTy = StringRef(F.Prototype->ReturnType).trim();
+    if ((RetTy.starts_with("class ") || RetTy.starts_with("struct ") ||
+         RetTy.starts_with("union ")) &&
+        !RetTy.ends_with("*") && !RetTy.ends_with("&"))
       continue;
     Signature &Sig = SigIt->second;
     Sig.Params.clear();
