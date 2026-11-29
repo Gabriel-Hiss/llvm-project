@@ -97,6 +97,12 @@ struct CmpOperand {
   unsigned Index = 0;
   uint32_t Scale = 0;
   uint64_t Disp = 0;
+  /// `Kind::Mem`: bytes the index load reads (1, 2, 4 or 8) and whether it
+  /// sign-extends (`movsx`/`movsxd`). A `movzx eax, byte [rdx + 0x1d0]`
+  /// state byte must not see the fields stored after it. Not part of the
+  /// slot's identity.
+  uint8_t Size = 8;
+  bool Signed = false;
 
   bool operator==(const CmpOperand &O) const {
     return Tag == O.Tag && Reg == O.Reg && Base == O.Base &&
@@ -444,6 +450,8 @@ struct Program {
   /// validation-only call before a real `call rcx`.
   std::optional<Va> GuardCFCheckPtr;
   std::optional<Va> GuardCFDispatchPtr;
+  /// The /GS cookie (see `PeFile::SecurityCookie`).
+  std::optional<Va> SecurityCookie;
   /// The shared resolver for disasm formatting.
   std::shared_ptr<const NameProvider> Resolver;
   /// Executable export VAs (non-forwarders): external callers read their

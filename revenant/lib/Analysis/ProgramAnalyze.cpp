@@ -104,16 +104,51 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
   P.Strings = std::make_shared<std::map<Va, std::string>>();
   P.GuardCFCheckPtr = Pe.GuardCFCheckPtr;
   P.GuardCFDispatchPtr = Pe.GuardCFDispatchPtr;
+  P.SecurityCookie = Pe.SecurityCookie;
   if (!P.Img)
     return P;
 
+  // Winsock's import library binds its 1.1 API by ordinal; the ordinals are
+  // a fixed ABI (the system ws2_32.dll exports these names at them), and a
+  // named import links again.
+  auto winsockName = [](uint16_t Ord) -> const char * {
+    switch (Ord) {
+    case 1: return "accept";        case 2: return "bind";
+    case 3: return "closesocket";   case 4: return "connect";
+    case 5: return "getpeername";   case 6: return "getsockname";
+    case 7: return "getsockopt";    case 8: return "htonl";
+    case 9: return "htons";         case 10: return "ioctlsocket";
+    case 11: return "inet_addr";    case 12: return "inet_ntoa";
+    case 13: return "listen";       case 14: return "ntohl";
+    case 15: return "ntohs";        case 16: return "recv";
+    case 17: return "recvfrom";     case 18: return "select";
+    case 19: return "send";         case 20: return "sendto";
+    case 21: return "setsockopt";   case 22: return "shutdown";
+    case 23: return "socket";       case 51: return "gethostbyaddr";
+    case 52: return "gethostbyname"; case 53: return "getprotobyname";
+    case 54: return "getprotobynumber"; case 55: return "getservbyname";
+    case 56: return "getservbyport"; case 57: return "gethostname";
+    case 111: return "WSAGetLastError"; case 112: return "WSASetLastError";
+    case 115: return "WSAStartup";  case 116: return "WSACleanup";
+    case 151: return "__WSAFDIsSet";
+    default: return nullptr;
+    }
+  };
   for (const Import &I : Pe.Imports) {
     std::string Dll = I.Dll;
     if (llvm::StringRef(Dll).ends_with(".dll"))
       Dll.resize(Dll.size() - 4);
     std::string Name = Dll + "!";
+    llvm::StringRef Module = llvm::StringRef(I.Dll).take_until([](char C) { return C == '.'; });
+    const char *Winsock = !I.Name && I.Ordinal &&
+                                  (Module.equals_insensitive("ws2_32") ||
+                                   Module.equals_insensitive("wsock32"))
+                              ? winsockName(*I.Ordinal)
+                              : nullptr;
     if (I.Name)
       Name += *I.Name;
+    else if (Winsock)
+      Name += Winsock;
     else
       Name += "#" + std::to_string(I.Ordinal.value_or(0));
     (*P.Externs)[I.IatVa] = {I.IatVa, Name, isNoreturnImport(Name)};
@@ -569,6 +604,107 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
       }
       NoreturnStarts =
           propagateNoreturn(Functions, *P.Externs, *P.Names, Hooks);
+    }
+    // A function that jumps into another function's `.pdata` range, at code
+    // that function's own flow never reaches, owns that code: LLVM places a
+    // cleanup or catch funclet's loop body among the parent's bytes, and the
+    // funclet jumps there and back (minecalc-o0 0x1400021f0 runs its drop
+    // loop at 0x1400021d9). The parent's region sweep keeps those blocks as
+    // roots no edge reaches; the funclet's jump stayed a tail call to no
+    // function, which trapped whenever an exception or panic unwound
+    // through it. A parent with an unresolved indirect jump may reach the
+    // code through it, so it keeps its bytes.
+    for (unsigned Pass = 0; Pass < 4; ++Pass) {
+      std::map<Va, const Function *> ByStart;
+      for (const Function &F : Functions)
+        ByStart.emplace(F.Start, &F);
+      // Per owner: its blocks no edge reaches from its entry, as runs of
+      // address-adjacent blocks, start -> run end.
+      std::map<const Function *, std::map<Va, Va>> Unreached;
+      auto unreachedRuns = [&](const Function &G) -> const std::map<Va, Va> & {
+        auto [It, New] = Unreached.try_emplace(&G);
+        if (!New)
+          return It->second;
+        std::set<Va> Seen{G.Start};
+        std::vector<Va> Work{G.Start};
+        while (!Work.empty()) {
+          const BasicBlock *B = G.blockContaining(Work.back());
+          Work.pop_back();
+          if (!B)
+            continue;
+          for (const Edge &E : B->Edges)
+            if (E.Kind != EdgeKind::TailCall && G.contains(E.To) &&
+                Seen.insert(E.To).second)
+              Work.push_back(E.To);
+        }
+        std::map<Va, Va> &Runs = It->second;
+        std::optional<std::pair<Va, Va>> Run;
+        for (const BasicBlock &B : G.Blocks) {
+          if (Seen.count(B.Start)) {
+            if (Run)
+              Runs.insert(*Run);
+            Run.reset();
+            continue;
+          }
+          if (Run && Run->second == B.Start)
+            Run->second = B.End;
+          else {
+            if (Run)
+              Runs.insert(*Run);
+            Run = std::make_pair(B.Start, B.End);
+          }
+        }
+        if (Run)
+          Runs.insert(*Run);
+        return Runs;
+      };
+      std::set<Va> Grown;
+      for (const Function &F : Functions) {
+        if (!F.HasPdata)
+          continue;
+        for (const BasicBlock &B : F.Blocks)
+          for (const Edge &E : B.Edges) {
+            const Va X = E.To;
+            if (E.Kind != EdgeKind::TailCall || ByStart.count(X))
+              continue;
+            auto Range = Pdata.upper_bound(X);
+            if (Range == Pdata.begin())
+              continue;
+            --Range;
+            const auto [Primary, RangeEnd] = Range->second;
+            if (X >= RangeEnd || Primary == F.Start)
+              continue;
+            auto Owner = ByStart.find(Primary);
+            if (Owner == ByStart.end() ||
+                !Owner->second->UnresolvedIndirects.empty())
+              continue;
+            const std::map<Va, Va> &Runs = unreachedRuns(*Owner->second);
+            auto Run = Runs.upper_bound(X);
+            if (Run == Runs.begin() || X >= std::prev(Run)->second)
+              continue;
+            --Run;
+            auto &Group = Groups[F.Start];
+            if (llvm::is_contained(Group, *Run))
+              continue;
+            Group.push_back(*Run);
+            llvm::sort(Group);
+            Grown.insert(F.Start);
+          }
+      }
+      if (Grown.empty())
+        break;
+      for (Function &F : Functions) {
+        if (!Grown.count(F.Start))
+          continue;
+        analysis_detail::BuildResult Result = analysis_detail::buildFunction(
+            *P.Img, Dis, Hooks, F.Start, StrongStarts, Pdata, Groups,
+            SharedRipRefs, [&](Va Target) {
+              return IsNoreturn(Target) || NoreturnStarts.count(Target) != 0;
+            });
+        setFunctionName(Result.F, *P.Names);
+        SharedRipRefs.insert(Result.RipRefs.begin(), Result.RipRefs.end());
+        F = std::move(Result.F);
+      }
     }
     break;
   }

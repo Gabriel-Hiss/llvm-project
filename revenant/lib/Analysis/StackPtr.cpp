@@ -199,7 +199,17 @@ llvm::Expected<StackInfo> analyzeStack(const Program &Prog, const Function &F,
       if (auto D = Hooks.stackDelta(Ins)) {
         Delta += *D;
       } else if (Hooks.writesSpDynamically(Ins)) {
-        if (!Out.DynVa)
+        // `mov eax, N; call probe; sub rsp, rax`: the stack probe (an
+        // unnamed static `__chkstk`) returns with rax unchanged, so the
+        // allocation is N.
+        const bool AfterProbe =
+            I >= B.InstrsBegin + 2 && F.Instrs[I - 1].Flow == FlowKind::Call &&
+            F.Instrs[I - 1].HasTarget &&
+            !isChkstk(Prog, F.Instrs[I - 1].Target) &&
+            Hooks.movEaxImm(F.Instrs[I - 2]).has_value();
+        if (AfterProbe)
+          Delta += *Hooks.movEaxImm(F.Instrs[I - 2]);
+        else if (!Out.DynVa)
           Out.DynVa = Ins.Addr;
       }
     }
