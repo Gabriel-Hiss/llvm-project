@@ -3,10 +3,13 @@
 #include "revenant/IR/Contract.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -19,6 +22,7 @@
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
+#include <tuple>
 using namespace llvm;
 namespace revenant {
 namespace {
@@ -41,6 +45,9 @@ struct Access {
 };
 // Frame offset of a slot `splitFrame` made for an unoptimized function.
 constexpr StringLiteral FrameOffsetMD = "revenant.frame.off";
+// Frame and offset of a slot an escape-allowing split made; kept for the
+// source stage (see mergeEscapedFrameSlots in lib/CAPI/SourceVectors.h).
+constexpr StringLiteral FrameSlotMD = "revenant.frame.slot";
 // One memory access to a frame or slot: the instruction, its byte offset
 // and its width.
 struct Placed {
@@ -98,24 +105,38 @@ SmallVector<std::pair<uint64_t, uint64_t>, 4> copyRuns(ArrayRef<Placed> Sorted,
       M.push_back({X.Off, X.Size, B, O, false, S->getParent()});
     }
   }
+  // One move's pairs share the far base, the direction, the block and the
+  // distance between the two sides; chain each such group by offset.
+  // Another move over the same bytes (opendevin's parser copies its 72-byte
+  // value out and, elsewhere, 56 bytes of it back) interleaves with it in
+  // offset order, so walking the sorted list as one sequence would stop the
+  // run at the first foreign pair.
+  llvm::stable_sort(M, [](const Moved &X, const Moved &Y) {
+    int64_t DX = X.OtherOff - int64_t(X.Off), DY = Y.OtherOff - int64_t(Y.Off);
+    return std::tie(X.Other, X.Load, X.BB, DX, X.Off) <
+           std::tie(Y.Other, Y.Load, Y.BB, DY, Y.Off);
+  });
+  auto sameMove = [](const Moved &X, const Moved &Y) {
+    return X.Other == Y.Other && X.Load == Y.Load && X.BB == Y.BB &&
+           X.OtherOff - int64_t(X.Off) == Y.OtherOff - int64_t(Y.Off);
+  };
   SmallVector<std::pair<uint64_t, uint64_t>, 4> Runs;
   for (size_t I = 0; I < M.size();) {
-    size_t J = I + 1;
+    size_t J = I + 1, Pairs = 1;
     uint64_t End = M[I].Off + M[I].Size;
-    for (size_t K = I + 1; K < M.size(); ++K) {
-      if (M[K].Off < End)
+    for (; J < M.size() && sameMove(M[I], M[J]); ++J) {
+      if (M[J].Off < End)
         continue; // another access to the same bytes
-      if (M[K].Off != End || M[K].Other != M[I].Other || M[K].Load != M[I].Load ||
-          M[K].BB != M[I].BB ||
-          M[K].OtherOff - M[I].OtherOff != int64_t(M[K].Off - M[I].Off))
+      if (M[J].Off != End)
         break;
-      End = M[K].Off + M[K].Size;
-      J = K + 1;
+      End = M[J].Off + M[J].Size;
+      ++Pairs;
     }
-    if (End - M[I].Off >= 16 && J - I >= 2)
+    if (End - M[I].Off >= 16 && Pairs >= 2)
       Runs.push_back({M[I].Off, End});
     I = J;
   }
+  llvm::sort(Runs);
   return Runs;
 }
 // A use of a frame address that leaves the frame (a call argument, a
@@ -123,7 +144,39 @@ SmallVector<std::pair<uint64_t, uint64_t>, 4> copyRuns(ArrayRef<Placed> Sorted,
 struct Escape {
   Use *U;
   int64_t Offset;
+  // Only parked in a register slot nothing reads (see parkedUnread).
+  bool Parked = false;
 };
+// A frame address only parked in register slots no later load reads: the
+// frame pointer (`lea rbp, [rsp + 0x80]`) once the lifter has resolved every
+// rbp-relative access into a frame GEP. The prologue's load of the slot
+// comes before the store and the epilogue overwrites it, so the address
+// reaches no one. A load the store can reach without another store to the
+// slot first may see it (`lea rsp, [rbp + k]` in another block).
+bool parkedUnread(PtrToIntInst &P2I) {
+  for (User *U : P2I.users()) {
+    auto *S = dyn_cast<StoreInst>(U);
+    auto *Reg = S ? dyn_cast<AllocaInst>(S->getPointerOperand()) : nullptr;
+    if (!Reg || S->getValueOperand() != &P2I || Reg->getName().contains("frame"))
+      return false;
+    for (User *RU : Reg->users()) {
+      if (auto *St = dyn_cast<StoreInst>(RU); St && St->getPointerOperand() == Reg)
+        continue;
+      auto *L = dyn_cast<LoadInst>(RU);
+      if (!L)
+        return false;
+      if (!isPotentiallyReachable(S, L))
+        continue;
+      const StoreInst *Last = nullptr;
+      for (Instruction *P = L->getPrevNode(); P && !Last; P = P->getPrevNode())
+        if (auto *St = dyn_cast<StoreInst>(P); St && St->getPointerOperand() == Reg)
+          Last = St;
+      if (!Last || Last->getValueOperand() == &P2I)
+        return false;
+    }
+  }
+  return true;
+}
 // The lifter has already resolved StackPtr's instruction-dependent deltas
 // into constant byte GEPs. Without `Escapes` only a closed, nonescaping
 // frame qualifies: replacing an escaped byte range with independent objects
@@ -171,7 +224,8 @@ bool collectFrame(Value *P, int64_t Offset, const DataLayout &DL,
       // for every access) hands the address to no one.
       if (auto *I = dyn_cast<Instruction>(U); I && I->use_empty() && !I->mayHaveSideEffects())
         continue;
-      Escapes->push_back({&Use, Offset});
+      auto *P2I = dyn_cast<PtrToIntInst>(U);
+      Escapes->push_back({&Use, Offset, P2I && parkedUnread(*P2I)});
       continue;
     } else {
       return false;
@@ -182,6 +236,90 @@ bool collectFrame(Value *P, int64_t Offset, const DataLayout &DL,
     Accesses.push_back({cast<Instruction>(U), Offset, Size.getFixedValue(), Ty});
   }
   return true;
+}
+// The object size a Rust vtable records: `[drop, size, align, methods...]`
+// as an image global's bytes. A power-of-two alignment up to 4096 and a
+// first method pointer tell a vtable from other data.
+std::optional<uint64_t> vtableObjectSize(Value *V) {
+  if (auto *CE = dyn_cast<ConstantExpr>(V); CE && CE->getOpcode() == Instruction::PtrToInt)
+    V = CE->getOperand(0);
+  auto *GV = dyn_cast<GlobalVariable>(V);
+  if (!GV || !GV->hasInitializer())
+    return std::nullopt;
+  auto *Data = dyn_cast<ConstantDataArray>(GV->getInitializer());
+  if (!Data || !Data->getElementType()->isIntegerTy(8) || Data->getNumElements() < 32)
+    return std::nullopt;
+  auto word = [&](unsigned K) {
+    uint64_t W = 0;
+    for (unsigned B = 0; B < 8; ++B)
+      W |= Data->getElementAsInteger(8 * K + B) << (8 * B);
+    return W;
+  };
+  uint64_t Size = word(1), Align = word(2);
+  if (!Size || Size > 0x10000 || !isPowerOf2_64(Align) || Align > 4096 || !word(3))
+    return std::nullopt;
+  return Size;
+}
+// The C memory routine a call reaches: `memcpy`, `memmove` or `memset`
+// itself, the LLVM intrinsic (the lifter's `rep movsb`, MSVC /Od's struct
+// copy), or a function whose body only hands its arguments on to one (the
+// import thunk `jmp [__imp_memcpy]` rustc and clang code calls). Empty when
+// neither. The thunk may not be cleaned up yet: its arguments then go
+// through register slots (`store %0, %rcx` ... `load %rcx`). A thunk lifted
+// in another parallel clean shard is a declaration here; the lifter named
+// its import (`revenant.import-thunk`).
+StringRef memRoutine(const CallBase &CB) {
+  if (isa<MemSetInst>(CB))
+    return "memset";
+  if (isa<MemMoveInst>(CB))
+    return "memmove";
+  if (isa<MemTransferInst>(CB))
+    return "memcpy";
+  auto strip = [](const Value *V) {
+    for (unsigned Depth = 0; Depth < 8; ++Depth) {
+      if (auto *C = dyn_cast<CastInst>(V)) {
+        V = C->getOperand(0);
+        continue;
+      }
+      auto *L = dyn_cast<LoadInst>(V);
+      if (!L || !isa<AllocaInst>(L->getPointerOperand()))
+        break;
+      const Value *Stored = nullptr;
+      for (const Instruction *P = L->getPrevNode(); P && !Stored; P = P->getPrevNode())
+        if (auto *S = dyn_cast<StoreInst>(P);
+            S && S->getPointerOperand() == L->getPointerOperand())
+          Stored = S->getValueOperand();
+      if (!Stored)
+        break;
+      V = Stored;
+    }
+    return V;
+  };
+  const Function *F = CB.getCalledFunction();
+  for (unsigned Depth = 0; F && Depth < 3; ++Depth) {
+    StringRef N = F->getName();
+    if (N == "memcpy" || N == "memmove" || N == "memset")
+      return N;
+    StringRef Import = F->getFnAttribute("revenant.import-thunk").getValueAsString();
+    if (Import == "memcpy" || Import == "memmove" || Import == "memset")
+      return Import;
+    if (F->isDeclaration() || F->size() != 1 || F->arg_size() < 3)
+      return {};
+    const CallBase *Inner = nullptr;
+    for (const Instruction &I : F->getEntryBlock())
+      if (auto *C = dyn_cast<CallBase>(&I)) {
+        if (Inner)
+          return {};
+        Inner = C;
+      }
+    if (!Inner || Inner->arg_size() < 3)
+      return {};
+    for (unsigned K = 0; K < 3; ++K)
+      if (strip(Inner->getArgOperand(K)) != F->getArg(K))
+        return {};
+    F = Inner->getCalledFunction();
+  }
+  return {};
 }
 // One object of the split frame: the bytes [Begin, Limit), the accesses
 // and escapes that land in them, and its type when it is an array of
@@ -268,6 +406,9 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
     }
   }
   if (!E.empty()) {
+    // Orders fills and read-backs against the escapes (see
+    // FilledThenReadBack); the IR does not change while objects are measured.
+    DominatorTree DT(*Frame.getFunction());
     // Each escape joins the object it points into, or starts one.
     for (const Escape &X : E) {
       uint64_t At = X.Offset;
@@ -278,6 +419,19 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
         It = Objects.insert(It, FrameObject{At, At + 1, {}, {}});
       It->Escapes.push_back(&X);
     }
+    // A frame slot is its offset: -O0 spills a value to its stack slot and
+    // reloads it through another address computation of the same offset.
+    DenseMap<const Instruction *, int64_t> SlotOff;
+    DenseMap<int64_t, SmallVector<LoadInst *, 2>> SlotLoads;
+    for (const Access &X : A)
+      if (X.Ty) {
+        SlotOff[X.I] = X.Offset;
+        if (auto *L = dyn_cast<LoadInst>(X.I))
+          SlotLoads[X.Offset].push_back(L);
+      }
+    // The value each register or frame-slot load reads (see storedBefore),
+    // computed once: the IR does not change while objects are measured.
+    DenseMap<const LoadInst *, Value *> StoredCache;
     // An escaped object takes the write-only objects that directly follow
     // it (fields it initializes before handing it out), then reaches up to
     // the next object.
@@ -285,18 +439,402 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
     for (size_t I = 0; I < Objects.size(); ++I) {
       FrameObject O = std::move(Objects[I]);
       if (!O.Escapes.empty()) {
+        // A parked frame pointer leaves the fields around it write-only.
         auto WriteOnly = [](const FrameObject &N) {
-          return N.Escapes.empty() &&
+          return llvm::all_of(N.Escapes, [](const Escape *X) { return X->Parked; }) &&
                  llvm::all_of(N.Accesses, [](const Access *X) {
                    return isa<StoreInst>(X->I);
                  });
         };
-        while (I + 1 < Objects.size() && Objects[I + 1].Begin <= O.Limit &&
-               WriteOnly(Objects[I + 1])) {
-          FrameObject &N = Objects[++I];
-          O.Limit = std::max(O.Limit, N.Limit);
-          O.Accesses.append(N.Accesses.begin(), N.Accesses.end());
-        }
+        // The second word of a two-word value (consecutive arguments, or
+        // fields 0 and 1 of one aggregate) that this function fills before
+        // handing the object out and reads only once it has (every store
+        // dominates an escape, every load is dominated by one) belongs to
+        // the object: -O0 spills a two-word closure from rcx:rdx and passes
+        // `catch_unwind`'s data union to `__rust_try`, whose `do_call` reads
+        // both words (backupD's `do_register` dropped an `Option<Waker>`
+        // whose data word stayed in a slot of its own; the callee read
+        // garbage). Any field filled before and read after would take a /GS
+        // cookie's slot too, so the two stores must be one value's halves.
+        auto FilledThenReadBack = [&](const FrameObject &N) {
+          if (!N.Escapes.empty())
+            return false;
+          auto EscapeUser = [](const Escape *X) {
+            return dyn_cast<Instruction>(X->U->getUser());
+          };
+          bool Stored = false, Loaded = false;
+          for (const Access *X : N.Accesses) {
+            if (isa<StoreInst>(X->I)) {
+              Stored = true;
+              if (!llvm::any_of(O.Escapes, [&](const Escape *E) {
+                    Instruction *EI = EscapeUser(E);
+                    return EI && DT.dominates(X->I, EI);
+                  }))
+                return false;
+            } else if (isa<LoadInst>(X->I)) {
+              Loaded = true;
+              if (!llvm::any_of(O.Escapes, [&](const Escape *E) {
+                    Instruction *EI = EscapeUser(E);
+                    return EI && DT.dominates(EI, X->I);
+                  }))
+                return false;
+            } else {
+              return false;
+            }
+          }
+          return Stored && Loaded;
+        };
+        uint64_t Reach = O.Limit;
+        using namespace PatternMatch;
+        // A `&dyn Trait` hands a callee the object's address and its
+        // vtable, whose second word is the object's size (std's panic
+        // payload: 32 bytes, its `inner` pointer written past the 24 its
+        // string field covers). The object is that many bytes. During
+        // cleanup the registers are still allocas: a value stored to one
+        // reaches its later loads, in other blocks too when every path
+        // back to a store finds the same value (-O0's frame pointer: `lea
+        // rbp, [rsp + 0x88]` on entry, `mov rcx, rbp` for a 0x28-byte
+        // `memcpy` blocks later; cut at the next field read, the copy
+        // overran its slot and `push_str` got a garbage length). Calls
+        // clobber with explicit undef stores, so those paths disagree.
+        // A frame slot is followed the same way: -O0 spills a reference
+        // local (`let src = &mut x`) and reloads it for the copy (backupD's
+        // hyper `Callback::drop` copied 264 bytes out of a 256-byte slot,
+        // its last field in a slot of its own). A frame slot outlives the
+        // calls in between; a store through a computed address could
+        // change it unseen, a stale value only merges more.
+        auto storedBefore = [&](LoadInst *L) -> Value * {
+          if (auto It = StoredCache.find(L); It != StoredCache.end())
+            return It->second;
+          Value *Result = nullptr;
+          auto Done = make_scope_exit([&] { StoredCache[L] = Result; });
+          Value *Reg = L->getPointerOperand();
+          auto LOff = SlotOff.find(L);
+          const bool InFrame = LOff != SlotOff.end();
+          if (!InFrame && !isa<AllocaInst>(Reg))
+            return nullptr;
+          auto writes = [&](const StoreInst *S) {
+            if (!InFrame)
+              return S->getPointerOperand() == Reg;
+            auto It = SlotOff.find(S);
+            return It != SlotOff.end() && It->second == LOff->second;
+          };
+          auto lastStore = [&](Instruction *From) -> Value * {
+            for (Instruction *P = From; P; P = P->getPrevNode())
+              if (auto *S = dyn_cast<StoreInst>(P); S && writes(S))
+                return S->getValueOperand();
+            return nullptr;
+          };
+          if (Value *V = lastStore(L->getPrevNode()))
+            return Result = V;
+          Value *Found = nullptr;
+          SmallVector<BasicBlock *, 16> Work(predecessors(L->getParent()));
+          SmallPtrSet<BasicBlock *, 32> Visited;
+          if (Work.empty())
+            return nullptr;
+          while (!Work.empty()) {
+            BasicBlock *B = Work.pop_back_val();
+            if (!Visited.insert(B).second)
+              continue;
+            if (Visited.size() > 1024)
+              return nullptr;
+            if (Value *V = lastStore(&B->back())) {
+              if (Found && Found != V)
+                return nullptr;
+              Found = V;
+              continue;
+            }
+            if (pred_empty(B))
+              return nullptr;
+            Work.append(pred_begin(B), pred_end(B));
+          }
+          return Result = Found;
+        };
+        // The loads that may read what S stored: a register's, or a frame
+        // slot's.
+        auto reloads = [&](StoreInst *S) {
+          SmallVector<LoadInst *, 4> Out;
+          if (auto It = SlotOff.find(S); It != SlotOff.end()) {
+            if (auto L = SlotLoads.find(It->second); L != SlotLoads.end())
+              Out.append(L->second.begin(), L->second.end());
+          } else if (auto *Reg = dyn_cast<AllocaInst>(S->getPointerOperand())) {
+            for (User *RU : Reg->users())
+              if (auto *L = dyn_cast<LoadInst>(RU))
+                Out.push_back(L);
+          }
+          return Out;
+        };
+        // The value V carries: through casts, register and frame-slot round
+        // trips, and the lifter's `rep` count (`select i1 true, (mul rcx,
+        // 1), 1`: aws-lc's `rep stosb` zeroed a 64-byte key into a
+        // 32-byte slot).
+        auto resolve = [&](Value *V) {
+          for (unsigned Depth = 0; Depth < 8; ++Depth) {
+            Value *X;
+            if (auto *C = dyn_cast<CastInst>(V)) {
+              V = C->getOperand(0);
+            } else if (auto *L = dyn_cast<LoadInst>(V)) {
+              Value *S = storedBefore(L);
+              if (!S)
+                break;
+              V = S;
+            } else if (auto *Sel = dyn_cast<SelectInst>(V);
+                       Sel && isa<ConstantInt>(Sel->getCondition())) {
+              V = cast<ConstantInt>(Sel->getCondition())->isOne() ? Sel->getTrueValue()
+                                                                  : Sel->getFalseValue();
+            } else if (match(V, m_Mul(m_Value(X), m_One()))) {
+              V = X;
+            } else {
+              break;
+            }
+          }
+          return V;
+        };
+        // N's word at N.Begin is the second half of the value whose first
+        // half O stores 8 bytes before it, and the address handed out is
+        // that value's own (a C++ -O0 frame spills two parameters next to
+        // each other inside a larger local whose address escapes).
+        auto PairTail = [&](const FrameObject &N) {
+          auto Half = [&](const FrameObject &In, uint64_t At) {
+            SmallVector<Value *, 2> Out;
+            for (const Access *X : In.Accesses)
+              if (auto *S = dyn_cast<StoreInst>(X->I);
+                  S && uint64_t(X->Offset) == At && X->Size == 8)
+                Out.push_back(resolve(S->getValueOperand()));
+            return Out;
+          };
+          if (N.Begin < O.Begin + 8 ||
+              llvm::none_of(O.Escapes, [&](const Escape *X) {
+                return uint64_t(X->Offset) == N.Begin - 8;
+              }))
+            return false;
+          for (Value *Lo : Half(O, N.Begin - 8))
+            for (Value *Hi : Half(N, N.Begin)) {
+              auto *ALo = dyn_cast<Argument>(Lo), *AHi = dyn_cast<Argument>(Hi);
+              if (ALo && AHi && AHi->getArgNo() == ALo->getArgNo() + 1)
+                return true;
+              auto *ELo = dyn_cast<ExtractValueInst>(Lo);
+              auto *EHi = dyn_cast<ExtractValueInst>(Hi);
+              if (ELo && EHi && ELo->getAggregateOperand() == EHi->getAggregateOperand() &&
+                  ELo->getIndices() == ArrayRef<unsigned>{0} &&
+                  EHi->getIndices() == ArrayRef<unsigned>{1})
+                return true;
+            }
+          return false;
+        };
+        // The bytes a call covers through argument V: a `&dyn Trait`'s
+        // vtable size, a fixed-size copy or fill, or a size the lifter
+        // recorded for a callee (see below). Zero when none.
+        auto CallCovers = [&](CallBase *CB, Value *V) -> uint64_t {
+          uint64_t Covers = 0;
+          for (unsigned K = 0; K + 1 < CB->arg_size(); ++K)
+            if (CB->getArgOperand(K) == V)
+              if (std::optional<uint64_t> Size =
+                      vtableObjectSize(resolve(CB->getArgOperand(K + 1))))
+                Covers = std::max(Covers, *Size);
+          // A fixed-size copy or fill through the address covers that
+          // many bytes (an -O0 `SplitResult` moved whole by `memcpy(dst,
+          // src, 0x58)`: cut at the next field read, the copy overran
+          // its 8-byte slot and `ascend` got a null node).
+          if (StringRef R = memRoutine(*CB); !R.empty() && CB->arg_size() >= 3 &&
+              (CB->getArgOperand(0) == V ||
+               (R != "memset" && CB->getArgOperand(1) == V))) {
+            Value *Len = resolve(CB->getArgOperand(2));
+            if (auto *CE = dyn_cast<ConstantExpr>(Len); CE && CE->isCast())
+              Len = CE->getOperand(0);
+            if (auto *C = dyn_cast<ConstantInt>(Len); C && C->getZExtValue() <= FrameSize)
+              Covers = std::max(Covers, C->getZExtValue());
+          }
+          // A callee that copies or fills a fixed size through its
+          // pointer argument on entry (-O0 `Arc::new(inner)` moving a
+          // 0x100-byte `Inner`: cut at the next field store, the
+          // copy left `thread_cap` behind and tokio spawned no
+          // worker). Its body may be in another clean shard: the
+          // lifter recorded the sizes on the function.
+          if (const Function *Callee = CB->getCalledFunction()) {
+            StringRef Copies =
+                Callee->getFnAttribute("revenant.arg-copies").getValueAsString();
+            while (!Copies.empty()) {
+              auto [Item, Rest] = Copies.split(',');
+              Copies = Rest;
+              auto [ArgText, BytesText] = Item.split(':');
+              unsigned K;
+              uint64_t Bytes;
+              if (!ArgText.getAsInteger(10, K) && !BytesText.getAsInteger(10, Bytes) &&
+                  K < CB->arg_size() && CB->getArgOperand(K) == V && Bytes <= FrameSize)
+                Covers = std::max(Covers, Bytes);
+            }
+          }
+          return Covers;
+        };
+        // An address turned into an integer (`mov rax, rsp; mov [rax +
+        // 0x28], r11`) reaches the offsets its constant arithmetic computes:
+        // the objects up to the farthest such access belong to this one, or
+        // those accesses land outside it. A call covering bytes through
+        // such an integer counts only along register round trips that
+        // provably hold it (`rcx` reaches every call): -O0 filling an array
+        // of two 40-byte elements, `memcpy(arr, a, 40)` then `memcpy(arr +
+        // 40, b, 40)`, cut after the first, wrote the second past its slot.
+        // With `OnlyExact`, only values that provably hold the address
+        // count (see the absorbed escapes below). The walk starts at P2I,
+        // the address as an integer, Off bytes into the frame.
+        auto IntegerWalk = [&](PtrToIntInst *P2I, int64_t Start, bool OnlyExact) {
+          struct Step {
+            Value *V;
+            int64_t Off;
+            bool Exact;
+            // Came back from a frame slot.
+            bool Spilled;
+          };
+          SmallVector<Step, 8> Work{{P2I, Start, true, false}};
+          // Visited values, and whether a visit held the address exactly:
+          // a register's every load is reached inexactly through each
+          // store to it, and one of them visited first must not hide the
+          // exact path (`lea rdx, [rsp + k]; add rdx, 4` before a copy).
+          DenseMap<Value *, bool> Seen;
+          while (!Work.empty()) {
+            auto [V, Off, Exact, Spilled] = Work.pop_back_val();
+            if (OnlyExact && !Exact)
+              continue;
+            auto [It, New] = Seen.try_emplace(V, Exact);
+            if (!New && (It->second || !Exact))
+              continue;
+            It->second |= Exact;
+            for (User *U : V->users()) {
+              const APInt *C;
+              if (match(U, m_Add(m_Specific(V), m_APInt(C))) ||
+                  match(U, m_Add(m_APInt(C), m_Specific(V)))) {
+                Work.push_back({U, Off + C->getSExtValue(), Exact, Spilled});
+              } else if (match(U, m_Sub(m_Specific(V), m_APInt(C)))) {
+                Work.push_back({U, Off - C->getSExtValue(), Exact, Spilled});
+              } else if (auto *St = dyn_cast<StoreInst>(U);
+                         St && St->getValueOperand() == V) {
+                // Through a register slot (`store %rsp, %rax` then loads of
+                // %rax): registers are still allocas when this runs. A frame
+                // slot is followed only for the address itself, to the loads
+                // that read this store, and from there on registers only to
+                // the loads that read it too: an inexact value (any load of
+                // `rcx`) spilled there carries other locals' addresses
+                // (minecalc -O0's poll loop merged its argument spill into
+                // the `Poll` it reads back), and so does every later load of
+                // the register a reload passes through (`str::EncodeUtf16`'s
+                // `buf` took the locals the slice was copied into).
+                const bool ToFrame = SlotOff.count(St);
+                if (ToFrame && !Exact)
+                  continue;
+                for (LoadInst *L : reloads(St)) {
+                  const bool Holds = storedBefore(L) == V;
+                  if (Holds || (!ToFrame && !Spilled))
+                    Work.push_back({L, Off, Exact && Holds, Spilled || ToFrame});
+                }
+              } else if (auto *I2P = dyn_cast<IntToPtrInst>(U)) {
+                for (User *M : I2P->users()) {
+                  Type *Ty = nullptr;
+                  if (auto *L = dyn_cast<LoadInst>(M))
+                    Ty = L->getType();
+                  else if (auto *S = dyn_cast<StoreInst>(M);
+                           S && S->getPointerOperand() == I2P)
+                    Ty = S->getValueOperand()->getType();
+                  else if (auto *CB = dyn_cast<CallBase>(M); CB && Exact && Off >= 0)
+                    Reach = std::max<uint64_t>(Reach, Off + CallCovers(CB, I2P));
+                  if (Ty && Off >= 0)
+                    Reach = std::max<uint64_t>(
+                        Reach, Off + DL.getTypeStoreSize(Ty).getFixedValue());
+                }
+              } else if (auto *CB = dyn_cast<CallBase>(U); CB && Exact && Off >= 0) {
+                Reach = std::max<uint64_t>(Reach, Off + CallCovers(CB, V));
+              }
+            }
+          }
+        };
+        auto IntegerReach = [&](const Escape *X, bool OnlyExact) {
+          if (auto *P2I = dyn_cast<PtrToIntInst>(X->U->getUser()))
+            IntegerWalk(P2I, X->Offset, OnlyExact);
+        };
+        // The values carrying the address, and how far into the frame each
+        // points: casts and round trips through registers and frame slots.
+        // A reloaded reference (rustc -O3 keeps one to a local in a frame
+        // slot) walks on exactly through constant offsets, as a pointer or
+        // as an integer, and the copies and accesses through it count:
+        // zeno's `render_into` read its 16 KiB coverage buffer 80 bytes
+        // into the object the reference points at, past the 32 it was cut
+        // to.
+        auto CopyReach = [&](const Escape *X) {
+          struct Carrier {
+            Value *V;
+            int64_t Off;
+            // A reloaded reference, or what it computes.
+            bool Reloaded;
+          };
+          SmallVector<Carrier, 8> Carriers{{X->U->get(), X->Offset, false}};
+          SmallPtrSet<Value *, 8> SeenCarrier;
+          for (unsigned N = 0; N < Carriers.size() && N < 32; ++N) {
+            auto [V, Off, Reloaded] = Carriers[N];
+            if (!SeenCarrier.insert(V).second)
+              continue;
+            for (User *U : V->users()) {
+              if (auto *P2I = dyn_cast<PtrToIntInst>(U); P2I && Reloaded) {
+                IntegerWalk(P2I, Off, /*OnlyExact=*/true);
+              } else if (isa<CastInst>(U)) {
+                Carriers.push_back({U, Off, Reloaded});
+              } else if (auto *G = dyn_cast<GetElementPtrInst>(U); G && Reloaded) {
+                APInt C(DL.getIndexTypeSizeInBits(G->getType()), 0);
+                if (G->getPointerOperand() == V && G->accumulateConstantOffset(DL, C))
+                  Carriers.push_back({G, Off + C.getSExtValue(), true});
+              } else if (auto *S = dyn_cast<StoreInst>(U); S && S->getValueOperand() == V) {
+                for (LoadInst *L : reloads(S))
+                  if (storedBefore(L) == V)
+                    Carriers.push_back({L, Off, true});
+              } else if (auto *CB = dyn_cast<CallBase>(U); CB && Off >= 0) {
+                Reach = std::max<uint64_t>(Reach, Off + CallCovers(CB, V));
+              } else if (Reloaded && Off >= 0) {
+                Type *Ty = nullptr;
+                if (auto *L = dyn_cast<LoadInst>(U))
+                  Ty = L->getType();
+                else if (auto *St = dyn_cast<StoreInst>(U); St && St->getPointerOperand() == V)
+                  Ty = St->getValueOperand()->getType();
+                if (Ty)
+                  Reach = std::max<uint64_t>(Reach,
+                                             Off + DL.getTypeStoreSize(Ty).getFixedValue());
+              }
+            }
+          }
+        };
+        // A field is a whole slot: an object known only by its escaped
+        // address ([0x90, 0x91), a visitor handed to a callee) still owns
+        // the rest of its 8 bytes, so the store to the field after it
+        // (`[rsp + 0x98]`) directly follows it. A copy through an escape of
+        // an object this one takes counts too (backupD -O0's pipeline
+        // future, escaped 8 bytes into an object reached through an
+        // integer: cut at the fields stored behind it, `Handle::spawn`'s
+        // 0x4a8-byte copy lost its `Arc<Shared>` and the task cloned null).
+        // Their integer reach counts only where it provably holds the
+        // address: in general it follows every later load of the register
+        // the address went through, other locals' addresses too, and
+        // chained, it merged neighbouring locals (`advance_by`). The exact
+        // part covers the next element of an array the function fills
+        // (`lea rcx, [rsp + k]; add rcx, 0x90` before a copy: femtovg's
+        // three 144-byte paints, the third copied past its slot).
+        const size_t Own = O.Escapes.size();
+        size_t Reached = 0;
+        do {
+          for (; Reached < O.Escapes.size(); ++Reached) {
+            IntegerReach(O.Escapes[Reached], /*OnlyExact=*/Reached >= Own);
+            CopyReach(O.Escapes[Reached]);
+          }
+          while (I + 1 < Objects.size() &&
+                 (Objects[I + 1].Begin < Reach ||
+                  (Objects[I + 1].Begin <= alignTo(O.Limit, 8) &&
+                   (WriteOnly(Objects[I + 1]) ||
+                    (FilledThenReadBack(Objects[I + 1]) &&
+                     PairTail(Objects[I + 1])))))) {
+            FrameObject &N = Objects[++I];
+            O.Limit = std::max(O.Limit, N.Limit);
+            O.Accesses.append(N.Accesses.begin(), N.Accesses.end());
+            O.Escapes.append(N.Escapes.begin(), N.Escapes.end());
+          }
+        } while (Reached < O.Escapes.size());
+        O.Limit = std::max(O.Limit, Reach);
         O.Limit = std::max(O.Limit, I + 1 < Objects.size()
                                         ? Objects[I + 1].Begin
                                         : FrameSize);
@@ -350,18 +888,36 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
     if (!Ty)
       Ty = ArrayType::get(Entry.getInt8Ty(), O.Limit - O.Begin);
     auto *Slot = Entry.CreateAlloca(Ty, nullptr, "stack_" + Twine(O.Begin));
-    Slot->setAlignment(Frame.getAlign());
+    Slot->setAlignment(commonAlignment(Frame.getAlign(), O.Begin));
     provenance(Slot, Frame);
     if (Scalar && ScalarSlots)
       ScalarSlots->push_back(Slot);
+    // One function can hold several frames (a funclet's next to its
+    // parent's, a frame per inlined call): the frame alloca's name and
+    // address tell them apart.
+    LLVMContext &C = Slot->getContext();
+    std::string Owner =
+        (Frame.getFunction()->getName() + "/" + Frame.getName()).str();
+    if (std::optional<uint64_t> VA = ir::getInstructionVA(Frame))
+      Owner += "@" + utohexstr(*VA);
     if (AllSlots) {
       AllSlots->push_back(Slot);
-      // Where the slot sat in the frame, for `revenant-o0-slots` (see
+      // Where the slot sat in which frame, for `revenant-o0-slots` (see
       // mergeCopiedSlots), which drops the mark.
       Slot->setMetadata(FrameOffsetMD,
-                        MDNode::get(Slot->getContext(),
-                                    ConstantAsMetadata::get(Entry.getInt64(O.Begin))));
+                        MDNode::get(C, {ConstantAsMetadata::get(Entry.getInt64(O.Begin)),
+                                        MDString::get(C, Owner)}));
     }
+    // An escape-split frame's object extents are inferred: mark each slot
+    // with its frame, offset and the frame's size so the source stage can
+    // rejoin the whole frame (`revenant.frame.slot` = !{frame owner,
+    // offset, frame size}); later passes may drop the slots at its end.
+    if (!E.empty())
+      Slot->setMetadata(
+          FrameSlotMD,
+          MDNode::get(C, {MDString::get(C, Owner),
+                          ConstantAsMetadata::get(Entry.getInt64(O.Begin)),
+                          ConstantAsMetadata::get(Entry.getInt64(FrameSize))}));
     for (const Access *X : O.Accesses) {
       IRBuilder<> B(X->I);
       Value *P = Slot;
@@ -409,6 +965,15 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
   if (Frame.use_empty())
     Frame.eraseFromParent();
   return true;
+}
+/// `ptrtoint @g` (or its `ptrtoaddr` form), seen through the `mul x, 1` the
+/// lift spells a scale-1 index with; null for anything else.
+Value *symbolOperand(Value *X) {
+  if (auto *M = dyn_cast<BinaryOperator>(X);
+      M && M->getOpcode() == Instruction::Mul)
+    if (auto *One = dyn_cast<ConstantInt>(M->getOperand(1)); One && One->isOne())
+      X = M->getOperand(0);
+  return isa<PtrToIntOperator, PtrToAddrOperator>(X) ? X : nullptr;
 }
 // Integral pointers have the same modular address arithmetic as machine
 // registers. Never add inbounds/no-wrap: machine arithmetic can wrap.
@@ -482,24 +1047,125 @@ Value *pointerFor(Value *V, Type *PT, IRBuilder<> &B, const DataLayout &DL,
     return P;
   }
   auto *Op = dyn_cast<BinaryOperator>(V);
-  if (!Op || (Op->getOpcode() != Instruction::Add &&
-              Op->getOpcode() != Instruction::Sub) ||
-      Op->hasNoUnsignedWrap() || Op->hasNoSignedWrap())
+  if (!Op)
     return nullptr;
-  Value *Base = pointerFor(Op->getOperand(0), PT, B, DL, PointerPhis, Depth + 1);
+  // `or disjoint` is an add without carries: InstCombine turns `add` into
+  // it once a 16-byte-aligned frame slot's low bits are known zero.
+  const bool IsAdd =
+      Op->getOpcode() == Instruction::Add ||
+      (Op->getOpcode() == Instruction::Or && cast<PossiblyDisjointInst>(Op)->isDisjoint());
+  if ((!IsAdd && Op->getOpcode() != Instruction::Sub) ||
+      (isa<OverflowingBinaryOperator>(Op) &&
+       (Op->hasNoUnsignedWrap() || Op->hasNoSignedWrap())))
+    return nullptr;
+  // `index + ptrtoint @g` addresses into @g: the symbol is the base even
+  // when the index is a register that a loop also steps (a pointer phi
+  // built for the index would start from whatever the index started at,
+  // often 0, and hand the store a null-based address).
+  Value *Base = nullptr;
   Value *Offset = Op->getOperand(1);
-  if (!Base && Op->getOpcode() == Instruction::Add) {
+  if (IsAdd && symbolOperand(Op->getOperand(1)) &&
+      !symbolOperand(Op->getOperand(0))) {
+    Base = pointerFor(symbolOperand(Op->getOperand(1)), PT, B, DL, PointerPhis,
+                      Depth + 1);
+    Offset = Op->getOperand(0);
+  }
+  // A register that starts at zero and steps (`xor r8d, r8d` ... `add r8,
+  // 0x20`, an offset induction) is no base: `add r8, r15` addresses r15's
+  // object. A pointer phi built for r8 would start at null, and the
+  // optimizer proves every access through `gep null, ...` undefined and
+  // deletes the loop (yaml's vector reallocation).
+  auto zeroish = [](Value *X) {
+    auto strip = [](Value *V) {
+      while (auto *C = dyn_cast<CastInst>(V))
+        V = C->getOperand(0);
+      return V;
+    };
+    for (int K = 0; K < 4; ++K) {
+      if (auto *C = dyn_cast<ConstantInt>(X))
+        return C->isZero();
+      auto *I = dyn_cast<Instruction>(X);
+      if (!I)
+        return false;
+      // `xor r8d, r8d` lifts as `xor (trunc r8), (trunc r8)`, one trunc
+      // per operand read.
+      if (I->getOpcode() == Instruction::Xor &&
+          strip(I->getOperand(0)) == strip(I->getOperand(1)))
+        return true;
+      if (!isa<ZExtInst, TruncInst, SExtInst>(I))
+        return false;
+      X = I->getOperand(0);
+    }
+    return false;
+  };
+  auto offsetPhi = [&](Value *X) {
+    auto *Phi = dyn_cast<PHINode>(X);
+    return Phi && llvm::any_of(Phi->incoming_values(),
+                               [&](Value *In) { return zeroish(In); });
+  };
+  if (!Base && IsAdd &&
+      offsetPhi(Op->getOperand(0)) && !offsetPhi(Op->getOperand(1))) {
+    Base = pointerFor(Op->getOperand(1), PT, B, DL, PointerPhis, Depth + 1);
+    Offset = Op->getOperand(0);
+    if (!Base && Op->getOpcode() == Instruction::Add && !isa<Constant>(Op->getOperand(1))) {
+      Base = B.CreateIntToPtr(Op->getOperand(1), PT, "base.ptr");
+      provenance(Base, *Op);
+    }
+  }
+  if (!Base) {
+    Base = pointerFor(Op->getOperand(0), PT, B, DL, PointerPhis, Depth + 1);
+    Offset = Op->getOperand(1);
+  }
+  if (!Base && IsAdd) {
     Base = pointerFor(Op->getOperand(1), PT, B, DL, PointerPhis, Depth + 1);
     Offset = Op->getOperand(0);
   }
+  // Before mem2reg both operands of `[rax + r8]` are register-slot loads:
+  // nothing tells the pointer from the counter yet. Choosing rax there
+  // would let the pointer phi built after promotion start at rax's 0 (a
+  // null base), and the optimizer deletes every access through it
+  // (ring's `table_select`). The runs after promotion see the phis.
+  // A load of a general-purpose register slot (`%rax` ... `%r15`, as the
+  // lift names them). Frame slots of unoptimized code are allocas too, but
+  // mem2reg never promotes them, so their loads say nothing about later.
+  auto unpromoted = [](Value *X) {
+    // The lift spells a scale-1 index as `mul x, 1`.
+    if (auto *M = dyn_cast<BinaryOperator>(X);
+        M && M->getOpcode() == Instruction::Mul)
+      if (auto *One = dyn_cast<ConstantInt>(M->getOperand(1)); One && One->isOne())
+        X = M->getOperand(0);
+    auto *L = dyn_cast<LoadInst>(X);
+    auto *A = L ? dyn_cast<AllocaInst>(L->getPointerOperand()) : nullptr;
+    if (!A)
+      return false;
+    static constexpr StringLiteral Gprs[] = {
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8",
+        "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+    return llvm::is_contained(Gprs, A->getName());
+  };
+  if (!Base && IsAdd &&
+      unpromoted(Op->getOperand(0)) && unpromoted(Op->getOperand(1)))
+    return nullptr;
   if (!Base) {
     // A constant first operand is not pointer-derivable either; converting
     // it here would only restate the value as an inttoptr ConstantExpr.
-    if (isa<Constant>(Op->getOperand(0)))
+    // An `or` with no pointer side is the integer it says: a tag set in
+    // the low bits (`io::Error`'s `ptr << 2 | 1`), not an offset.
+    if (isa<Constant>(Op->getOperand(0)) || Op->getOpcode() == Instruction::Or)
       return nullptr;
-    Base = B.CreateIntToPtr(Op->getOperand(0), PT, "base.ptr");
+    // A first operand that computes to a constant (`imul rax, rax, 0` of
+    // an -O0 array index) is no base either: `gep null, x` makes the
+    // access undefined and the optimizer deleted SQLite's `walIndexHdr`
+    // after its first call. The other operand addresses the object.
+    unsigned K = 0;
+    if (IsAdd &&
+        computeKnownBits(Op->getOperand(0), DL).isConstant() &&
+        !isa<Constant>(Op->getOperand(1)) &&
+        !computeKnownBits(Op->getOperand(1), DL).isConstant())
+      K = 1;
+    Base = B.CreateIntToPtr(Op->getOperand(K), PT, "base.ptr");
     provenance(Base, *Op);
-    Offset = Op->getOperand(1);
+    Offset = Op->getOperand(1 - K);
   }
   if (Op->getOpcode() == Instruction::Sub) {
     Offset = B.CreateNeg(Offset);
@@ -936,8 +1602,11 @@ bool spillsArguments(Function &F) {
     auto It = Position.find(*VA);
     return It != Position.end() && It->second <= PrologueLimit;
   };
-  // Whether argument A is spilled as an unoptimized prologue does it.
-  auto Spilled = [&](Argument &A) -> bool {
+  // Whether argument A is spilled as an unoptimized prologue does it. An
+  // argument whose register the entry block never reads before replacing
+  // it (`main`'s unused argv and envp) carries no evidence either way.
+  enum class Spill { Yes, Unread, No };
+  auto SpillOf = [&](Argument &A) -> Spill {
     // The register the argument arrives in: `store %A, ptr %reg`, the
     // argument possibly extended or bit-cast to the register's width.
     AllocaInst *Reg = nullptr;
@@ -958,9 +1627,9 @@ bool spillsArguments(Function &F) {
           InFrame = true; // a stack parameter the lifter placed in the frame
       }
     if (InFrame)
-      return true;
+      return Spill::Yes;
     if (!Reg)
-      return false;
+      return Spill::Unread;
     // Its first read in the entry block must be stored to the frame.
     LoadInst *First = nullptr;
     for (Instruction &I : Entry) {
@@ -971,10 +1640,10 @@ bool spillsArguments(Function &F) {
         }
       if (auto *S = dyn_cast<StoreInst>(&I))
         if (S->getPointerOperand() == Reg && !llvm::is_contained(Vals, S->getValueOperand()))
-          return false;
+          return Spill::Unread;
     }
     if (!First)
-      return false;
+      return Spill::Unread;
     // An unoptimized body never computes from the argument register again:
     // every use reloads the slot. Optimized code keeps computing from it (a
     // second load, or the lifter's cached value feeding something besides
@@ -993,9 +1662,27 @@ bool spillsArguments(Function &F) {
       auto *S = dyn_cast<StoreInst>(Or->user_back());
       return S && S->getPointerOperand() == Reg;
     };
-    for (Instruction *I = First->getNextNode(); I; I = I->getNextNode()) {
-      if (auto *L = dyn_cast<LoadInst>(I); L && L->getPointerOperand() == Reg && !MergesOnly(L))
+    // `xor edx, edx` reads the register twice to zero it: no use either.
+    auto ZeroIdiom = [&](LoadInst *L) {
+      auto RootLoad = [&](Value *V) -> Value * {
+        while (auto *C = dyn_cast<CastInst>(V))
+          V = C->getOperand(0);
+        auto *R = dyn_cast<LoadInst>(V);
+        return R && R->getPointerOperand() == Reg ? R : nullptr;
+      };
+      Value *V = L;
+      while (V->hasOneUse() && isa<CastInst>(V->user_back()))
+        V = V->user_back();
+      if (!V->hasOneUse())
         return false;
+      auto *X = dyn_cast<BinaryOperator>(V->user_back());
+      return X && X->getOpcode() == Instruction::Xor && RootLoad(X->getOperand(0)) &&
+             RootLoad(X->getOperand(1));
+    };
+    for (Instruction *I = First->getNextNode(); I; I = I->getNextNode()) {
+      if (auto *L = dyn_cast<LoadInst>(I);
+          L && L->getPointerOperand() == Reg && !MergesOnly(L) && !ZeroIdiom(L))
+        return Spill::No;
       if (auto *S = dyn_cast<StoreInst>(I); S && S->getPointerOperand() == Reg)
         break;
     }
@@ -1008,7 +1695,7 @@ bool spillsArguments(Function &F) {
           else if (auto *S = dyn_cast<StoreInst>(U);
                    !S || S->getValueOperand() != Cast[K] ||
                    !isFrame(frameBase(S->getPointerOperand())))
-            return false;
+            return Spill::No;
         }
     }
     SmallVector<Value *, 4> Work{First};
@@ -1024,9 +1711,21 @@ bool spillsArguments(Function &F) {
         }
       }
     }
-    return Stored;
+    return Stored ? Spill::Yes : Spill::No;
   };
-  return llvm::all_of(F.args(), Spilled);
+  bool Any = false;
+  for (Argument &A : F.args()) {
+    switch (SpillOf(A)) {
+    case Spill::No:
+      return false;
+    case Spill::Yes:
+      Any = true;
+      break;
+    case Spill::Unread:
+      break;
+    }
+  }
+  return Any;
 }
 // The call that pins an unoptimized slot through cleanup.
 constexpr char KeepSlotName[] = "revenant.o0.keep";
@@ -1258,8 +1957,20 @@ bool splitSlot(AllocaInst &Slot, const DataLayout &DL) {
     if (!Ty)
       Ty = ArrayType::get(Entry.getInt8Ty(), G.End - G.Begin);
     AllocaInst *Part = Entry.CreateAlloca(Ty, nullptr, Slot.getName());
-    Part->setAlignment(Slot.getAlign());
+    Part->setAlignment(commonAlignment(Slot.getAlign(), G.Begin));
     provenance(Part, Slot);
+    // Each part keeps its place in the frame for the source stage's rejoin
+    // (see mergeEscapedFrameSlots).
+    if (MDNode *Mark = Slot.getMetadata(FrameSlotMD);
+        Mark && Mark->getNumOperands() == 3)
+      if (auto *Off = mdconst::dyn_extract<ConstantInt>(Mark->getOperand(1)))
+        Part->setMetadata(
+            FrameSlotMD,
+            MDNode::get(Part->getContext(),
+                        {Mark->getOperand(0),
+                         ConstantAsMetadata::get(ConstantInt::get(
+                             Off->getType(), Off->getZExtValue() + G.Begin)),
+                         Mark->getOperand(2)}));
     for (const Acc *A : G.Members) {
       IRBuilder<> B(A->I);
       Value *P = Part;
@@ -1281,77 +1992,88 @@ void mergeCopiedSlots(Function &F, const DataLayout &DL) {
     AllocaInst *A;
     uint64_t Off, Size;
   };
-  SmallVector<Marked, 16> Slots;
+  // By frame: the slots of two frames sit at the same offsets (opendevin's
+  // parser holds a dozen), and a run must only join pieces of its own.
+  MapVector<MDString *, SmallVector<Marked, 16>> Frames;
   for (Instruction &I : F.getEntryBlock())
     if (auto *A = dyn_cast<AllocaInst>(&I))
       if (MDNode *MD = A->getMetadata(FrameOffsetMD)) {
         A->setMetadata(FrameOffsetMD, nullptr);
         auto *C = mdconst::dyn_extract<ConstantInt>(MD->getOperand(0));
+        auto *Owner = dyn_cast<MDString>(MD->getOperand(1));
         std::optional<TypeSize> Size = A->getAllocationSize(DL);
-        if (C && Size && !Size->isScalable())
-          Slots.push_back({A, C->getZExtValue(), Size->getFixedValue()});
+        if (C && Owner && Size && !Size->isScalable())
+          Frames[Owner].push_back({A, C->getZExtValue(), Size->getFixedValue()});
       }
-  if (Slots.size() < 2)
-    return;
-  llvm::sort(Slots, [](const Marked &X, const Marked &Y) { return X.Off < Y.Off; });
-  SmallVector<Placed, 32> P;
-  for (const Marked &S : Slots) {
-    SmallVector<Value *, 8> Work{S.A};
-    while (!Work.empty()) {
-      Value *V = Work.pop_back_val();
-      for (User *U : V->users()) {
-        if (isa<GetElementPtrInst>(U)) {
-          Work.push_back(U);
-          continue;
-        }
-        auto *I = dyn_cast<Instruction>(U);
-        Type *Ty = nullptr;
-        if (auto *L = dyn_cast<LoadInst>(U); L && L->getPointerOperand() == V)
-          Ty = L->getType();
-        else if (auto *St = dyn_cast<StoreInst>(U); St && St->getPointerOperand() == V)
-          Ty = St->getValueOperand()->getType();
-        if (!Ty)
-          continue;
-        auto [Base, Off] = slotOffset(V, DL);
-        if (Base != S.A || Off < 0)
-          continue;
-        P.push_back({I, S.Off + uint64_t(Off), DL.getTypeStoreSize(Ty).getFixedValue()});
-      }
-    }
-  }
-  llvm::stable_sort(P, [](const Placed &X, const Placed &Y) { return X.Off < Y.Off; });
-  for (const auto &Run : copyRuns(P, DL)) {
-    uint64_t Begin = Run.first, End = Run.second;
-    SmallVector<Marked *, 4> In;
-    bool Usable = true;
-    for (Marked &S : Slots)
-      if (S.Off < End && Begin < S.Off + S.Size) {
-        // A slot an earlier merge already took, or one that overlaps the
-        // previous piece: not disjoint pieces of one range.
-        if (!S.A || (!In.empty() && S.Off < In.back()->Off + In.back()->Size))
-          Usable = false;
-        In.push_back(&S);
-        Begin = std::min(Begin, S.Off);
-        End = std::max(End, S.Off + S.Size);
-      }
-    if (!Usable || In.size() < 2)
+  for (auto &[Owner, Slots] : Frames) {
+    if (Slots.size() < 2)
       continue;
-    IRBuilder<> B(In.front()->A);
-    auto *Whole = B.CreateAlloca(ArrayType::get(B.getInt8Ty(), End - Begin));
-    Whole->setAlignment(In.front()->A->getAlign());
-    provenance(Whole, *In.front()->A);
-    for (Marked *S : In) {
-      Value *At = Whole;
-      if (S->Off != Begin) {
-        B.SetInsertPoint(Whole->getNextNode());
-        At = B.CreateGEP(B.getInt8Ty(), Whole, B.getInt64(S->Off - Begin));
+    llvm::sort(Slots, [](const Marked &X, const Marked &Y) { return X.Off < Y.Off; });
+    SmallVector<Placed, 32> P;
+    for (const Marked &S : Slots) {
+      SmallVector<Value *, 8> Work{S.A};
+      while (!Work.empty()) {
+        Value *V = Work.pop_back_val();
+        for (User *U : V->users()) {
+          if (isa<GetElementPtrInst>(U)) {
+            Work.push_back(U);
+            continue;
+          }
+          auto *I = dyn_cast<Instruction>(U);
+          Type *Ty = nullptr;
+          if (auto *L = dyn_cast<LoadInst>(U); L && L->getPointerOperand() == V)
+            Ty = L->getType();
+          else if (auto *St = dyn_cast<StoreInst>(U); St && St->getPointerOperand() == V)
+            Ty = St->getValueOperand()->getType();
+          if (!Ty)
+            continue;
+          auto [Base, Off] = slotOffset(V, DL);
+          if (Base != S.A || Off < 0)
+            continue;
+          P.push_back({I, S.Off + uint64_t(Off), DL.getTypeStoreSize(Ty).getFixedValue()});
+        }
       }
-      S->A->replaceAllUsesWith(At);
-      S->A->eraseFromParent();
-      S->A = nullptr;
     }
-    // The pieces held the name; the merged slot takes it once they are gone.
-    Whole->setName("stack_" + Twine(Begin));
+    llvm::stable_sort(P, [](const Placed &X, const Placed &Y) { return X.Off < Y.Off; });
+    for (const auto &Run : copyRuns(P, DL)) {
+      uint64_t Begin = Run.first, End = Run.second;
+      SmallVector<Marked *, 4> In;
+      bool Usable = true;
+      for (Marked &S : Slots)
+        if (S.A && S.Off < End && Begin < S.Off + S.Size) {
+          // A slot that overlaps the previous piece: not disjoint pieces of
+          // one range.
+          if (!In.empty() && S.Off < In.back()->Off + In.back()->Size)
+            Usable = false;
+          In.push_back(&S);
+          Begin = std::min(Begin, S.Off);
+          End = std::max(End, S.Off + S.Size);
+        }
+      if (!Usable || In.size() < 2)
+        continue;
+      IRBuilder<> B(In.front()->A);
+      auto *Whole = B.CreateAlloca(ArrayType::get(B.getInt8Ty(), End - Begin));
+      Whole->setAlignment(In.front()->A->getAlign());
+      provenance(Whole, *In.front()->A);
+      if (MDNode *Mark = In.front()->A->getMetadata(FrameSlotMD))
+        Whole->setMetadata(FrameSlotMD, Mark);
+      for (Marked *S : In) {
+        Value *At = Whole;
+        if (S->Off != Begin) {
+          B.SetInsertPoint(Whole->getNextNode());
+          At = B.CreateGEP(B.getInt8Ty(), Whole, B.getInt64(S->Off - Begin));
+        }
+        S->A->replaceAllUsesWith(At);
+        S->A->eraseFromParent();
+        S->A = nullptr;
+      }
+      // The merged slot stands in for its pieces: an overlapping run (the
+      // 72-byte value after the 56 bytes of it another move copies) grows
+      // it further.
+      *In.front() = {Whole, Begin, End - Begin};
+      // The pieces held the name; the merged slot takes it once they are gone.
+      Whole->setName("stack_" + Twine(Begin));
+    }
   }
 }
 } // namespace
@@ -1606,6 +2328,31 @@ PreservedAnalyses LiftNormalizePass::run(Function &F,
   for (Instruction &I : make_early_inc_range(instructions(F)))
     if (auto *P = dyn_cast<PHINode>(&I))
       Changed |= narrowPhi(*P);
+  // `gep (inttoptr reg), (ptrtoint @g)`: an earlier run took the register
+  // as the base before the symbol was known (SROA folded it in later).
+  // The symbol is the object; the register is the index.
+  for (Instruction &I : make_early_inc_range(instructions(F))) {
+    auto *G = dyn_cast<GetElementPtrInst>(&I);
+    if (!G || G->getNumIndices() != 1 ||
+        !G->getSourceElementType()->isIntegerTy(8))
+      continue;
+    auto *Base = dyn_cast<IntToPtrInst>(G->getPointerOperand());
+    Value *Symbol = symbolOperand(G->idx_begin()->get());
+    if (!Base || !Symbol || symbolOperand(Base->getOperand(0)))
+      continue;
+    Value *SymbolPtr = cast<Operator>(Symbol)->getOperand(0);
+    Value *Index = Base->getOperand(0);
+    if (SymbolPtr->getType() != G->getType() ||
+        Index->getType() != G->idx_begin()->get()->getType())
+      continue;
+    IRBuilder<> B(G);
+    auto *N = cast<Instruction>(
+        B.CreateGEP(B.getInt8Ty(), SymbolPtr, Index, G->getName()));
+    N->copyMetadata(*G);
+    G->replaceAllUsesWith(N);
+    G->eraseFromParent();
+    Changed = true;
+  }
   for (Instruction &I : make_early_inc_range(instructions(F))) {
     if (auto *P = dyn_cast<IntToPtrInst>(&I)) {
       if (DL.isNonIntegralPointerType(P->getType()))
