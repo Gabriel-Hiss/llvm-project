@@ -107,6 +107,9 @@ def rv_fxenv  : RVOp; // (rv_fxenv "st|ld", $m): FXSAVE/FXRSTOR intrinsic
 def rv_fbcd   : RVOp; // (rv_fbcd "ld|st", $m): FBLD/FBSTP packed BCD
 def rv_rng : RVOp;
 def rv_pclmul : RVOp;
+def rv_sha : RVOp;    // (rv_sha "1rnds4|1nexte|1msg1|1msg2|256rnds2|256msg1|256msg2", a, b, imm)
+def rv_cpuid : RVOp;  // statement: eax..edx = cpuid(eax, ecx)
+def rv_xgetbv : RVOp; // statement: edx:eax = xcr[ecx]
 def rv_fneg    : RVOp;
 def rv_fminnum : RVOp;
 def rv_fmaxnum : RVOp;
@@ -164,6 +167,7 @@ def rv_cmpxchg16b: RVOp; // (rv_cmpxchg16b addr): rdx:rax vs rbx:rcx
 def rv_fence     : RVOp;
 def rv_memmove   : RVOp; // (rv_memmove dst, src, len) i64 args
 def rv_memset    : RVOp; // (rv_memset dst, val_i8, len)
+def rv_memsetw   : RVOp; // (rv_memsetw W, dst, val_iW, count): count W-bit copies
 // misc families
 def rv_xchg  : RVOp;  // (rv_xchg $a, $b): exchange; args may be rv_reg too
 def rv_xadd  : RVOp;  // (rv_xadd $dst, $src): full statement, both writes+flags
@@ -780,32 +784,27 @@ foreach I = [BT16rr, BT32rr, BT64rr,
     let Insn = I;
     dag Body = (rv_bt "bt", $src1, $src2);
   }
-// Memory base with a register offset is a bit string: bitTestOp stores the
-// modified element itself, so these forms are statements. Register bases and
-// memory bases with an imm8 wrap inside the operand and write it back.
-foreach I = [BTS16mr, BTS32mr, BTS64mr] in
+// A memory base is addressed by bitTestOp, which stores the modified element
+// itself (atomically under lock), so these forms are statements. A register
+// offset indexes a bit string across elements; an imm8 wraps inside the
+// operand. Register bases write the result back through rv_set.
+foreach I = [BTS16mr, BTS32mr, BTS64mr, BTS16mi8, BTS32mi8, BTS64mi8] in
   def : RVLift { let Insn = I; dag Body = (rv_bt "bts", $src1, $src2); }
-foreach I = [BTR16mr, BTR32mr, BTR64mr] in
+foreach I = [BTR16mr, BTR32mr, BTR64mr, BTR16mi8, BTR32mi8, BTR64mi8] in
   def : RVLift { let Insn = I; dag Body = (rv_bt "btr", $src1, $src2); }
-foreach I = [BTC16mr, BTC32mr, BTC64mr] in
+foreach I = [BTC16mr, BTC32mr, BTC64mr, BTC16mi8, BTC32mi8, BTC64mi8] in
   def : RVLift { let Insn = I; dag Body = (rv_bt "btc", $src1, $src2); }
-foreach I = [BTS16rr, BTS32rr, BTS64rr,
-             BTS16ri8, BTS32ri8, BTS64ri8,
-             BTS16mi8, BTS32mi8, BTS64mi8] in
+foreach I = [BTS16rr, BTS32rr, BTS64rr, BTS16ri8, BTS32ri8, BTS64ri8] in
   def : RVLift {
     let Insn = I;
     dag Body = (rv_set $src1, (rv_bt "bts", $src1, $src2));
   }
-foreach I = [BTR16rr, BTR32rr, BTR64rr,
-             BTR16ri8, BTR32ri8, BTR64ri8,
-             BTR16mi8, BTR32mi8, BTR64mi8] in
+foreach I = [BTR16rr, BTR32rr, BTR64rr, BTR16ri8, BTR32ri8, BTR64ri8] in
   def : RVLift {
     let Insn = I;
     dag Body = (rv_set $src1, (rv_bt "btr", $src1, $src2));
   }
-foreach I = [BTC16rr, BTC32rr, BTC64rr,
-             BTC16ri8, BTC32ri8, BTC64ri8,
-             BTC16mi8, BTC32mi8, BTC64mi8] in
+foreach I = [BTC16rr, BTC32rr, BTC64rr, BTC16ri8, BTC32ri8, BTC64ri8] in
   def : RVLift {
     let Insn = I;
     dag Body = (rv_set $src1, (rv_bt "btc", $src1, $src2));

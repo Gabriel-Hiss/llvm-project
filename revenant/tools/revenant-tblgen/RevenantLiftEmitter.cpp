@@ -394,8 +394,11 @@ class RevenantLiftEmitter {
                                               : Width;
         // sitofp must read the source at its declared width: GR64/i64mem
         // sources are 64-bit even under rv_sitofpf32 (VCVTSI642SS would
-        // otherwise truncate the operand before converting).
-        if (Name == "rv_sitofpf32" || Name == "rv_sitofpf64")
+        // otherwise truncate the operand before converting). The sign masks
+        // likewise read the whole vector, not the 32-bit destination width.
+        if (Name == "rv_sitofpf32" || Name == "rv_sitofpf64" ||
+            Name == "rv_pmovmskb" || Name == "rv_movmskps" ||
+            Name == "rv_movmskpd")
           if (unsigned B =
                   declaredBits(Inst, D->getArg(0), D->getArgNameStr(0)))
             W = B;
@@ -423,6 +426,21 @@ class RevenantLiftEmitter {
                 Twine((W->getValue() << 8) | EB->getValue()) + ")")
             .str();
       }
+      // (rv_pmovsx|rv_pmovzx width, source ebits, result ebits, source):
+      // extend the low lanes of the source to fill the width.
+      if ((Name == "rv_pmovsx" || Name == "rv_pmovzx") && D->getNumArgs() == 4) {
+        const auto *W = dyn_cast<IntInit>(D->getArg(0));
+        const auto *SB = dyn_cast<IntInit>(D->getArg(1));
+        const auto *DB = dyn_cast<IntInit>(D->getArg(2));
+        if (!W || !SB || !DB)
+          return {};
+        std::string A = expression(D->getArg(3), Inst, 128, D->getArgNameStr(3));
+        if (A.empty())
+          return {};
+        return (Twine("LC.vop(\"") + Name.drop_front(3) + "\", " + A + ", nullptr, " +
+                Twine((W->getValue() << 16) | (SB->getValue() << 8) | DB->getValue()) + ")")
+            .str();
+      }
       if (Name == "rv_maskload" && D->getNumArgs() == 4) {
         const auto *W = dyn_cast<IntInit>(D->getArg(0));
         const auto *EB = dyn_cast<IntInit>(D->getArg(1));
@@ -437,6 +455,22 @@ class RevenantLiftEmitter {
           return {};
         return (Twine("LC.maskLoad(") + Mask + ", " + Addr + ", " +
                 Twine(W->getValue()) + ", " + Twine(EB->getValue()) + ")")
+            .str();
+      }
+      if (Name == "rv_cmps" && D->getNumArgs() == 5) {
+        const auto *Kind = dyn_cast<StringInit>(D->getArg(0));
+        std::string M = expression(D->getArg(1), Inst, 128,
+                                   D->getArgNameStr(1));
+        std::string A = expression(D->getArg(2), Inst, 128,
+                                   D->getArgNameStr(2));
+        std::string B = expression(D->getArg(3), Inst, 128,
+                                   D->getArgNameStr(3));
+        std::string Imm = immediateExpr(D->getArg(4), Inst);
+        if (!Kind || M.empty() || A.empty() || B.empty() || Imm.empty())
+          return {};
+        return (Twine("LC.cmpScalar(") +
+                (Kind->getValue() == "sd" ? "true" : "false") + ", " + M +
+                ", " + A + ", " + B + ", " + Imm + ")")
             .str();
       }
       if (Name == "rv_xroundsd" || Name == "rv_xroundss") {
@@ -533,9 +567,10 @@ class RevenantLiftEmitter {
                       ", " + B + ", " + Twine(Bits->getValue()) + ")")
                          .str();
       }
-      // (rv_phadd ebits, a, b): operand width is the instruction's
-      // (i128 for xmm forms, i256 for the VEX-256 Y variants).
-      if (Name == "rv_phadd" && D->getNumArgs() == 3) {
+      // (rv_phadd ebits, a, b) / (rv_pmulh signed, a, b): operand width is
+      // the instruction's (i128 for xmm forms, i256 for the VEX-256 Y
+      // variants).
+      if ((Name == "rv_phadd" || Name == "rv_pmulh") && D->getNumArgs() == 3) {
         const auto *Bits = dyn_cast<IntInit>(D->getArg(0));
         std::string A =
             expression(D->getArg(1), Inst, Width, D->getArgNameStr(1));
@@ -543,21 +578,44 @@ class RevenantLiftEmitter {
             expression(D->getArg(2), Inst, Width, D->getArgNameStr(2));
         return !Bits || A.empty() || B.empty()
                    ? std::string()
-                   : (Twine("LC.vop(\"phadd\", ") + A + ", " + B + ", " +
+                   : (Twine("LC.vop(\"") + Name.drop_front(3) + "\", " + A +
+                      ", " + B + ", " +
                       Twine(Bits->getValue()) + ")")
                          .str();
       }
-      if (Name == "rv_pinsrw" && D->getNumArgs() == 3) {
+      if ((Name == "rv_pinsrw" || Name == "rv_pinsrb") && D->getNumArgs() == 3) {
+        const bool Byte = Name == "rv_pinsrb";
         std::string A =
             expression(D->getArg(0), Inst, 128, D->getArgNameStr(0));
-        std::string B =
-            expression(D->getArg(1), Inst, 16, D->getArgNameStr(1));
+        std::string B = expression(D->getArg(1), Inst, Byte ? 8 : 16,
+                                   D->getArgNameStr(1));
         std::string Imm = immediateExpr(D->getArg(2), Inst);
         return A.empty() || B.empty() || Imm.empty()
                    ? std::string()
-                   : (Twine("LC.vop(\"pinsrw\", ") + A + ", " + B + ", " +
-                      Imm + ")")
+                   : (Twine("LC.vop(\"") + Name.drop_front(3) + "\", " + A +
+                      ", " + B + ", " + Imm + ")")
                          .str();
+      }
+      if (Name == "rv_sha" && D->getNumArgs() == 4) {
+        // (rv_sha kind, a, b, imm): "1..." kinds go to sha1Op, "256..." to
+        // sha256Op (whose rnds2 reads xmm0 itself).
+        const auto *Kind = dyn_cast<StringInit>(D->getArg(0));
+        std::string A =
+            expression(D->getArg(1), Inst, 128, D->getArgNameStr(1));
+        std::string B =
+            expression(D->getArg(2), Inst, 128, D->getArgNameStr(2));
+        std::string Imm = immediateExpr(D->getArg(3), Inst);
+        if (!Kind || A.empty() || B.empty() || Imm.empty())
+          return {};
+        StringRef K = Kind->getValue();
+        if (K.consume_front("256"))
+          return (Twine("LC.sha256Op(\"") + K + "\", " + A + ", " + B + ")")
+              .str();
+        if (!K.consume_front("1"))
+          return {};
+        return (Twine("LC.sha1Op(\"") + K + "\", " + A + ", " + B + ", " +
+                Imm + ")")
+            .str();
       }
       if (Name == "rv_vshift" && D->getNumArgs() == 4) {
         const auto *Kind = dyn_cast<StringInit>(D->getArg(0));
@@ -678,16 +736,18 @@ class RevenantLiftEmitter {
             expression(D->getArg(2), Inst, 64, D->getArgNameStr(2));
         if (!Kind || !BaseOp || !OffOp || Base.empty() || Off.empty())
           return {};
-        // A register offset into a memory base addresses a bit string
-        // across elements and the helper stores the modified element
-        // itself. An immediate offset wraps inside the loaded operand and
-        // the caller writes the result back.
+        // A memory base is addressed by the helper, which stores the
+        // modified element itself. A register offset indexes a bit string
+        // across elements; an immediate wraps inside the operand.
         bool BitString = isMemOperand(Inst, *BaseOp) &&
-                         !isMemOperand(Inst, *OffOp) &&
-                         isRegisterOperand(Inst, *OffOp);
-        if (BitString)
+                         !isMemOperand(Inst, *OffOp);
+        if (BitString && isRegisterOperand(Inst, *OffOp))
           Off = (Twine("LC.builder().CreateSExt(LC.readOp(MI, ") +
                  Twine(*OffOp) + ", LC.iN(" + Twine(Width) + ")), LC.iN(64))")
+                    .str();
+        else if (BitString)
+          Off = (Twine("LC.builder().CreateAnd(") + Off + ", LC.constI(" +
+                 Twine(Width - 1) + ", 64))")
                     .str();
         return (Twine("LC.bitTestOp(\"") + Kind->getValue() + "\", " + Base +
                 ", " + Off + ", " + (BitString ? "true" : "false") + ", " +
@@ -1369,6 +1429,7 @@ class RevenantLiftEmitter {
     static const VecKind Table[] = {
         {"X86pcmpeq", "cmpeq", 2, false},   {"X86pcmpgt", "cmpgt", 2, false},
         {"X86Blendv", "blendv", 3, false},  {"X86movmsk", "movmsk", 1, false},
+        {"X86Blendi", "blendi", 2, true},
         {"X86Unpckl", "unpckl", 2, false},  {"X86Unpckh", "unpckh", 2, false},
         {"X86PShufd", "pshufd", 1, true},   {"X86VPermilpi", "pshufd", 1, true},
         {"X86PShuflw", "pshuflw", 1, true}, {"X86PShufhw", "pshufhw", 1, true},
@@ -1491,7 +1552,49 @@ class RevenantLiftEmitter {
         C.Failed = true;
         return {};
       }
-      return (Twine("LC.memRead(MI, ") + Twine(*No) + ", " + Ty + ")").str();
+      // An extending load (`sextloadvi32`, `zextloadvi8`) reads narrower
+      // elements than the result and widens each one: the predicates the
+      // PatFrag inlined into the node say how.
+      bool Sign = false, Ext = false;
+      std::string MemElt;
+      for (const TreePredicateCall &P : N.getPredicateCalls()) {
+        const TreePredicateFn &Fn = P.Fn;
+        if (!Fn.isLoad())
+          continue;
+        if (Fn.isSignExtLoad() || Fn.isZeroExtLoad() || Fn.isAnyExtLoad()) {
+          Ext = true;
+          Sign |= Fn.isSignExtLoad();
+        }
+        if (const auto *R = Fn.getScalarMemoryVT())
+          MemElt = R->getName().str();
+        else if (const auto *R = Fn.getMemoryVT()) {
+          StringRef Name = R->getName();
+          size_t I = Name.find('i');
+          if (Name.starts_with("v") && I != StringRef::npos)
+            MemElt = Name.substr(I).str();
+        }
+      }
+      if (!Ext)
+        return (Twine("LC.memRead(MI, ") + Twine(*No) + ", " + Ty + ")").str();
+      unsigned EltBits = 0;
+      if (MemElt.size() < 2 || MemElt[0] != 'i' ||
+          StringRef(MemElt).drop_front().getAsInteger(10, EltBits) ||
+          !VT.isVector()) {
+        C.Failed = true;
+        return {};
+      }
+      std::string MemTy = (Twine("LC.vecTy(LC.iN(") + Twine(EltBits) + "), " +
+                           Twine(VT.getVectorNumElements()) + ")")
+                              .str();
+      std::string IntTy =
+          (Twine("LC.vecTy(LC.iN(") +
+           Twine(VT.getVectorElementType().getSizeInBits()) + "), " +
+           Twine(VT.getVectorNumElements()) + ")")
+              .str();
+      return (Twine("LC.vcast(LC.builder().") +
+              (Sign ? "CreateSExt" : "CreateZExt") + "(LC.memRead(MI, " +
+              Twine(*No) + ", " + MemTy + "), " + IntTy + "), " + Ty + ")")
+          .str();
     }
     if (Op == "bitconvert" && NC == 1) {
       std::string A = Child(0);
@@ -2088,14 +2191,22 @@ class RevenantLiftEmitter {
          << "    LC.flagWrite(X86LiftContext::AF, LC.constI(0, 1));\n";
       return true;
     }
-    if (Name == "rv_ptest" && Body.getNumArgs() == 2) {
+    if (Name == "rv_ptest" &&
+        (Body.getNumArgs() == 2 || Body.getNumArgs() == 3)) {
       std::string A =
           expression(Body.getArg(0), Inst, Width, Body.getArgNameStr(0));
       std::string B =
           expression(Body.getArg(1), Inst, Width, Body.getArgNameStr(1));
       if (A.empty() || B.empty())
         return false;
-      OS << "    LC.ptestOp(" << A << ", " << B << ");\n";
+      int64_t SignBits = 0;
+      if (Body.getNumArgs() == 3) {
+        const auto *EB = dyn_cast<IntInit>(Body.getArg(2));
+        if (!EB)
+          return false;
+        SignBits = EB->getValue();
+      }
+      OS << "    LC.ptestOp(" << A << ", " << B << ", " << SignBits << ");\n";
       return true;
     }
     if (Name == "rv_maskstore" && Body.getNumArgs() == 5) {
@@ -2140,6 +2251,23 @@ class RevenantLiftEmitter {
       if (Dst.empty() || Value.empty() || Len.empty())
         return false;
       OS << "    LC.memSet(" << Dst << ", " << Value << ", " << Len << ");\n";
+      return true;
+    }
+    // (rv_memsetw W, dst, val, count): `count` copies of the W-bit `val`.
+    if (Name == "rv_memsetw" && Body.getNumArgs() == 4) {
+      const auto *W = dyn_cast<IntInit>(Body.getArg(0));
+      if (!W)
+        return false;
+      std::string Dst =
+          expression(Body.getArg(1), Inst, 64, Body.getArgNameStr(1));
+      std::string Value = expression(Body.getArg(2), Inst, W->getValue(),
+                                     Body.getArgNameStr(2));
+      std::string Count =
+          expression(Body.getArg(3), Inst, 64, Body.getArgNameStr(3));
+      if (Dst.empty() || Value.empty() || Count.empty())
+        return false;
+      OS << "    LC.memSetPattern(" << Dst << ", " << Value << ", " << Count
+         << ", " << W->getValue() << ");\n";
       return true;
     }
     if ((Name == "rv_cmpxchg8b" || Name == "rv_cmpxchg16b") &&
@@ -2465,6 +2593,11 @@ class RevenantLiftEmitter {
         return false;
       OS << "    LC.writeOp(MI, " << *Dst << ", LC.rngOp(\""
          << Kind->getValue() << "\", " << Width << "));\n";
+      return true;
+    }
+    if ((Name == "rv_cpuid" || Name == "rv_xgetbv") && Body.getNumArgs() == 0) {
+      OS << "    LC." << (Name == "rv_cpuid" ? "cpuidOp" : "xgetbvOp")
+         << "();\n";
       return true;
     }
     // (rv_int N | (rv_op K) | $op): the imm8 interrupt vector, a literal or

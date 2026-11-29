@@ -111,7 +111,9 @@ def : RVLift {
     (rv_set (rv_reg "RCX"), (rv_select (rv_hasrep), (rv_immw 64, 0), (rv_reg "RCX"))));
 }
 
-// ---- STOS: memset from the accumulator, low byte only ----------------------
+// ---- STOS: fill from the accumulator ----------------------------------------
+// stosb is a memset of AL; the wider forms store the whole accumulator per
+// element (`rep stosd` of 0x12345678 is no byte fill).
 
 def : RVLift {
   let Insn = STOSB;
@@ -126,8 +128,8 @@ def : RVLift {
 def : RVLift {
   let Insn = STOSW;
   dag Body = (rv_seq
-    (rv_memset (rv_reg "RDI"), (rv_trunc 8, (rv_reg "AX")),
-      (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 2)), (rv_immw 64, 2))),
+    (rv_memsetw 16, (rv_reg "RDI"), (rv_reg "AX"),
+      (rv_select (rv_hasrep), (rv_reg "RCX"), (rv_immw 64, 1))),
     (rv_set (rv_reg "RDI"), (rv_select (rv_df),
       (rv_sub (rv_reg "RDI"), (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 2)), (rv_immw 64, 2))),
       (rv_add (rv_reg "RDI"), (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 2)), (rv_immw 64, 2))))),
@@ -136,8 +138,8 @@ def : RVLift {
 def : RVLift {
   let Insn = STOSL;
   dag Body = (rv_seq
-    (rv_memset (rv_reg "RDI"), (rv_trunc 8, (rv_reg "EAX")),
-      (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 4)), (rv_immw 64, 4))),
+    (rv_memsetw 32, (rv_reg "RDI"), (rv_reg "EAX"),
+      (rv_select (rv_hasrep), (rv_reg "RCX"), (rv_immw 64, 1))),
     (rv_set (rv_reg "RDI"), (rv_select (rv_df),
       (rv_sub (rv_reg "RDI"), (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 4)), (rv_immw 64, 4))),
       (rv_add (rv_reg "RDI"), (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 4)), (rv_immw 64, 4))))),
@@ -146,8 +148,8 @@ def : RVLift {
 def : RVLift {
   let Insn = STOSQ;
   dag Body = (rv_seq
-    (rv_memset (rv_reg "RDI"), (rv_trunc 8, (rv_reg "RAX")),
-      (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 8)), (rv_immw 64, 8))),
+    (rv_memsetw 64, (rv_reg "RDI"), (rv_reg "RAX"),
+      (rv_select (rv_hasrep), (rv_reg "RCX"), (rv_immw 64, 1))),
     (rv_set (rv_reg "RDI"), (rv_select (rv_df),
       (rv_sub (rv_reg "RDI"), (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 8)), (rv_immw 64, 8))),
       (rv_add (rv_reg "RDI"), (rv_select (rv_hasrep), (rv_mul (rv_reg "RCX"), (rv_immw 64, 8)), (rv_immw 64, 8))))),

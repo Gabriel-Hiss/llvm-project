@@ -108,13 +108,13 @@ def : RVMatch {
   dag Body = (rv_bt "bts", $src1, $src2);
 }
 
-// Register-base and mem+imm8 BTC/BTR/BTS forms carry no pattern at all
-// (only the BT forms do), so they need rv_bt as well. BitTestOp writes
-// the modified base back for bts/btr/btc and sets CF to the tested bit;
-// the tied $src1=$dst constraint is handled by the (rv_set $dst, ...)
-// wrapper, matching how flag-setting binary ops spell it in X86Lift.td.
-// Operand shape rr/ri8: (outs GRN:$dst), (ins GRN:$src1, ...).
-// Operand shape mi8: (outs), (ins iNmem:$src1, imm:$src2).
+// Register-base BTC/BTR/BTS forms carry no pattern at all (only the BT
+// forms do), so they need rv_bt as well. BitTestOp computes the modified
+// base and sets CF to the tested bit; the tied $src1=$dst constraint is
+// handled by the (rv_set $dst, ...) wrapper, matching how flag-setting
+// binary ops spell it in X86Lift.td. Memory-base forms (mr and mi8) are
+// statements in X86Lift.td: bitTestOp stores the element, atomically under
+// lock. Operand shape rr/ri8: (outs GRN:$dst), (ins GRN:$src1, ...).
 
 def : RVMatch {
   let Glob = "BTC16r*";
@@ -391,10 +391,10 @@ def : RVMatch {
 // Each entry below names the def and its operand contract so the
 // fallback slices the right registers:
 //
-//   CPUID:   (outs), (ins), Uses [EAX,ECX], Defs [EAX,EBX,ECX,EDX]
+//   CPUID:   (outs), (ins), Uses [EAX,ECX], Defs [EAX,EBX,ECX,EDX] -> rv_cpuid
 //   RDTSC:   (outs), (ins), Defs [RAX,RDX]
 //   RDTSCP:  (outs), (ins), Defs [RAX,RCX,RDX]
-//   XGETBV:  (outs), (ins), Uses [ECX], Defs [EDX,EAX]
+//   XGETBV:  (outs), (ins), Uses [ECX], Defs [EDX,EAX] -> rv_xgetbv
 //   INT:     (outs), (ins u8imm:$trap) -> rv_int emits llvm.x86.int($trap);
 //            int 0x29 (__fastfail) is noreturn, matching the analysis
 //            trap classification. INT3 shares the same body as (rv_int 3).
@@ -417,9 +417,12 @@ def : RVMatch {
 //   INT3/INTO stay out: INT3 lifts through (rv_int 3) next to ENDBR in
 //   X86Lift.td; INTO is 32-bit-only (Requires Not64BitMode).
 
+// CPUID and XGETBV read processor state the recompiled program has to ask
+// for at run time: cpuidOp is the `cpuid` instruction as inline asm,
+// xgetbvOp the llvm.x86.xgetbv intrinsic.
 def : RVLift {
   let Insn = CPUID;
-  dag Body = (rv_opaque);
+  dag Body = (rv_cpuid);
 }
 def : RVLift {
   let Insn = RDTSC;
@@ -431,7 +434,7 @@ def : RVLift {
 }
 def : RVLift {
   let Insn = XGETBV;
-  dag Body = (rv_opaque);
+  dag Body = (rv_xgetbv);
 }
 def : RVLift {
   let Insn = INT;

@@ -503,10 +503,14 @@ def : RVMatch {
   string Glob = "VCVTDQ2PDrm";
   dag Body = (rv_setz $dst, (rv_vcvtdq2pd (rv_op 0)));
 }
-def : RVMatch {
-  string Glob = "VBROADCASTI128rm";
-  dag Body = (rv_setz $dst, (rv_op 0));
-}
+// vbroadcasti128/f128: the 16 bytes at the address in both halves (the
+// destination-width read took 32 bytes instead).
+foreach Op = ["VBROADCASTI128rm", "VBROADCASTF128rm"] in
+  def : RVMatch {
+    string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_vbroadcast 256, 128,
+                               (rv_load 128, (rv_addr $src))));
+  }
 
 // ---- VBROADCASTSS / VBROADCASTSD ---------------------------------------------------------
 // One scalar replicated to every lane. The scalar is a 32-bit (ss) or

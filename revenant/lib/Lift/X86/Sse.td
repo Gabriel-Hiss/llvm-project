@@ -38,17 +38,20 @@ def rv_pshuflw      : RVOp; // (rv_pshuflw x, imm)
 def rv_shufps       : RVOp; // (rv_shufps a, b, imm)
 def rv_shufpd       : RVOp; // (rv_shufpd a, b, imm)
 def rv_phadd        : RVOp; // (rv_phadd ebits, a, b): per-128-lane pairwise add
+def rv_pmulh        : RVOp; // (rv_pmulh signed, a, b): packed i16 high multiply
 def rv_punpckl      : RVOp; // (rv_punpckl ebits, a, b): interleave low half
 def rv_punpckh      : RVOp; // (rv_punpckh ebits, a, b): interleave high half
 def rv_pshufb       : RVOp; // (rv_pshufb a, b): SSSE3 byte shuffle
 def rv_pinsrw       : RVOp; // (rv_pinsrw x, val, imm)
+def rv_pinsrb       : RVOp; // (rv_pinsrb x, val, imm)
+def rv_vec          : RVOp; // (rv_vec "kind", ebits, args...): typed vecOp at the operand width
 def rv_vshift       : RVOp; // (rv_vshift "psrl"|"psll"|"psra", ebits, vec, cnt)
 def rv_pslldq       : RVOp; // (rv_pslldq x, imm): whole-register shift left
 def rv_psrldq       : RVOp; // (rv_psrldq x, imm): whole-register shift right
 def rv_pmovmskb     : RVOp; // (rv_pmovmskb x): i128 -> i32 sign mask
 def rv_movmskps     : RVOp; // (rv_movmskps x): i128 -> i32
 def rv_movmskpd     : RVOp; // (rv_movmskpd x): i128 -> i32
-def rv_ptest        : RVOp; // (rv_ptest a, b): flags-only
+def rv_ptest        : RVOp; // (rv_ptest a, b[, sign element bits]): flags-only
 def rv_maskload : RVOp; // (rv_maskload width, element bits, mask, address)
 def rv_maskstore : RVOp; // (rv_maskstore width, element bits, address, mask, data)
 def rv_vbroadcast : RVOp; // (rv_vbroadcast width, ebits, scalar): repeat scalar
@@ -64,6 +67,7 @@ def rv_xroundsd     : RVOp; // (rv_xroundsd x, imm): round lane 0 double
 def rv_xroundss     : RVOp; // (rv_xroundss x, imm): round lane 0 float
 def rv_pcmpextest   : RVOp; // (rv_pcmpextest kind, x, m, imm): pcmpestr flags-only
 def rv_pcmpistest   : RVOp; // (rv_pcmpistest kind, x, m, imm): pcmpistr flags-only
+def rv_cmps         : RVOp; // (rv_cmps "ss"|"sd", merge, a, b, imm): CMPSS/CMPSD mask
 
 // ---- unaligned/alignment-insensitive full-vector moves ----------------------
 // The aligned forms (MOVAPS/MOVAPD/MOVDQA) come from pattern inversion for
@@ -144,6 +148,32 @@ def : RVMatch {
   string Glob = "VMOVPQIto64mr";
   dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, (rv_op 1)));
 }
+// movq m64, xmm (66 0F D6) stores the low qword only; movq xmm, xmm
+// (66 0F D6 and F3 0F 7E register forms) copies it and zeroes the upper one.
+def : RVMatch {
+  string Glob = "MOVPQI2QImr";
+  dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, (rv_op 1)));
+}
+def : RVMatch {
+  string Glob = "VMOVPQI2QImr";
+  dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, (rv_op 1)));
+}
+def : RVMatch {
+  string Glob = "MOVPQI2QIrr";
+  dag Body = (rv_set $dst, (rv_zext 128, (rv_trunc 64, (rv_op 1))));
+}
+def : RVMatch {
+  string Glob = "VMOVPQI2QIrr";
+  dag Body = (rv_setz $dst, (rv_zext 128, (rv_trunc 64, (rv_op 1))));
+}
+def : RVMatch {
+  string Glob = "MOVZPQILo2PQIrr";
+  dag Body = (rv_set $dst, (rv_zext 128, (rv_trunc 64, (rv_op 1))));
+}
+def : RVMatch {
+  string Glob = "VMOVZPQILo2PQIrr";
+  dag Body = (rv_setz $dst, (rv_zext 128, (rv_trunc 64, (rv_op 1))));
+}
 
 // ---- scalar float moves (lane 0, keep/zero upper) ---------------------------
 // Legacy reg-reg: keep upper lanes. Memory loads: fresh lane 0 (reference
@@ -197,29 +227,66 @@ def : RVMatch {
   string Glob = "VMOVSDmr";
   dag Body = (rv_store (rv_addr $dst), (rv_xlane0f64 (rv_op 1)));
 }
-// Partial low/high double moves keep the other lane.
-def : RVMatch {
-  string Glob = "MOVLPDrm";
-  dag Body = (rv_set $dst, (rv_or (rv_and (rv_op 0), (rv_imm 0xFFFFFFFF00000000)),
-                                     (rv_zext 128, (rv_load 64, (rv_addr $src)))));
-}
-def : RVMatch {
-  string Glob = "MOVHPDrm";
-  dag Body = (rv_set $dst, (rv_or (rv_and (rv_op 0), (rv_imm 0xFFFFFFFF)),
-                                     (rv_shl (rv_zext 128, (rv_load 64, (rv_addr $src))), (rv_imm 64))));
-}
-def : RVMatch {
-  string Glob = "MOVLPDmr";
-  dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, (rv_op 1)));
-}
-def : RVMatch {
-  string Glob = "MOVHPDmr";
-  dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, (rv_lshr (rv_op 1), (rv_imm 64))));
-}
-def : RVMatch {
-  string Glob = "VMOVLPSmr";
-  dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, (rv_op 1)));
-}
+// Partial low/high moves keep the other half of the destination: the halves
+// are 128-bit shifts (a 64-bit mask constant reaches only the low qword).
+foreach Op = ["MOVLPDrm", "MOVLPSrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_or (rv_shl (rv_lshr $src1, (rv_imm 64)), (rv_imm 64)),
+                                    (rv_zext 128, (rv_load 64, (rv_addr $src2))))); }
+foreach Op = ["VMOVLPDrm", "VMOVLPSrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_or (rv_shl (rv_lshr $src1, (rv_imm 64)), (rv_imm 64)),
+                                     (rv_zext 128, (rv_load 64, (rv_addr $src2))))); }
+foreach Op = ["MOVHPDrm", "MOVHPSrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_or (rv_zext 128, (rv_trunc 64, $src1)),
+      (rv_shl (rv_zext 128, (rv_load 64, (rv_addr $src2))), (rv_imm 64)))); }
+foreach Op = ["VMOVHPDrm", "VMOVHPSrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_or (rv_zext 128, (rv_trunc 64, $src1)),
+      (rv_shl (rv_zext 128, (rv_load 64, (rv_addr $src2))), (rv_imm 64)))); }
+foreach Op = ["MOVLPDmr", "MOVLPSmr", "VMOVLPDmr", "VMOVLPSmr"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, $src)); }
+foreach Op = ["MOVHPDmr", "MOVHPSmr", "VMOVHPDmr", "VMOVHPSmr"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_store (rv_addr $dst), (rv_trunc 64, (rv_lshr $src, (rv_imm 64)))); }
+// movhlps: high qword of the second source into the low half; movlhps: the
+// low qword of the second source into the high half.
+def : RVMatch { string Glob = "MOVHLPSrr";
+  dag Body = (rv_set $dst, (rv_or (rv_shl (rv_lshr $src1, (rv_imm 64)), (rv_imm 64)),
+                                  (rv_lshr $src2, (rv_imm 64)))); }
+def : RVMatch { string Glob = "VMOVHLPSrr";
+  dag Body = (rv_setz $dst, (rv_or (rv_shl (rv_lshr $src1, (rv_imm 64)), (rv_imm 64)),
+                                   (rv_lshr $src2, (rv_imm 64)))); }
+def : RVMatch { string Glob = "MOVLHPSrr";
+  dag Body = (rv_set $dst, (rv_or (rv_zext 128, (rv_trunc 64, $src1)),
+    (rv_shl (rv_zext 128, (rv_trunc 64, $src2)), (rv_imm 64)))); }
+def : RVMatch { string Glob = "VMOVLHPSrr";
+  dag Body = (rv_setz $dst, (rv_or (rv_zext 128, (rv_trunc 64, $src1)),
+    (rv_shl (rv_zext 128, (rv_trunc 64, $src2)), (rv_imm 64)))); }
+// movshdup/movsldup duplicate the odd/even dwords (pshufd 0xF5 / 0xA0).
+foreach Op = ["MOVSHDUPrr", "MOVSHDUPrm"] in
+  def : RVMatch { string Glob = Op; dag Body = (rv_set $dst, (rv_pshufd $src, 245)); }
+foreach Op = ["VMOVSHDUPrr", "VMOVSHDUPrm"] in
+  def : RVMatch { string Glob = Op; dag Body = (rv_setz $dst, (rv_pshufd $src, 245)); }
+foreach Op = ["MOVSLDUPrr", "MOVSLDUPrm"] in
+  def : RVMatch { string Glob = Op; dag Body = (rv_set $dst, (rv_pshufd $src, 160)); }
+foreach Op = ["VMOVSLDUPrr", "VMOVSLDUPrm"] in
+  def : RVMatch { string Glob = Op; dag Body = (rv_setz $dst, (rv_pshufd $src, 160)); }
+// addsubps/addsubpd (see vecOp).
+foreach Op = ["ADDSUBPSrr", "ADDSUBPSrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_vec "addsub", 32, $src1, $src2)); }
+foreach Op = ["ADDSUBPDrr", "ADDSUBPDrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_vec "addsub", 64, $src1, $src2)); }
+foreach Op = ["VADDSUBPSrr", "VADDSUBPSrm", "VADDSUBPSYrr", "VADDSUBPSYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_vec "addsub", 32, $src1, $src2)); }
+foreach Op = ["VADDSUBPDrr", "VADDSUBPDrm", "VADDSUBPDYrr", "VADDSUBPDYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_vec "addsub", 64, $src1, $src2)); }
 def : RVMatch {
   string Glob = "MOVDDUPrm";
   dag Body = (rv_set $dst, (rv_or (rv_zext 128, (rv_load 64, (rv_addr $src))),
@@ -688,6 +755,44 @@ def : RVMatch {
   dag Body = (rv_fcmpf (rv_xlane0f64 (rv_op 0)), (rv_floadf64 (rv_addr $src)));
 }
 
+// ---- scalar compare to a lane-0 mask (CMPSS/CMPSD, VEX forms) ------------------
+def : RVMatch {
+  string Glob = "CMPSSrri_Int";
+  dag Body = (rv_set $dst, (rv_cmps "ss", (rv_op 0), (rv_op 0), (rv_op 1), (rv_op 2)));
+}
+def : RVMatch {
+  string Glob = "CMPSDrri_Int";
+  dag Body = (rv_set $dst, (rv_cmps "sd", (rv_op 0), (rv_op 0), (rv_op 1), (rv_op 2)));
+}
+def : RVMatch {
+  string Glob = "CMPSSrmi_Int";
+  dag Body = (rv_set $dst, (rv_cmps "ss", (rv_op 0), (rv_op 0),
+    (rv_zext 128, (rv_load 32, (rv_addr $src2))), (rv_op 2)));
+}
+def : RVMatch {
+  string Glob = "CMPSDrmi_Int";
+  dag Body = (rv_set $dst, (rv_cmps "sd", (rv_op 0), (rv_op 0),
+    (rv_zext 128, (rv_load 64, (rv_addr $src2))), (rv_op 2)));
+}
+def : RVMatch {
+  string Glob = "VCMPSSrri_Int";
+  dag Body = (rv_setz $dst, (rv_cmps "ss", (rv_op 0), (rv_op 0), (rv_op 1), (rv_op 2)));
+}
+def : RVMatch {
+  string Glob = "VCMPSDrri_Int";
+  dag Body = (rv_setz $dst, (rv_cmps "sd", (rv_op 0), (rv_op 0), (rv_op 1), (rv_op 2)));
+}
+def : RVMatch {
+  string Glob = "VCMPSSrmi_Int";
+  dag Body = (rv_setz $dst, (rv_cmps "ss", (rv_op 0), (rv_op 0),
+    (rv_zext 128, (rv_load 32, (rv_addr $src2))), (rv_op 2)));
+}
+def : RVMatch {
+  string Glob = "VCMPSDrmi_Int";
+  dag Body = (rv_setz $dst, (rv_cmps "sd", (rv_op 0), (rv_op 0),
+    (rv_zext 128, (rv_load 64, (rv_addr $src2))), (rv_op 2)));
+}
+
 // ---- packed FP logic on the whole 128-bit value ------------------------------
 // The PS forms come from patterns; the PD twins and memory folds do not.
 def : RVMatch {
@@ -786,6 +891,35 @@ def : RVMatch {
 def : RVMatch {
   string Glob = "VPHADDWYr*";
   dag Body = (rv_setz $dst, (rv_phadd 16, (rv_op 0), (rv_op 1)));
+}
+def : RVMatch {
+  string Glob = "PMULHUWr*";
+  dag Body = (rv_set $dst, (rv_pmulh 0, (rv_op 0), (rv_op 1)));
+}
+def : RVMatch {
+  string Glob = "PMULHWr*";
+  dag Body = (rv_set $dst, (rv_pmulh 1, (rv_op 0), (rv_op 1)));
+}
+def : RVMatch {
+  string Glob = "VPMULHUWr*";
+  dag Body = (rv_setz $dst, (rv_pmulh 0, (rv_op 0), (rv_op 1)));
+}
+def : RVMatch {
+  string Glob = "VPMULHWr*";
+  dag Body = (rv_setz $dst, (rv_pmulh 1, (rv_op 0), (rv_op 1)));
+}
+
+// ---- sign masks ----------------------------------------------------------------
+// Exact names: the general-register `MOV*rr` move glob would capture them
+// otherwise and copy the low bits (pugixml's iterator `!=` compares both
+// halves through `movmskpd eax, xmm0; cmp eax, 3`).
+def : RVMatch {
+  string Glob = "MOVMSKPSrr";
+  dag Body = (rv_set $dst, (rv_movmskps (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "MOVMSKPDrr";
+  dag Body = (rv_set $dst, (rv_movmskpd (rv_op 0)));
 }
 
 // ---- shuffles ------------------------------------------------------------------
@@ -946,6 +1080,22 @@ def : RVMatch {
   string Glob = "VPEXTRDrri";
   dag Body = (rv_set $dst, (rv_zext 32, (rv_trunc 32, (rv_lshr (rv_op 0), (rv_mul (rv_and (rv_op 1), (rv_imm 3)), (rv_imm 32))))));
 }
+def : RVMatch {
+  string Glob = "PEXTRWrri";
+  dag Body = (rv_set $dst, (rv_zext 32, (rv_trunc 16, (rv_lshr (rv_op 0), (rv_mul (rv_and (rv_op 1), (rv_imm 7)), (rv_imm 16))))));
+}
+def : RVMatch {
+  string Glob = "VPEXTRWrri";
+  dag Body = (rv_set $dst, (rv_zext 32, (rv_trunc 16, (rv_lshr (rv_op 0), (rv_mul (rv_and (rv_op 1), (rv_imm 7)), (rv_imm 16))))));
+}
+def : RVMatch {
+  string Glob = "PEXTRBrri";
+  dag Body = (rv_set $dst, (rv_zext 32, (rv_trunc 8, (rv_lshr (rv_op 0), (rv_mul (rv_and (rv_op 1), (rv_imm 15)), (rv_imm 8))))));
+}
+def : RVMatch {
+  string Glob = "VPEXTRBrri";
+  dag Body = (rv_set $dst, (rv_zext 32, (rv_trunc 8, (rv_lshr (rv_op 0), (rv_mul (rv_and (rv_op 1), (rv_imm 15)), (rv_imm 8))))));
+}
 
 // ---- masks, test, blend ---------------------------------------------------------------
 def : RVMatch {
@@ -971,6 +1121,15 @@ def : RVMatch {
 def : RVMatch {
   string Glob = "VPTESTYrm";
   dag Body = (rv_ptest (rv_op 0), (rv_op 1));
+}
+// VTESTPS/PD: PTEST on each element's sign bit only.
+def : RVMatch {
+  string Glob = "VTESTPS*";
+  dag Body = (rv_ptest (rv_op 0), (rv_op 1), 32);
+}
+def : RVMatch {
+  string Glob = "VTESTPD*";
+  dag Body = (rv_ptest (rv_op 0), (rv_op 1), 64);
 }
 def : RVMatch {
   string Glob = "VMASKMOVPSrm";
@@ -1103,7 +1262,7 @@ def : RVMatch {
   dag Body = (rv_setz $dst, (rv_vbroadcast 256, 64, (rv_load 64, (rv_addr $src))));
 }
 // pblendvb selects per byte from xmm0's sign bits: (mask, if-set, if-clear).
-def rv_vec : RVOp; // (rv_vec "kind", ebits, args...): typed vecOp at the operand width
+// (rv_vec is declared with the family ops above.)
 def : RVMatch {
   string Glob = "PBLENDVBrr0";
   dag Body = (rv_set $dst, (rv_vec "blendv", 8, (rv_reg "XMM0"), (rv_op 1), (rv_op 0)));
@@ -1165,16 +1324,422 @@ def : RVMatch {
   dag Body = (rv_set $dst,
     (rv_aes "keygen", $src1, (rv_imm 0), $src2));
 }
-foreach Op = ["PCLMULQDQrri", "VPCLMULQDQrri", "VPCLMULQDQYrri",
-              "VPCLMULQDQZrri", "VPCLMULQDQZ128rri",
+// Memory forms read the second source at the operand width; the VEX forms
+// (VAES 256 included) zero the destination above it.
+foreach Op = ["AESENCrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_aes "enc", $src1, $src2, 0)); }
+foreach Op = ["AESENCLASTrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_aes "enclast", $src1, $src2, 0)); }
+foreach Op = ["AESDECrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_aes "dec", $src1, $src2, 0)); }
+foreach Op = ["AESDECLASTrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_aes "declast", $src1, $src2, 0)); }
+foreach Op = ["VAESENCrr", "VAESENCrm", "VAESENCYrr", "VAESENCYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_aes "enc", $src1, $src2, 0)); }
+foreach Op = ["VAESENCLASTrr", "VAESENCLASTrm", "VAESENCLASTYrr",
+              "VAESENCLASTYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_aes "enclast", $src1, $src2, 0)); }
+foreach Op = ["VAESDECrr", "VAESDECrm", "VAESDECYrr", "VAESDECYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_aes "dec", $src1, $src2, 0)); }
+foreach Op = ["VAESDECLASTrr", "VAESDECLASTrm", "VAESDECLASTYrr",
+              "VAESDECLASTYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_aes "declast", $src1, $src2, 0)); }
+def : RVMatch { string Glob = "AESIMCrm";
+  dag Body = (rv_set $dst, (rv_aes "imc", $src1, (rv_imm 0), 0)); }
+foreach Op = ["VAESIMCrr", "VAESIMCrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_aes "imc", $src1, (rv_imm 0), 0)); }
+def : RVMatch { string Glob = "AESKEYGENASSISTrmi";
+  dag Body = (rv_set $dst, (rv_aes "keygen", $src1, (rv_imm 0), $src2)); }
+foreach Op = ["VAESKEYGENASSISTrri", "VAESKEYGENASSISTrmi"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_aes "keygen", $src1, (rv_imm 0), $src2)); }
+// The legacy SSE form keeps the destination's upper ymm bits.
+foreach Op = ["PCLMULQDQrri", "PCLMULQDQrmi"] in
+  def : RVMatch {
+    string Glob = Op;
+    dag Body = (rv_set $dst, (rv_pclmul "clmul", $src1, $src2, $src3));
+  }
+foreach Op = ["VPCLMULQDQrri", "VPCLMULQDQrmi", "VPCLMULQDQYrri",
+              "VPCLMULQDQYrmi", "VPCLMULQDQZrri", "VPCLMULQDQZ128rri",
               "VPCLMULQDQZ256rri"] in
   def : RVMatch {
     string Glob = Op;
     dag Body = (rv_setz $dst, (rv_pclmul "clmul", $src1, $src2, $src3));
   }
 
+// SHA-1 and SHA-256 rounds and message schedule, as the llvm.x86.sha*
+// intrinsics. SHA256RNDS2 reads its round constants from xmm0.
+foreach Op = ["SHA1RNDS4rri", "SHA1RNDS4rmi"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_sha "1rnds4", $src1, $src2, $src3)); }
+foreach Op = ["SHA1NEXTErr", "SHA1NEXTErm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_sha "1nexte", $src1, $src2, 0)); }
+foreach Op = ["SHA1MSG1rr", "SHA1MSG1rm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_sha "1msg1", $src1, $src2, 0)); }
+foreach Op = ["SHA1MSG2rr", "SHA1MSG2rm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_sha "1msg2", $src1, $src2, 0)); }
+foreach Op = ["SHA256RNDS2rr", "SHA256RNDS2rm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_sha "256rnds2", $src1, $src2, 0)); }
+foreach Op = ["SHA256MSG1rr", "SHA256MSG1rm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_sha "256msg1", $src1, $src2, 0)); }
+foreach Op = ["SHA256MSG2rr", "SHA256MSG2rm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_sha "256msg2", $src1, $src2, 0)); }
+
+// Multiply-add and sum of absolute differences (see vecOp).
+foreach Op = ["PMADDWDrr", "PMADDWDrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_vec "pmaddwd", 16, $src1, $src2)); }
+foreach Op = ["VPMADDWDrr", "VPMADDWDrm", "VPMADDWDYrr", "VPMADDWDYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_vec "pmaddwd", 16, $src1, $src2)); }
+foreach Op = ["PMADDUBSWrr", "PMADDUBSWrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_vec "pmaddubsw", 8, $src1, $src2)); }
+foreach Op = ["VPMADDUBSWrr", "VPMADDUBSWrm", "VPMADDUBSWYrr",
+              "VPMADDUBSWYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_vec "pmaddubsw", 8, $src1, $src2)); }
+foreach Op = ["PSADBWrr", "PSADBWrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_vec "psadbw", 8, $src1, $src2)); }
+foreach Op = ["VPSADBWrr", "VPSADBWrm", "VPSADBWYrr", "VPSADBWYrm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_vec "psadbw", 8, $src1, $src2)); }
+foreach Op = ["RCPPSr", "RCPPSm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_vec "rcp", 32, $src)); }
+foreach Op = ["VRCPPSr", "VRCPPSm", "VRCPPSYr", "VRCPPSYm"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_vec "rcp", 32, $src)); }
+
+// Byte inserts and the store forms of the byte/word extracts.
+foreach Op = ["PINSRBrri", "PINSRBrmi"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_set $dst, (rv_pinsrb (rv_op 0), (rv_op 1), (rv_op 2))); }
+foreach Op = ["VPINSRBrri", "VPINSRBrmi"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_setz $dst, (rv_pinsrb (rv_op 0), (rv_op 1), (rv_op 2))); }
+foreach Op = ["PEXTRBmri", "VPEXTRBmri"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_store (rv_addr $dst), (rv_trunc 8, (rv_lshr $src1,
+      (rv_mul (rv_and $src2, (rv_imm 15)), (rv_imm 8))))); }
+foreach Op = ["PEXTRWmri", "VPEXTRWmri"] in
+  def : RVMatch { string Glob = Op;
+    dag Body = (rv_store (rv_addr $dst), (rv_trunc 16, (rv_lshr $src1,
+      (rv_mul (rv_and $src2, (rv_imm 7)), (rv_imm 16))))); }
+// lddqu is an unaligned 128/256-bit load.
+def : RVMatch { string Glob = "LDDQUrm"; dag Body = (rv_set $dst, $src); }
+foreach Op = ["VLDDQUrm", "VLDDQUYrm"] in
+  def : RVMatch { string Glob = Op; dag Body = (rv_setz $dst, $src); }
+
 def : RVMatch {
   string Glob = "CRC32*";
   dag Body = (rv_set $dst, (rv_crc32 $src1, $src2));
 }
 
+// ---- pmovsx/pmovzx: extend the low lanes of the source ---------------------------------
+def rv_pmovsx : RVOp; // (rv_pmovsx width, source ebits, result ebits, source)
+def rv_pmovzx : RVOp; // (rv_pmovzx width, source ebits, result ebits, source)
+def : RVMatch {
+  string Glob = "PMOVSXBWrr";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 8, 16, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVSXBWrm";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 8, 16, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBWrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 8, 16, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBWrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 8, 16, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBWYrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 8, 16, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBWYrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 8, 16, (rv_load 128, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVSXBDrr";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 8, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVSXBDrm";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 8, 32, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBDrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 8, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBDrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 8, 32, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBDYrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 8, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBDYrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 8, 32, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVSXBQrr";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 8, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVSXBQrm";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 8, 64, (rv_load 16, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBQrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 8, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBQrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 8, 64, (rv_load 16, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBQYrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 8, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXBQYrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 8, 64, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVSXWDrr";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 16, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVSXWDrm";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 16, 32, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWDrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 16, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWDrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 16, 32, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWDYrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 16, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWDYrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 16, 32, (rv_load 128, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVSXWQrr";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 16, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVSXWQrm";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 16, 64, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWQrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 16, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWQrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 16, 64, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWQYrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 16, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXWQYrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 16, 64, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVSXDQrr";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 32, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVSXDQrm";
+  dag Body = (rv_set $dst, (rv_pmovsx 128, 32, 64, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXDQrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 32, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXDQrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 128, 32, 64, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXDQYrr";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 32, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVSXDQYrm";
+  dag Body = (rv_setz $dst, (rv_pmovsx 256, 32, 64, (rv_load 128, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVZXBWrr";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 8, 16, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVZXBWrm";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 8, 16, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBWrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 8, 16, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBWrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 8, 16, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBWYrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 8, 16, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBWYrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 8, 16, (rv_load 128, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVZXBDrr";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 8, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVZXBDrm";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 8, 32, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBDrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 8, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBDrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 8, 32, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBDYrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 8, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBDYrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 8, 32, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVZXBQrr";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 8, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVZXBQrm";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 8, 64, (rv_load 16, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBQrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 8, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBQrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 8, 64, (rv_load 16, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBQYrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 8, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXBQYrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 8, 64, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVZXWDrr";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 16, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVZXWDrm";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 16, 32, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWDrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 16, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWDrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 16, 32, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWDYrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 16, 32, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWDYrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 16, 32, (rv_load 128, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVZXWQrr";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 16, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVZXWQrm";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 16, 64, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWQrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 16, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWQrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 16, 64, (rv_load 32, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWQYrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 16, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXWQYrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 16, 64, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "PMOVZXDQrr";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 32, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "PMOVZXDQrm";
+  dag Body = (rv_set $dst, (rv_pmovzx 128, 32, 64, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXDQrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 32, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXDQrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 128, 32, 64, (rv_load 64, (rv_addr $src))));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXDQYrr";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 32, 64, (rv_op 0)));
+}
+def : RVMatch {
+  string Glob = "VPMOVZXDQYrm";
+  dag Body = (rv_setz $dst, (rv_pmovzx 256, 32, 64, (rv_load 128, (rv_addr $src))));
+}
