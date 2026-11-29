@@ -19,8 +19,17 @@ failed stage and skips that function while the remaining functions continue.
 | sigs | `analyzeSignatures` over the whole program, cached per session, converted to the lifter's `lift::Signatures` |
 | lift (ir-raw) | `lift::liftFunction`, then the module verifier |
 | ir-clean | `CleanupPipeline` + `revenant-idioms`, then the verifier |
-| ir-final | shared: `revenant-uncxx` (C++ output), unopt passes, `revenant-unhotcold` (module pass), `revenant-types`; then the storage tail `revenant-frame-slots` (one alloca per frame object even where frame addresses escape; object bounds are inferred from the frame's direct accesses), `revenant-locals-to-slots`, `revenant-structure` (and `revenant-patterns` with `--patterns`), then the verifier. A rustc binary takes the source tail here too: rustc's unoptimized IR keeps scalar locals in SSA values |
+| ir-final | shared: `revenant-uncxx` (C++ output), unopt passes, `revenant-unhotcold` (module pass), `revenant-types`; then the storage tail `revenant-frame-slots` (one alloca per frame object even where frame addresses escape; object bounds are inferred from the frame's direct accesses), `revenant-locals-to-slots`, `revenant-structure` (and `revenant-patterns` with `--patterns`), then the verifier. A rustc binary takes the source tail here too: rustc's unoptimized IR keeps scalar locals in SSA values. In a rustc binary's optimized functions `revenant-optimized-dse` follows the frame split: the stores of an outgoing argument area nobody reads are dead there |
 | source | the storage tail `revenant-ssaout`, `revenant-structure` (and `revenant-patterns`) over the shared ir-final input, then C/C++: `RevenantClangCore` + `printTranslationUnit`; Rust: the rustc fork. With artifacts on, the ir-final tail runs on a worker thread over a bitcode copy of the shared input, in its own LLVMContext, while the source tail and emit run on the main module |
+
+`lock`-prefixed read-modify-writes lift to `atomicrmw` and every memory
+`cmpxchg`/`cmpxchg8b`/`cmpxchg16b` to an IR `cmpxchg seq_cst`. Lifted as a
+load, select and store, a concurrent write between them is lost, and a
+retry loop around it may hoist the load and spin on a stale value: tokio's
+mutexes in backupD hung or resumed a finished `async fn`. `lock bts`/`btr`/
+`btc` on memory is an `atomicrmw or`/`and`/`xor` of the bit mask, with CF
+taken from the old value; an imm8 offset wraps inside the operand. tokio's
+channel blocks publish ready slots with `lock bts [reg + 0x80], 0`.
 
 The verifier runs after lift and after each individual cleanup or final
 function pass. Invalid pass output restores the function's previous valid
@@ -40,7 +49,7 @@ revenant-decompile <pe> [--func <va|name>]... [--func-file <path>]
                         [--lang c|cpp|rust]
                         [--emit asm|ir-raw|ir-clean|ir-final|source]
                         [-o <base>] [--patterns] [--list [--classify]]
-                        [--libdb <path>] [--time]
+                        [--libdb <path>] [--map <path>] [--time]
 ```
 
 
@@ -58,6 +67,10 @@ one row per function with its name and `user`, `library`, or `startup`
 classification. It traces the PE entry through CRT startup to the user entry
 (including MinGW's startup call convention), follows direct calls and
 address-taken function pointers from user code, and stops at library matches.
+Execution that runs off an instruction into another function's start (a
+hand-written routine whose entry points are a one-line prologue before a
+shared body, backupD's `vzeroupper` stubs) reaches that function: the lift
+emits the edge as a tail call, so the body must be emitted too.
 When the user's first call reaches an unmatched MinGW constructor-list
 dispatcher, that hook and code reachable only through it are treated as
 runtime. An adjacent `libdb.json` is optional by default; an explicitly
