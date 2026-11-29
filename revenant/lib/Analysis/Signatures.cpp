@@ -36,8 +36,10 @@
 #include "revenant/Disasm/Disasm.h"
 #include <array>
 
+#include <map>
 #include <cassert>
 #include <cctype>
+#include <functional>
 #include <memory>
 #include <string>
 #include <algorithm>
@@ -51,6 +53,7 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/MC/MCInstrInfo.h"
@@ -717,6 +720,13 @@ static std::optional<FrameModel> frameModel(const Program &P,
       } else if (Name.starts_with("SUB") && WritesRsp) {
         if (auto V = lastImm(MI, T))
           Delta += *V;
+        // `mov eax, N; call probe; sub rsp, rax`: an unnamed stack probe
+        // (a static `__chkstk`) returns with rax unchanged.
+        else if (ChkstkSize && i >= B.InstrsBegin + 2 &&
+                 F.Instrs[i - 1].Flow == FlowKind::Call &&
+                 F.Instrs[i - 1].HasTarget &&
+                 T.MII->getName(F.Instrs[i - 2].Inst.getOpcode()) == "MOV32ri")
+          Delta += *ChkstkSize;
         else
           Handled = false;
       } else if (Name.starts_with("ADD") && WritesRsp) {
@@ -774,7 +784,147 @@ static const unsigned GRP[4] = {X86::RCX, X86::RDX, X86::R8, X86::R9};
 static const unsigned XRP[4] = {X86::XMM0, X86::XMM1, X86::XMM2,
                                 X86::XMM3};
 
+/// Argument position of a register parameter: K for GRP[K] or XRP[K] (a
+/// double first argument is slot 0 like an integer one), 4 for the stack.
+static unsigned argSlot(const Param &P_) {
+  if (P_.Loc.Tag == ParamLoc::Kind::Reg)
+    for (unsigned K = 0; K < 4; ++K)
+      if (P_.Loc.Reg == GRP[K] || P_.Loc.Reg == XRP[K])
+        return K;
+  return 4;
+}
+
 using RegSet = SmallSet<unsigned, 8>;
+
+/// A scalar convert, move or round writes the low element of its xmm
+/// destination and keeps the rest from its first source (`cvtsi2sd xmm3,
+/// eax`, `movsd xmm0, xmm1`, `vcvtss2sd xmm0, xmm0, xmm1`): that source is
+/// read for its upper lanes only, so it carries no argument. Returns its
+/// register group, or 0.
+static unsigned upperLaneMergeSource(const MCInst &I, const McTables &T) {
+  StringRef N = T.MII->getName(I.getOpcode());
+  N.consume_front("V");
+  static constexpr StringLiteral Merging[] = {
+      "CVTSI2SS",  "CVTSI2SD", "CVTSI642SS", "CVTSI642SD", "CVTSS2SD",
+      "CVTSD2SS",  "MOVSSrr",  "MOVSDrr",    "ROUNDSS",    "ROUNDSD",
+      "SQRTSS",    "SQRTSD",   "RCPSS",      "RSQRTSS"};
+  if (llvm::none_of(Merging, [&](StringRef P) { return N.starts_with(P); }))
+    return 0;
+  if (I.getNumOperands() < 3 || !I.getOperand(0).isReg() ||
+      !I.getOperand(1).isReg())
+    return 0;
+  unsigned G = grp(I.getOperand(1).getReg());
+  if (!G)
+    return 0;
+  // `cvtss2sd xmm0, xmm0` (one register as both sources) reads the low
+  // element too.
+  for (unsigned K = 2; K < I.getNumOperands(); ++K)
+    if (I.getOperand(K).isReg() && grp(I.getOperand(K).getReg()) == G)
+      return 0;
+  return G;
+}
+
+/// `mov eax, N; call X`: the stack probe (`__chkstk`, named or a static
+/// copy), which takes the frame size in eax and preserves the argument
+/// registers.
+static bool probeCall(const Function &F, size_t I, const McTables &T) {
+  if (I == 0)
+    return false;
+  const MCInst &Prev = F.Instrs[I - 1].Inst;
+  return T.MII->getName(Prev.getOpcode()) == "MOV32ri" &&
+         Prev.getNumOperands() >= 1 && Prev.getOperand(0).isReg() &&
+         Prev.getOperand(0).getReg() == X86::EAX;
+}
+
+/// `xor eax, eax`, `vxorps xmm0, xmm0, xmm0`, `pcmpeqd`-free zeroing: an
+/// xor or subtract whose register sources are all the destination. The CPU
+/// breaks the dependency; the value read is irrelevant, so it is no use of
+/// an incoming argument (tinyxml2's `vxorps xmm0, xmm0, xmm0` before a
+/// store made xmm0 look like a double first parameter).
+static bool zeroIdiom(const MCInst &MI, const McTables &T) {
+  StringRef N = T.MII->getName(MI.getOpcode());
+  StringRef Base = N.starts_with("V") ? N.drop_front() : N;
+  if (!(Base.starts_with("XOR") || Base.starts_with("PXOR") ||
+        Base.starts_with("SUB") || Base.starts_with("PSUB")) ||
+      MI.getNumOperands() < 2)
+    return false;
+  unsigned Dst = 0;
+  for (unsigned K = 0; K < MI.getNumOperands(); ++K) {
+    const MCOperand &Op = MI.getOperand(K);
+    if (!Op.isReg())
+      return false; // a memory or immediate source is a real read
+    if (!Dst)
+      Dst = grp(Op.getReg());
+    else if (grp(Op.getReg()) != Dst)
+      return false;
+  }
+  return Dst != 0;
+}
+
+/// Argument count of a C runtime routine whose arity is fixed by the C
+/// standard, for an import named `dll!sym`; 0 when unknown.
+static unsigned fixedImportArity(llvm::StringRef Name) {
+  Name = Name.substr(Name.find('!') + 1);
+  return llvm::StringSwitch<unsigned>(Name)
+      .Cases("memcpy", "memmove", "memset", "memcmp", 3)
+      .Cases("strncmp", "strncpy", "wcsncmp", "memchr", 3)
+      .Cases("strlen", "wcslen", 1)
+      .Cases("strcmp", "strcpy", "wcscmp", "strchr", 2)
+      .Default(0);
+}
+
+/// Prototype of a C `<math.h>` routine for an import named `dll!sym`, its
+/// result first: `d` double, `f` float, `i` int, `l` long long, `p`
+/// pointer. Empty when the import is not one. Its floating arguments and
+/// result travel in xmm registers, which call-site register inference never
+/// counts (MineCalc's `round` came out `i64 round()`).
+static std::string mathImportProto(llvm::StringRef Name) {
+  Name = Name.substr(Name.find('!') + 1);
+  auto Double = [](llvm::StringRef N) -> llvm::StringRef {
+    return llvm::StringSwitch<llvm::StringRef>(N)
+        .Cases("acos", "asin", "atan", "cbrt", "ceil", "cos", "dd")
+        .Cases("cosh", "erf", "erfc", "exp", "exp2", "expm1", "dd")
+        .Cases("fabs", "floor", "lgamma", "log", "log10", "log1p", "dd")
+        .Cases("log2", "logb", "nearbyint", "rint", "round", "sin", "dd")
+        .Cases("sinh", "sqrt", "tan", "tanh", "tgamma", "trunc", "dd")
+        .Cases("atan2", "copysign", "fdim", "fmax", "fmin", "fmod", "ddd")
+        .Cases("hypot", "nextafter", "pow", "remainder", "ddd")
+        .Case("fma", "dddd")
+        .Cases("ldexp", "scalbn", "ddi")
+        .Cases("frexp", "modf", "ddp")
+        .Cases("lround", "lrint", "ilogb", "id")
+        .Cases("llround", "llrint", "ld")
+        .Default("");
+  };
+  if (llvm::StringRef D = Double(Name); !D.empty())
+    return D.str();
+  // The float variants (`roundf`) take and return float where the double
+  // routine has double.
+  if (!Name.ends_with("f"))
+    return "";
+  std::string F = Double(Name.drop_back()).str();
+  std::replace(F.begin(), F.end(), 'd', 'f');
+  return F;
+}
+
+/// The signature a `mathImportProto` prototype spells: argument K sits in
+/// xmmK when floating, else in the K-th integer register (Win64 slots).
+static Signature mathImportSignature(llvm::StringRef Proto) {
+  auto Type = [](char C, bool &Float, uint32_t &Bits) {
+    Float = C == 'd' || C == 'f';
+    Bits = C == 'f' || C == 'i' ? 32 : 64;
+  };
+  Signature S;
+  S.HasRet = true;
+  Type(Proto[0], S.Ret.Float, S.Ret.Bits);
+  for (size_t K = 1; K < Proto.size(); ++K) {
+    Param P_;
+    Type(Proto[K], P_.Float, P_.Bits);
+    P_.Loc = ParamLoc::reg(P_.Float ? XRP[K - 1] : GRP[K - 1]);
+    S.Params.push_back(P_);
+  }
+  return S;
+}
 
 /// Per-block gen (read-before-write) / kill (written) for `watched`.
 static void blockGenKill(const Function &F, const McTables &T,
@@ -783,7 +933,11 @@ static void blockGenKill(const Function &F, const McTables &T,
                          std::vector<RegSet> &Kill) {
   Gen.clear();
   Kill.clear();
-  SmallSet<unsigned, 8> Watch(Watched.begin(), Watched.end());
+  // `grp` folds xmm0 to its widest alias (zmm0): match each use to the
+  // watched register of its group, which the callers query by.
+  DenseMap<unsigned, unsigned> Watch;
+  for (unsigned W : Watched)
+    Watch[grp(W)] = W;
   for (const BasicBlock &B : F.Blocks) {
     RegSet G, K;
     for (size_t i = B.InstrsBegin;
@@ -794,20 +948,31 @@ static void blockGenKill(const Function &F, const McTables &T,
       // then the tied read), while iced reports a single ReadWrite whose
       // read half counts toward gen. A same-instruction write must not
       // mask the read.
+      unsigned Merge = upperLaneMergeSource(F.Instrs[i].Inst, T);
+      const bool Zeroing = zeroIdiom(F.Instrs[i].Inst, T);
       for (const RegUse &U : II.Regs) {
-        unsigned R = grp(U.Reg);
-        if (!Watch.count(R))
+        auto It = Watch.find(grp(U.Reg));
+        if (It == Watch.end())
           continue;
-        if (U.Read && !K.count(R))
-          G.insert(R);
+        if (U.Read && !Zeroing && !K.count(It->second) && grp(U.Reg) != Merge)
+          G.insert(It->second);
       }
       for (const RegUse &U : II.Regs) {
-        unsigned R = grp(U.Reg);
-        if (!Watch.count(R))
+        auto It = Watch.find(grp(U.Reg));
+        if (It == Watch.end())
           continue;
         if (U.Write)
-          K.insert(R);
+          K.insert(It->second);
       }
+      // A direct call clobbers every argument register (all volatile in
+      // Win64): a read after it sees the callee's value, never the entry
+      // one (do_get's `call _Stodx; movsd [rcx], xmm0`). A stack probe
+      // (`mov eax, N; call __chkstk`) preserves them; an indirect call may
+      // be the CFG check, which does too.
+      const Instr &Ins = F.Instrs[i];
+      if (Ins.Flow == FlowKind::Call && Ins.HasTarget && !probeCall(F, i, T))
+        for (unsigned W : Watched)
+          K.insert(W);
     }
     Gen.push_back(std::move(G));
     Kill.push_back(std::move(K));
@@ -848,6 +1013,30 @@ static std::vector<RegSet> liveIn(const Function &F,
     }
   }
   return In;
+}
+
+/// Width of a float argument in `Xr`: 32 when the instruction that first
+/// reads it (before any write) uses a single-precision form (`movss`,
+/// `cvtss2sd`, `ucomiss`), else 64.
+static unsigned floatParamBits(const Function &F, const McTables &T,
+                               unsigned Xr) {
+  const unsigned G = grp(Xr);
+  for (const Instr &Ins : F.Instrs) {
+    InsnInfo II = insnInfo(Ins.Inst, T);
+    bool Reads = false, Writes = false;
+    for (const RegUse &U : II.Regs)
+      if (grp(U.Reg) == G) {
+        Reads |= U.Read && upperLaneMergeSource(Ins.Inst, T) != G;
+        Writes |= U.Write;
+      }
+    if (Reads) {
+      StringRef N = T.MII->getName(Ins.Inst.getOpcode());
+      return N.contains("SS") && !N.contains("SD") ? 32 : 64;
+    }
+    if (Writes)
+      break;
+  }
+  return 64;
 }
 
 static size_t entryBlock(const Function &F) {
@@ -927,23 +1116,32 @@ static unsigned widestRead(const Function &F, const McTables &T, unsigned Reg,
 }
 
 /// Widest write width of `reg` among blocks that end in `ret`; falls
-/// back to all writes.
+/// back to all writes. In rax, a call's result reaching the `ret` and a
+/// tail jump (the callee returns through this frame; `jmp [IAT slot]`
+/// included) both fill the whole register.
 static unsigned widestWrite(const Function &F, const McTables &T,
                             unsigned Reg) {
+  const bool Rax = grp(Reg) == grp(X86::RAX);
   unsigned Bits = 0;
   for (const BasicBlock &B : F.Blocks) {
+    if (Rax && (B.EndKind == BlockEnd::TailCall ||
+                B.EndKind == BlockEnd::UnresolvedIndirect)) {
+      Bits = 64;
+      continue;
+    }
     if (B.EndKind != BlockEnd::Return)
       continue;
     for (size_t i = B.InstrsEnd; i-- > B.InstrsBegin && i < F.Instrs.size();) {
       const Instr &Ins = F.Instrs[i];
+      if (Ins.Flow == FlowKind::Call) {
+        if (Rax)
+          Bits = 64;
+        break;
+      }
       InsnInfo II = insnInfo(Ins.Inst, T);
       bool Wrote = false;
       for (const RegUse &U : II.Regs) {
         if (grp(U.Reg) == grp(Reg) && U.Write) {
-          // A call's implicit rax write isn't the return write; keep
-          // scanning past it (defensive: iced reports none).
-          if (Ins.Flow == FlowKind::Call)
-            continue;
           Bits = std::max(Bits, U.Bits ? U.Bits : regBits(U.Reg));
           Wrote = true;
         }
@@ -953,17 +1151,31 @@ static unsigned widestWrite(const Function &F, const McTables &T,
     }
   }
   if (Bits == 0) {
+    bool Calls = false;
     for (const Instr &Ins : F.Instrs) {
+      if (Ins.Flow == FlowKind::Call) {
+        Calls = true;
+        continue;
+      }
       InsnInfo II = insnInfo(Ins.Inst, T);
       for (const RegUse &U : II.Regs)
         if (grp(U.Reg) == grp(Reg) && U.Write)
           Bits = std::max(Bits, U.Bits ? U.Bits : regBits(U.Reg));
     }
+    // No ret block writes the register itself: what it holds at ret is a
+    // call's result, which fills the whole register. Callers that read
+    // less narrow it (callerReadWidth).
+    if (Calls && Reg == X86::RAX)
+      Bits = 64;
   }
   return std::max(Bits, 8u);
 }
 
-/// Stack-arg slots read (frame offsets >= 0x28) and their widest sizes.
+/// Stack-arg slots read (frame offsets >= 0x28) and their widest sizes. A
+/// slot whose address the body takes (`lea rax, [rsp + 0xc8]` handed to a
+/// callee that reads through it, spdlog's `create<file_sink>` forwarding
+/// its buffer-size argument by reference) is a parameter too: callers
+/// must still store it.
 static std::map<int64_t, uint32_t> stackArgs(const Function &F,
                                              const McTables &T,
                                              const FrameModel *Stack) {
@@ -972,14 +1184,21 @@ static std::map<int64_t, uint32_t> stackArgs(const Function &F,
     return Args;
   for (const Instr &Ins : F.Instrs) {
     InsnInfo II = insnInfo(Ins.Inst, T);
+    const bool Lea = T.MII->getName(Ins.Inst.getOpcode()).starts_with("LEA");
     for (const MemOp &M : II.Mems) {
       std::optional<int64_t> Off;
+      if (Lea && M.Index != 0)
+        continue;
       if (M.Base == X86::RSP || M.Base == X86::ESP)
         Off = Stack->rspOff(Ins.Addr, M.Disp);
       else if (M.Base == X86::RBP || M.Base == X86::EBP)
         Off = Stack->rbpOff(M.Disp);
       if (!Off || *Off < 0x28)
         continue;
+      if (Lea) {
+        Args[*Off] = std::max(Args[*Off], 64u);
+        continue;
+      }
       // Only reads count as parameters.
       if (!II.MemRead)
         continue;
@@ -995,12 +1214,20 @@ struct VarArgsInfo {
   HomeSpillReads Spills;
 };
 
-/// True when a pointer to a Win64 home slot is used as a va_list, rather
-/// than merely taking the address of an unrelated stack object.
+/// True when a pointer into the entry frame's argument area at entry
+/// offsets [Lo, Hi] (the home slots by default) is used as a va_list,
+/// rather than merely taking the address of an unrelated stack object.
 static bool consumesHomeArea(const Function &F, const McTables &T,
-                             const FrameModel &Frame) {
+                             const FrameModel &Frame, int64_t Lo = 8,
+                             int64_t Hi = 32) {
   SmallSet<unsigned, 8> VaRegs;
   SmallSet<int64_t, 8> VaSlots;
+  // A copy of rsp addresses the frame too (clang -O0 stores outgoing
+  // arguments through `mov rax, rsp; mov [rax + 0x20], r8`).
+  unsigned RspCopy = 0;
+  auto IsRsp = [&](unsigned R) {
+    return R == X86::RSP || R == X86::ESP || (RspCopy && R == RspCopy);
+  };
   for (const Instr &Ins : F.Instrs) {
     SmallSet<unsigned, 8> NewVaRegs;
     const MCInst &MI = Ins.Inst;
@@ -1017,14 +1244,14 @@ static bool consumesHomeArea(const Function &F, const McTables &T,
           Off = Frame.rspOff(Ins.Addr, M.Disp);
         else if (M.Base == X86::RBP || M.Base == X86::EBP)
           Off = Frame.rbpOff(M.Disp);
-        if (Off && *Off >= 8 && *Off <= 32)
+        if (Off && *Off >= Lo && *Off <= Hi)
           NewVaRegs.insert(grp(MI.getOperand(0).getReg()));
       }
     }
 
     for (const MemOp &M : II.Mems) {
       std::optional<int64_t> Off;
-      if (M.Index == 0 && (M.Base == X86::RSP || M.Base == X86::ESP))
+      if (M.Index == 0 && IsRsp(M.Base))
         Off = Frame.rspOff(Ins.Addr, M.Disp);
       else if (M.Index == 0 && (M.Base == X86::RBP || M.Base == X86::EBP))
         Off = Frame.rbpOff(M.Disp);
@@ -1063,6 +1290,10 @@ static bool consumesHomeArea(const Function &F, const McTables &T,
         VaRegs.erase(grp(U.Reg));
     for (unsigned R : NewVaRegs)
       VaRegs.insert(R);
+    if (Name == "MOV64rr" && MI.getOperand(1).getReg() == X86::RSP)
+      RspCopy = MI.getOperand(0).getReg();
+    else if (RspCopy && anyWrite(II, RspCopy))
+      RspCopy = 0;
   }
   return false;
 }
@@ -1075,32 +1306,60 @@ static VarArgsInfo detectVarArgs(const Function &F, const McTables &T,
   if (!Frame)
     return Info;
   bool Seen[4] = {false, false, false, false};
+  // A register holding a home slot's address spills through it (clang -O1:
+  // `lea r14, [rsp + 0x88]; mov [r14], r9`, the same pointer va_start uses).
+  DenseMap<unsigned, int64_t> SlotRegs;
   for (const Instr &Ins : F.Instrs) {
-    InsnInfo II = insnInfo(Ins.Inst, T);
-    if (!II.MemWrite)
-      continue;
-    for (const MemOp &M : II.Mems) {
-      if (M.Index != 0)
-        continue;
-      std::optional<int64_t> Off;
-      if (M.Base == X86::RSP || M.Base == X86::ESP)
-        Off = Frame->rspOff(Ins.Addr, M.Disp);
-      else if (M.Base == X86::RBP || M.Base == X86::EBP)
-        Off = Frame->rbpOff(M.Disp);
-      if (!Off || *Off < 8 || *Off > 32 || (*Off - 8) % 8 != 0)
-        continue;
-      unsigned K = static_cast<unsigned>((*Off - 8) / 8);
-      for (const RegUse &U : II.Regs) {
-        if (!U.Read || grp(U.Reg) != GRP[K])
+    const MCInst &MI = Ins.Inst;
+    InsnInfo II = insnInfo(MI, T);
+    if (II.MemWrite)
+      for (const MemOp &M : II.Mems) {
+        if (M.Index != 0)
           continue;
-        Info.Spills[Ins.Addr][K] = true;
-        Seen[K] = true;
+        std::optional<int64_t> Off;
+        if (M.Base == X86::RSP || M.Base == X86::ESP)
+          Off = Frame->rspOff(Ins.Addr, M.Disp);
+        else if (M.Base == X86::RBP || M.Base == X86::EBP)
+          Off = Frame->rbpOff(M.Disp);
+        else if (auto It = SlotRegs.find(grp(M.Base)); It != SlotRegs.end())
+          Off = It->second + M.Disp;
+        if (!Off || *Off < 8 || *Off > 32 || (*Off - 8) % 8 != 0)
+          continue;
+        unsigned K = static_cast<unsigned>((*Off - 8) / 8);
+        for (const RegUse &U : II.Regs) {
+          if (!U.Read || grp(U.Reg) != GRP[K])
+            continue;
+          Info.Spills[Ins.Addr][K] = true;
+          Seen[K] = true;
+        }
       }
-    }
+    std::optional<int64_t> LeaOff;
+    if (T.MII->getName(MI.getOpcode()).starts_with("LEA") &&
+        MI.getNumOperands() > 0 && MI.getOperand(0).isReg())
+      for (const MemOp &M : II.Mems)
+        if (M.Index == 0 && (M.Base == X86::RSP || M.Base == X86::ESP))
+          LeaOff = Frame->rspOff(Ins.Addr, M.Disp);
+    for (const RegUse &U : II.Regs)
+      if (U.Write)
+        SlotRegs.erase(grp(U.Reg));
+    if (LeaOff && *LeaOff >= 8 && *LeaOff <= 32)
+      SlotRegs[grp(MI.getOperand(0).getReg())] = *LeaOff;
   }
-  Info.Detected =
-      std::all_of(std::begin(Seen), std::end(Seen), [](bool V) { return V; }) &&
-      consumesHomeArea(F, T, *Frame);
+  // MSVC spills all four registers; clang spills only the variadic ones,
+  // a run ending at r9 (`f(a, b, fmt, ...)` spills r9 alone).
+  unsigned First = 4;
+  while (First > 0 && Seen[First - 1])
+    --First;
+  bool Suffix = First < 4 && std::none_of(std::begin(Seen),
+                                          std::begin(Seen) + First,
+                                          [](bool V) { return V; });
+  // With four named parameters nothing is spilled: va_start points past
+  // the home slots, at the first stack argument (`SetError(e, line, fmt,
+  // ...)` in clang -O0 copies fmt to a local).
+  bool NoSpill = std::none_of(std::begin(Seen), std::end(Seen),
+                              [](bool V) { return V; });
+  Info.Detected = Suffix ? consumesHomeArea(F, T, *Frame)
+                         : NoSpill && consumesHomeArea(F, T, *Frame, 40, 40);
   if (!Info.Detected)
     Info.Spills.clear();
   return Info;
@@ -1117,9 +1376,60 @@ static bool isHomeSpillRead(const HomeSpillReads *Spills, Va Addr,
       return true;
   return false;
 }
-/// Is `reg` written on every path to `ret`? (must-define fixpoint)
+/// Which of rax / xmm0 the paths to `ret` write last: walk back from each
+/// returning block (and up to a few predecessor levels when a block holds
+/// no write of either), vote per path. 0 when nothing votes or the votes
+/// tie.
+static unsigned lastReturnWrite(const Function &F, const McTables &T) {
+  size_t N = F.Blocks.size();
+  DenseMap<uint64_t, size_t> IndexOfStart;
+  for (size_t Bi = 0; Bi < N; ++Bi)
+    IndexOfStart.try_emplace(F.Blocks[Bi].Start.Value, Bi);
+  std::vector<SmallVector<size_t, 2>> Preds(N);
+  for (size_t Bi = 0; Bi < N; ++Bi)
+    for (const Edge &E : F.Blocks[Bi].Edges)
+      if (auto It = IndexOfStart.find(E.To.Value); It != IndexOfStart.end())
+        Preds[It->second].push_back(Bi);
+  int Rax = 0, Xmm = 0;
+  std::function<void(size_t, unsigned)> Vote = [&](size_t Bi, unsigned Depth) {
+    const BasicBlock &B = F.Blocks[Bi];
+    for (size_t i = std::min(B.InstrsEnd, F.Instrs.size()); i-- > B.InstrsBegin;) {
+      // `vzeroupper` clears the upper ymm halves: the value in xmm0 (or the
+      // integer result moved out of it) is what the path computed before.
+      if (T.MII->getName(F.Instrs[i].Inst.getOpcode()) == "VZEROUPPER")
+        continue;
+      InsnInfo II = insnInfo(F.Instrs[i].Inst, T);
+      if (anyWrite(II, X86::RAX)) {
+        ++Rax;
+        return;
+      }
+      if (anyWrite(II, X86::XMM0)) {
+        ++Xmm;
+        return;
+      }
+    }
+    if (Depth == 0)
+      return;
+    for (size_t P : Preds[Bi])
+      Vote(P, Depth - 1);
+  };
+  for (size_t Bi = 0; Bi < N; ++Bi)
+    if (F.Blocks[Bi].EndKind == BlockEnd::Return)
+      Vote(Bi, 3);
+  if (Rax > Xmm)
+    return X86::RAX;
+  if (Xmm > Rax)
+    return X86::XMM0;
+  return 0;
+}
+
+/// Is `reg` written on some path to `ret`? (fixpoint over "no write yet on
+/// every path"). With `EveryPath`, the stronger question: is it written on
+/// every path to `ret`, counting a call (its result) and a tail call (the
+/// callee's result) as a write.
 static bool mustDefine(const Function &F, const McTables &T,
-                       unsigned Reg) {
+                       unsigned Reg, bool EveryPath = false,
+                       function_ref<bool(const Instr &)> CallWrites = nullptr) {
   size_t N = F.Blocks.size();
   std::vector<bool> Defs(N, false), MustIn(N, false);
   // A scan of the blocks per edge made this cubic on a function with
@@ -1128,14 +1438,40 @@ static bool mustDefine(const Function &F, const McTables &T,
   DenseMap<uint64_t, size_t> IndexOfStart;
   for (size_t Bi = 0; Bi < N; ++Bi)
     IndexOfStart.try_emplace(F.Blocks[Bi].Start.Value, Bi);
+  // A call with no known target leaves its unknown callee's result in rax:
+  // a function ending in one (`call [rdx + 0x18]; ret`, a vtable dispatch)
+  // returns it when callers read rax.
+  const bool IsRax = grp(Reg) == grp(X86::RAX);
+  // A function that leaves only through tail jumps returns what its
+  // targets leave in rax, as widestWrite counts it (pugixml -Oz `assert(s);
+  // return strlen(s)` ends in `jmp strlen`). One with a plain `ret` too
+  // keeps the question to its own writes (a destructor that skips
+  // `jmp free` for an empty string returns nothing), and a lone `jmp`
+  // thunk is the thunk pass's (`operator delete` stays `void`).
+  bool TailOnly = false;
+  if (IsRax && !EveryPath) {
+    for (const Instr &I : F.Instrs)
+      TailOnly |= I.Flow != FlowKind::Branch && I.Flow != FlowKind::Trap;
+    for (const BasicBlock &B : F.Blocks)
+      TailOnly &= B.EndKind != BlockEnd::Return;
+  }
   for (size_t Bi = 0; Bi < N; ++Bi) {
     const BasicBlock &B = F.Blocks[Bi];
+    if (TailOnly && B.EndKind == BlockEnd::TailCall) {
+      Defs[Bi] = true;
+      continue;
+    }
     for (size_t i = B.InstrsBegin;
-         i < B.InstrsEnd && i < F.Instrs.size(); ++i)
-      if (anyWrite(insnInfo(F.Instrs[i].Inst, T), Reg)) {
+         i < B.InstrsEnd && i < F.Instrs.size(); ++i) {
+      const Instr &I = F.Instrs[i];
+      if (anyWrite(insnInfo(I.Inst, T), Reg) ||
+          (I.Flow == FlowKind::Call &&
+           (EveryPath || (IsRax && !I.HasTarget) ||
+            (CallWrites && CallWrites(I))))) {
         Defs[Bi] = true;
         break;
       }
+    }
   }
   bool Changed = true;
   while (Changed) {
@@ -1145,8 +1481,10 @@ static bool mustDefine(const Function &F, const McTables &T,
       bool Need;
       switch (B.EndKind) {
       case BlockEnd::Return:
-      case BlockEnd::TailCall:
         Need = true;
+        break;
+      case BlockEnd::TailCall:
+        Need = !EveryPath;
         break;
       case BlockEnd::Noreturn:
       case BlockEnd::UnresolvedIndirect:
@@ -1154,6 +1492,18 @@ static bool mustDefine(const Function &F, const McTables &T,
         Need = false;
         break;
       default:
+        if (EveryPath) {
+          // Undefined on some path: any successor still undefined.
+          Need = false;
+          for (const Edge &E : B.Edges) {
+            auto Succ = IndexOfStart.find(E.To.Value);
+            if (Succ != IndexOfStart.end() && MustIn[Succ->second]) {
+              Need = true;
+              break;
+            }
+          }
+          break;
+        }
         Need = !B.Edges.empty();
         for (const Edge &E : B.Edges) {
           auto Succ = IndexOfStart.find(E.To.Value);
@@ -1203,9 +1553,13 @@ static CallSites callSites(const Program &P, FnCache &Fns) {
   return Out;
 }
 
-/// Does any caller read `reg` right after a call to `callee`?
+/// Does any caller read `reg` right after a call to `callee`? A caller that
+/// returns right after the call (`call f; nop; add rsp, k; ret`) hands the
+/// result on: its own callers decide (`char peek() { return at(0); }` at
+/// -O0, the char is read two calls up).
 static bool callerReads(const CallSites &Sites, FnCache &Fns,
-                        const McTables &T, Va Callee, unsigned Reg) {
+                        const McTables &T, Va Callee, unsigned Reg,
+                        unsigned Depth = 0) {
   auto It = Sites.find(Callee);
   if (It == Sites.end())
     return false;
@@ -1217,28 +1571,109 @@ static bool callerReads(const CallSites &Sites, FnCache &Fns,
     if (!B)
       continue;
     size_t End = std::min(B->InstrsEnd, G->Instrs.size());
-    bool Killed = false;
-    for (size_t J = std::min<size_t>(Ii + 1, End); J < End && !Killed; ++J) {
-      const Instr &Nx = G->Instrs[J];
-      InsnInfo II = insnInfo(Nx.Inst, T);
-      for (const RegUse &U : II.Regs) {
-        if (grp(U.Reg) == grp(Reg) && U.Read)
-          return true;
-        // An overwriting write kills the call result: a later read
-        // observes the new value, not the return (mirrors
-        // callerReadWidth). Without this, vector setup code after a
-        // scalar call misattributes float returns (c-clang-o2avx main
-        // clobbers xmm0 five bytes after calling break_continue).
-        if (grp(U.Reg) == grp(Reg) && U.Write)
-          Killed = true;
+    // A tail jump (`strtod`: `xor r8d, r8d; jmp common_strtod_l`) returns
+    // the callee's value as its own: its callers decide.
+    bool Killed = false, Clobbered = false, LaterCall = false,
+         Returned = G->Instrs[Ii].Flow == FlowKind::Branch;
+    bool Read = false;
+    auto scan = [&](size_t From, size_t To) {
+      for (size_t J = From; J < To && !Killed; ++J) {
+        const Instr &Nx = G->Instrs[J];
+        InsnInfo II = insnInfo(Nx.Inst, T);
+        for (const RegUse &U : II.Regs) {
+          if (grp(U.Reg) == grp(Reg) && U.Read) {
+            Read = true;
+            return;
+          }
+          // An overwriting write kills the call result: a later read
+          // observes the new value, not the return (mirrors
+          // callerReadWidth). Without this, vector setup code after a
+          // scalar call misattributes float returns (c-clang-o2avx main
+          // clobbers xmm0 five bytes after calling break_continue).
+          if (grp(U.Reg) == grp(Reg) && U.Write)
+            Killed = true;
+        }
+        // A later call clobbers the integer return (rax) but not the
+        // vector return (xmm0): gcc -O2 `main` calls `sum_vec_d` then
+        // `cmp_vec` before `cvttsd2si r10d, xmm0` consumes the double.
+        if (Nx.Flow == FlowKind::Call && grp(Reg) != grp(X86::XMM0)) {
+          Clobbered = true;
+          return;
+        }
+        if (Nx.Flow == FlowKind::Call) {
+          LaterCall = true;
+          continue;
+        }
+        if (Nx.Flow == FlowKind::Return)
+          Returned = true;
       }
-      // A later call clobbers the integer return (rax) but not the
-      // vector return (xmm0): gcc -O2 `main` calls `sum_vec_d` then
-      // `cmp_vec` before `cvttsd2si r10d, xmm0` consumes the double.
-      if (Nx.Flow == FlowKind::Call && grp(Reg) != grp(X86::XMM0))
+    };
+    scan(std::min<size_t>(Ii + 1, End), End);
+    // A `jmp` to a shared epilogue (`call check; jmp L; ... L: add rsp,
+    // 0x38; ret`, fmt's `is_printable`) still returns the result.
+    const BasicBlock *Cur = B;
+    for (unsigned Hop = 0; Hop < 4 && !Read && !Returned && !Killed &&
+                           !Clobbered &&
+                           G->Instrs[Ii].Flow == FlowKind::Call;
+         ++Hop) {
+      const Instr &Last =
+          G->Instrs[std::min(Cur->InstrsEnd, G->Instrs.size()) - 1];
+      if (Last.Flow != FlowKind::Branch || !Last.HasTarget)
         break;
-      if (Nx.Flow == FlowKind::Call)
-        continue;
+      const BasicBlock *S = G->blockContaining(Last.Target);
+      if (!S || S->Start != Last.Target || S == B || S == Cur)
+        break;
+      scan(S->InstrsBegin, std::min(S->InstrsEnd, G->Instrs.size()));
+      Cur = S;
+    }
+    if (Read)
+      return true;
+    // Past a later call, the xmm0 the caller returns is that call's result
+    // (slint's `layout_info` derefs its item tree, then returns what `call
+    // rax` leaves): its own callers' reads say nothing about this callee.
+    if (Returned && !Killed && !Clobbered && !LaterCall && Depth < 4 &&
+        Start != Callee && callerReads(Sites, Fns, T, Start, Reg, Depth + 1))
+      return true;
+    // A float result can be read past a branch (`cmp rdi, 0x88; jne`, then
+    // `ucomisd xmm0, xmm6`): follow the call's block into the successors
+    // until something writes the register. Past another call, xmm0 may be
+    // that call's result (rust-o0 reads a float two calls later), so the
+    // walk only runs when this call is the last one and stops at calls.
+    if (grp(Reg) == grp(X86::XMM0) && !Killed && !Returned && !LaterCall &&
+        G->Instrs[Ii].Flow == FlowKind::Call) {
+      SmallVector<const BasicBlock *, 8> Work;
+      SmallPtrSet<const BasicBlock *, 16> Seen{B};
+      auto push = [&](const BasicBlock &From) {
+        for (const Edge &E : From.Edges) {
+          if (E.Kind == EdgeKind::TailCall)
+            continue;
+          const BasicBlock *S = G->blockContaining(E.To);
+          if (S && S->Start == E.To && Seen.insert(S).second)
+            Work.push_back(S);
+        }
+      };
+      push(*B);
+      while (!Work.empty() && Seen.size() <= 16) {
+        const BasicBlock *S = Work.pop_back_val();
+        bool Stop = false;
+        size_t SEnd = std::min(S->InstrsEnd, G->Instrs.size());
+        for (size_t J = S->InstrsBegin; J < SEnd && !Stop; ++J) {
+          InsnInfo II = insnInfo(G->Instrs[J].Inst, T);
+          for (const RegUse &U : II.Regs) {
+            if (grp(U.Reg) != grp(Reg))
+              continue;
+            if (U.Read)
+              return true;
+            if (U.Write)
+              Stop = true;
+          }
+          if (G->Instrs[J].Flow == FlowKind::Return ||
+              G->Instrs[J].Flow == FlowKind::Call)
+            Stop = true;
+        }
+        if (!Stop)
+          push(*S);
+      }
     }
   }
   return false;
@@ -1313,6 +1748,319 @@ static unsigned callsiteArgs(const Function &G, const McTables &T,
   return N;
 }
 
+/// Argument registers (rcx..r9 prefix) that hold a set value on every path
+/// into an indirect call: written since the last call on that path, or, with
+/// no call since entry, still the function's own argument. A register reload
+/// in a predecessor block (`mov rdx, [rdi + 0x28]` after each `call r8`)
+/// counts on its path only, so the block of the call alone undercounts.
+static unsigned definedCallArgs(const Function &G, const McTables &T,
+                                Va CallIp) {
+  const BasicBlock *B = G.blockContaining(CallIp);
+  if (!B)
+    return 0;
+  const size_t N = G.Blocks.size();
+  DenseMap<uint64_t, size_t> IndexOf;
+  for (size_t Bi = 0; Bi < N; ++Bi)
+    IndexOf.try_emplace(G.Blocks[Bi].Start.Value, Bi);
+  // Per block: the state at its end of each register (0 = killed by a call,
+  // 1 = written, 2 = untouched since the block's start).
+  auto Out = [&](size_t Bi, size_t Stop, uint8_t R[4]) {
+    for (int K = 0; K < 4; ++K)
+      R[K] = 2;
+    const BasicBlock &BB = G.Blocks[Bi];
+    size_t End = std::min({BB.InstrsEnd, G.Instrs.size(), Stop});
+    for (size_t i = BB.InstrsBegin; i < End; ++i) {
+      const Instr &Ins = G.Instrs[i];
+      if (Ins.Flow == FlowKind::Call) {
+        for (int K = 0; K < 4; ++K)
+          R[K] = 0;
+        continue;
+      }
+      for (const RegUse &U : insnInfo(Ins.Inst, T).Regs)
+        for (int K = 0; K < 4; ++K)
+          if (U.Write && grp(U.Reg) == GRP[K])
+            R[K] = 1;
+    }
+  };
+  // Predecessors, from the successor edges.
+  std::vector<SmallVector<size_t, 2>> Preds(N);
+  for (size_t Bi = 0; Bi < N; ++Bi)
+    for (const Edge &E : G.Blocks[Bi].Edges)
+      if (auto It = IndexOf.find(E.To.Value); It != IndexOf.end())
+        Preds[It->second].push_back(Bi);
+  size_t CallBlock = IndexOf.lookup(B->Start.Value);
+  size_t CallIndex = 0;
+  for (size_t i = B->InstrsBegin; i < std::min(B->InstrsEnd, G.Instrs.size()); ++i)
+    if (G.Instrs[i].Addr == CallIp)
+      CallIndex = i;
+  // Defined[b][k]: register k is set on every path from entry to b's end.
+  std::vector<std::array<uint8_t, 4>> Local(N);
+  for (size_t Bi = 0; Bi < N; ++Bi) {
+    uint8_t R[4];
+    Out(Bi, SIZE_MAX, R);
+    std::copy(R, R + 4, Local[Bi].begin());
+  }
+  const size_t Entry = IndexOf.lookup(G.Start.Value);
+  std::vector<std::array<bool, 4>> Def(N, {true, true, true, true});
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (size_t Bi = 0; Bi < N; ++Bi) {
+      std::array<bool, 4> In{true, true, true, true};
+      if (Bi == Entry || Preds[Bi].empty())
+        In = {true, true, true, true};
+      else
+        for (size_t P : Preds[Bi])
+          for (int K = 0; K < 4; ++K)
+            In[K] = In[K] && Def[P][K];
+      std::array<bool, 4> O;
+      for (int K = 0; K < 4; ++K)
+        O[K] = Local[Bi][K] == 1 || (Local[Bi][K] == 2 && In[K]);
+      if (O != Def[Bi]) {
+        Def[Bi] = O;
+        Changed = true;
+      }
+    }
+  }
+  std::array<bool, 4> In{true, true, true, true};
+  if (CallBlock != Entry && !Preds[CallBlock].empty())
+    for (size_t P : Preds[CallBlock])
+      for (int K = 0; K < 4; ++K)
+        In[K] = In[K] && Def[P][K];
+  uint8_t R[4];
+  Out(CallBlock, CallIndex, R);
+  unsigned Count = 0;
+  while (Count < 4 && (R[Count] == 1 || (R[Count] == 2 && In[Count])))
+    ++Count;
+  return Count;
+}
+
+/// Stack arguments seen stored before a call site: the outgoing slots
+/// `[rsp + 0x20 + 8k]` written in the call's block since the previous
+/// call, directly or through a copy of rsp (clang -O0: `mov rax, rsp;
+/// mov [rax + 0x20], edx`). A slot the caller reads back before the call is
+/// one of its locals (clang -O0 places them right above the home area when
+/// no callee takes stack arguments), and arguments fill the slots from the
+/// first one up. Returns the number of leading slots written.
+static unsigned callsiteStackArgs(const Function &G, const McTables &T,
+                                  Va CallIp) {
+  const BasicBlock *B = G.blockContaining(CallIp);
+  if (!B)
+    return 0;
+  uint32_t Written = 0;
+  unsigned RspCopy = 0;
+  auto SlotOf = [&](const MemOp &M) -> int {
+    if ((M.Base == X86::RSP || (RspCopy && M.Base == RspCopy)) &&
+        M.Index == 0 && M.Disp >= 0x20 && M.Disp < 0x20 + 8 * 16 &&
+        M.Disp % 8 == 0)
+      return int((M.Disp - 0x20) / 8);
+    return -1;
+  };
+  size_t End = std::min(B->InstrsEnd, G.Instrs.size());
+  for (size_t i = B->InstrsBegin; i < End; ++i) {
+    const Instr &Ins = G.Instrs[i];
+    if (Ins.Addr == CallIp)
+      break;
+    if (Ins.Flow == FlowKind::Call) {
+      Written = 0;
+      RspCopy = 0;
+      continue;
+    }
+    InsnInfo II = insnInfo(Ins.Inst, T);
+    for (const MemOp &M : II.Mems)
+      if (int K = SlotOf(M); K >= 0) {
+        if (II.MemWrite)
+          Written |= 1u << K;
+        else
+          Written &= ~(1u << K);
+      }
+    const MCInst &MI = Ins.Inst;
+    if (T.MII->getName(MI.getOpcode()) == "MOV64rr" &&
+        MI.getOperand(1).getReg() == X86::RSP)
+      RspCopy = MI.getOperand(0).getReg();
+    else if (RspCopy && anyWrite(II, RspCopy))
+      RspCopy = 0;
+  }
+  unsigned Count = 0;
+  while (Count < 16 && (Written >> Count & 1))
+    ++Count;
+  return Count;
+}
+
+/// The bare symbol imported through IAT slot `Slot` ("memcpy" for
+/// "VCRUNTIME140.dll!memcpy"); empty when unknown or imported by ordinal.
+static StringRef importSymbol(const Program &P, Va Slot) {
+  if (!P.Externs)
+    return {};
+  auto It = P.Externs->find(Slot);
+  if (It == P.Externs->end())
+    return {};
+  StringRef Sym = It->second.Name;
+  if (auto [Dll, Bare] = Sym.split('!'); !Bare.empty())
+    Sym = Bare;
+  return Sym.split('#').first;
+}
+
+/// `Signatures::ArgCopies` of one function: a call anywhere in it that
+/// reaches `memcpy`, `memmove` or `memset` (through the IAT or an import
+/// thunk) with a constant length in r8 and a register parameter's incoming
+/// value as its destination or source. The entry block follows each
+/// parameter through register copies and frame spills, past a stack probe.
+/// A spill slot keeps its parameter in every later block when no other
+/// instruction writes it or takes its address and its base register is not
+/// rewritten: rustc -O0 reloads the argument there after a call or an enum
+/// branch (`Handle::spawn`'s `test [rcx], 1; je`, then a 0x4a8-byte
+/// future copy on each arm).
+static std::vector<std::pair<unsigned, uint64_t>>
+argCopies(const Program &P, const Function &F, const Signature &Sig,
+          const std::map<Va, Va> &Thunks, const McTables &T) {
+  std::vector<std::pair<unsigned, uint64_t>> Out;
+  // Register group -> the argument slot it holds, or a constant.
+  DenseMap<unsigned, unsigned> Arg, Params;
+  DenseMap<unsigned, int64_t> Const;
+  // `[base + disp]` -> the argument slot spilled there.
+  std::map<std::pair<unsigned, int64_t>, unsigned> Spill;
+  for (const Param &P_ : Sig.Params)
+    if (!P_.Float && P_.Loc.Tag == ParamLoc::Kind::Reg)
+      if (unsigned K = argSlot(P_); K < 4)
+        Params[GRP[K]] = K;
+  auto EntryB = llvm::find_if(F.Blocks, [&](const BasicBlock &B) {
+    return B.InstrsBegin < F.Instrs.size() && F.Instrs[B.InstrsBegin].Addr == F.Start;
+  });
+  if (Params.empty() || EntryB == F.Blocks.end())
+    return Out;
+  auto dropSpills = [&](auto Pred) {
+    for (auto It = Spill.begin(); It != Spill.end();)
+      It = Pred(It->first) ? Spill.erase(It) : std::next(It);
+  };
+  auto overlaps = [](const std::pair<unsigned, int64_t> &S, const MemOp &M, int64_t Bytes) {
+    return S.first == grp(M.Base) &&
+           (M.Index || (S.second < M.Disp + Bytes && M.Disp < S.second + 8));
+  };
+  auto end = [&](const BasicBlock &B) { return std::min(B.InstrsEnd, F.Instrs.size()); };
+  // One instruction of a block; `Entry` records parameter spills.
+  auto step = [&](size_t I, bool Entry) {
+    const Instr &Ins = F.Instrs[I];
+    const MCInst &MI = Ins.Inst;
+    if (Ins.Flow == FlowKind::Call) {
+      StringRef R;
+      if (Ins.HasTarget) {
+        if (auto Thunk = Thunks.find(Ins.Target); Thunk != Thunks.end())
+          R = importSymbol(P, Thunk->second);
+      } else if (Ins.HasMemTarget) {
+        R = importSymbol(P, Ins.MemTarget);
+      }
+      auto Len = Const.find(X86::R8);
+      if ((R == "memcpy" || R == "memmove" || R == "memset") && Len != Const.end() &&
+          Len->second > 0 && Len->second <= (int64_t(1) << 20)) {
+        auto add = [&](unsigned Reg) {
+          auto A = Arg.find(Reg);
+          if (A != Arg.end() && !llvm::is_contained(Out, std::pair{A->second, uint64_t(Len->second)}))
+            Out.push_back({A->second, uint64_t(Len->second)});
+        };
+        add(X86::RCX);
+        if (R != "memset")
+          add(X86::RDX);
+      }
+      // Win64 volatile registers; the stack probe changes only rax.
+      const bool Probe = Ins.HasTarget && probeCall(F, I, T);
+      for (unsigned G : {X86::RAX, X86::RCX, X86::RDX, X86::R8, X86::R9, X86::R10, X86::R11})
+        if (!Probe || G == X86::RAX) {
+          Arg.erase(G);
+          Const.erase(G);
+        }
+      return;
+    }
+    const InsnInfo II = insnInfo(MI, T);
+    // A memory write ends what the frame slots it overlaps held.
+    if (Entry && II.MemWrite)
+      for (const MemOp &M : II.Mems)
+        dropSpills([&](const auto &S) { return overlaps(S, M, std::max(1u, II.MemBits / 8)); });
+    StringRef Name = T.MII->getName(MI.getOpcode());
+    unsigned Dst = 0;
+    std::optional<unsigned> NewArg;
+    std::optional<int64_t> NewConst;
+    // The spill slot a parameter is stored to, and that parameter's slot.
+    std::optional<std::pair<std::pair<unsigned, int64_t>, unsigned>> NewSpill;
+    if (Name == "MOV64rr" || Name == "MOV64rr_REV") {
+      Dst = grp(MI.getOperand(0).getReg());
+      const unsigned Src = grp(MI.getOperand(1).getReg());
+      if (auto A = Arg.find(Src); A != Arg.end())
+        NewArg = A->second;
+      if (auto C = Const.find(Src); C != Const.end())
+        NewConst = C->second;
+    } else if (Name == "MOV32ri" || Name == "MOV64ri32" || Name == "MOV64ri") {
+      Dst = grp(MI.getOperand(0).getReg());
+      if (std::optional<int64_t> Imm = lastImm(MI, T))
+        NewConst = Name == "MOV32ri" ? int64_t(uint32_t(*Imm)) : *Imm;
+    } else if (Name == "MOV64rm" && II.Mems.size() == 1 && !II.Mems[0].Index) {
+      Dst = grp(MI.getOperand(0).getReg());
+      if (auto S = Spill.find({grp(II.Mems[0].Base), II.Mems[0].Disp}); S != Spill.end())
+        NewArg = S->second;
+    } else if (Entry && Name == "MOV64mr" && II.Mems.size() == 1 && !II.Mems[0].Index) {
+      if (auto A = Arg.find(grp(MI.getOperand(X86::AddrNumOperands).getReg()));
+          A != Arg.end())
+        NewSpill = {{grp(II.Mems[0].Base), II.Mems[0].Disp}, A->second};
+    }
+    // A written register loses its value and the spills addressed through it.
+    for (const RegUse &U : II.Regs)
+      if (U.Write) {
+        const unsigned G = grp(U.Reg);
+        Arg.erase(G);
+        Const.erase(G);
+        if (Entry)
+          dropSpills([&](const auto &S) { return S.first == G; });
+      }
+    if (NewArg)
+      Arg[Dst] = *NewArg;
+    if (NewConst)
+      Const[Dst] = *NewConst;
+    if (NewSpill)
+      Spill[NewSpill->first] = NewSpill->second;
+  };
+  Arg = Params;
+  for (size_t I = EntryB->InstrsBegin; I < end(*EntryB); ++I)
+    step(I, true);
+  // Later blocks keep a spill no instruction outside the entry block
+  // writes or rebases and none addresses (`lea rcx, [rbp + 0x10]`). An
+  // epilogue (`add rsp, 0x9c8; pop rbp; ret`) rebases nothing that runs.
+  for (const BasicBlock &B : F.Blocks) {
+    const bool IsEntry = &B == &*EntryB;
+    const bool Exit = end(B) > B.InstrsBegin && F.Instrs[end(B) - 1].Flow == FlowKind::Return;
+    for (size_t I = B.InstrsBegin; I < end(B) && !Spill.empty(); ++I) {
+      const Instr &Ins = F.Instrs[I];
+      const MCInst &MI = Ins.Inst;
+      if (T.MII->getName(MI.getOpcode()).starts_with("LEA") && MI.getNumOperands() > 4 &&
+          MI.getOperand(1).isReg() && MI.getOperand(4).isImm()) {
+        const unsigned Base = grp(MI.getOperand(1).getReg());
+        const int64_t Disp = MI.getOperand(4).getImm();
+        dropSpills([&](const auto &S) { return S.first == Base && S.second == Disp; });
+      }
+      if (IsEntry)
+        continue;
+      const InsnInfo II = insnInfo(MI, T);
+      if (II.MemWrite)
+        for (const MemOp &M : II.Mems)
+          dropSpills([&](const auto &S) { return overlaps(S, M, std::max(1u, II.MemBits / 8)); });
+      // A call moves rsp and restores it.
+      if (!Exit)
+        for (const RegUse &U : II.Regs)
+          if (U.Write && !(Ins.Flow == FlowKind::Call && grp(U.Reg) == X86::RSP)) {
+            const unsigned G = grp(U.Reg);
+            dropSpills([&](const auto &S) { return S.first == G; });
+          }
+    }
+  }
+  for (const BasicBlock &B : F.Blocks) {
+    if (&B == &*EntryB)
+      continue;
+    Arg.clear();
+    Const.clear();
+    for (size_t I = B.InstrsBegin; I < end(B); ++I)
+      step(I, false);
+  }
+  return Out;
+}
+
 } // end anonymous namespace
 
 //==--------------------------------------------------------------------==//
@@ -1328,6 +2076,9 @@ Signatures analyzeSignatures(const Program &P, const Disasm &Dis) {
   static const unsigned Watched[8] = {X86::RCX,  X86::RDX,  X86::R8,
                                       X86::R9,   X86::XMM0, X86::XMM1,
                                       X86::XMM2, X86::XMM3};
+  // Argument registers each body reads before writing: a parameter the
+  // function itself consumes, as opposed to one inferred from its callers.
+  std::map<Va, RegSet> BodyReads;
 
   for (const auto &[Start, Rec] : P.Functions) {
     const Function *Fp = Fns.get(Start);
@@ -1342,11 +2093,17 @@ Signatures analyzeSignatures(const Program &P, const Disasm &Dis) {
     RegSet EntryLive;
     if (!Live.empty())
       EntryLive = Live[entryBlock(F)];
+    BodyReads[F.Start] = EntryLive;
 
     VarArgsInfo VarArgs =
         detectVarArgs(F, T, Frame ? &*Frame : nullptr);
     Signature Sig;
     Sig.VarArgs = VarArgs.Detected;
+    // Win64 passes arguments by position: the K-th one in GRP[K]/XRP[K],
+    // the fifth on at [rsp+0x28]. A parameter the body never reads still
+    // holds its position, so the signature keeps every slot below the last
+    // one read; dropping it would shift the later arguments down a slot.
+    std::optional<Param> ByPosition[4];
     for (int K = 0; K < 4; ++K) {
       unsigned R = GRP[K], Xr = XRP[K];
       bool IntLive = EntryLive.count(R);
@@ -1357,22 +2114,52 @@ Signatures analyzeSignatures(const Program &P, const Disasm &Dis) {
         ReadBits = widestRead(F, T, R,
                               VarArgs.Detected ? &VarArgs.Spills : nullptr,
                               &HasSemanticRead);
-      if (VarArgs.Detected && !HasSemanticRead)
-        IntLive = false;
+      // A variadic function spills rdx/r8/r9 to their home slots and reads
+      // its arguments back through a va_list over them: those spills carry
+      // the caller's arguments, so the registers stay full-width parameters.
+      if (VarArgs.Detected && IntLive && !HasSemanticRead)
+        ReadBits = 64;
       if (XmmLive && !IntLive) {
         Param P_;
         P_.Loc = ParamLoc::reg(Xr);
-        P_.Bits = 128;
+        P_.Bits = floatParamBits(F, T, Xr);
         P_.Float = true;
-        Sig.Params.push_back(P_);
+        ByPosition[K] = P_;
       } else if (IntLive) {
         Param P_;
         P_.Loc = ParamLoc::reg(R);
         P_.Bits = ReadBits;
-        Sig.Params.push_back(P_);
+        ByPosition[K] = P_;
       }
     }
-    for (auto &[Off, Bits] : stackArgs(F, T, Frame ? &*Frame : nullptr)) {
+    auto StackParams = stackArgs(F, T, Frame ? &*Frame : nullptr);
+    int Last = StackParams.empty() ? -1 : 3;
+    for (int K = 0; K < 4; ++K)
+      if (ByPosition[K])
+        Last = std::max(Last, K);
+    for (int K = 0; K <= Last; ++K) {
+      if (!ByPosition[K]) {
+        Param P_;
+        P_.Loc = ParamLoc::reg(GRP[K]);
+        P_.Bits = 64;
+        ByPosition[K] = P_;
+      }
+      Sig.Params.push_back(*ByPosition[K]);
+    }
+    // A 16-byte read (`movaps xmm6, [rsp + 0xa0]` forwarding a locale and a
+    // va_list together) covers two argument slots: Win64 passes each
+    // argument in its own 8-byte slot.
+    std::map<int64_t, unsigned> Slots;
+    for (auto &[Off, Bits] : StackParams) {
+      if (Bits <= 64) {
+        unsigned &B = Slots[Off];
+        B = std::max(B, Bits);
+        continue;
+      }
+      for (unsigned K = 0; K < Bits / 64; ++K)
+        Slots[Off + 8 * K] = 64;
+    }
+    for (auto &[Off, Bits] : Slots) {
       Param P_;
       P_.Loc = ParamLoc::stack(Off);
       P_.Bits = Bits;
@@ -1390,8 +2177,21 @@ Signatures analyzeSignatures(const Program &P, const Disasm &Dis) {
     bool RaxRet = mustDefine(F, T, X86::RAX) &&
                   (Exported || NoCallers ||
                    callerReads(Sites, Fns, T, F.Start, X86::RAX));
-    bool XmmRet = mustDefine(F, T, X86::XMM0) &&
-                  callerReads(Sites, Fns, T, F.Start, X86::XMM0);
+    // A float return needs xmm0 written on every path: vector code leaves
+    // xmm0 dirty on the paths that compute an integer result in eax
+    // (c-clang-o2 sum: SSE reduction, `movd eax, xmm0`, early `xor eax,
+    // eax; ret` with xmm0 untouched). An xmm0 parameter is already a value
+    // on entry, so a path that returns it unchanged still counts.
+    bool XmmDefined = EntryLive.count(XRP[0])
+                          ? mustDefine(F, T, X86::XMM0)
+                          : mustDefine(F, T, X86::XMM0, /*EveryPath=*/true);
+    // With no call site to ask (reached by a tail jump or from outside),
+    // the register the return paths write last decides (`common_strtod`
+    // ends in `movsd xmm0, [rsp + 0x60]; ret`).
+    bool XmmRet = XmmDefined &&
+                  (callerReads(Sites, Fns, T, F.Start, X86::XMM0) ||
+                   ((Exported || NoCallers) &&
+                    lastReturnWrite(F, T) == X86::XMM0));
     // Return width: what callers actually read post-call when narrower
     // than the widest write; otherwise the widest write feeding rets.
     unsigned RaxRetBits = 0;
@@ -1399,16 +2199,47 @@ Signatures analyzeSignatures(const Program &P, const Disasm &Dis) {
       unsigned W = widestWrite(F, T, X86::RAX);
       unsigned C = callerReadWidth(Sites, Fns, T, F.Start, X86::RAX);
       RaxRetBits = (C > 0 && C < W) ? C : W;
+      // widestWrite sees only the ret blocks' own writes: a bare `ret`
+      // after a 64-bit load elsewhere leaves just the `xor eax, eax` path
+      // (pugixml -Oz `first_element`, read with `test rax, rax`). A 32-bit
+      // write zero-extends, so a 64-bit read by the callers is exact.
+      if (W == 32 && C == 64)
+        RaxRetBits = 64;
       // With no observed caller width (export or callerless API), keep
       // the full 64-bit register: the safe direction for pointers and
       // longs, and harmless for i32 values (low bits identical).
       if ((Exported || NoCallers) && C == 0)
         RaxRetBits = 64;
     }
+    // Both registers hold a value at every ret: vector code leaves xmm0
+    // dirty, so the result is whichever one the paths write last
+    // (c-clang-o2avx2 `arrays`: the vector stores, then `cvttsd2si` and
+    // `add eax` before the epilogue).
+    // A body that writes no xmm0 itself only passes on a callee's value
+    // (a call or a tail jump fills it).
+    bool WritesXmm0 = false;
+    for (const Instr &Ins : F.Instrs)
+      if (Ins.Flow != FlowKind::Call)
+        for (const RegUse &U : insnInfo(Ins.Inst, T).Regs)
+          WritesXmm0 |= U.Write && grp(U.Reg) == grp(X86::XMM0);
+    // With callers reading both, such a body says nothing for xmm0: rax
+    // decides (pugixml -Oz `assert(s); return strlen(s)` ends in `jmp
+    // strlen`, and a caller passes rax on as an argument).
+    if (XmmRet && RaxRet &&
+        (!WritesXmm0 || lastReturnWrite(F, T) == X86::RAX))
+      XmmRet = false;
     if (XmmRet) {
       Sig.HasRet = true;
       Sig.Ret.Float = true;
-      Sig.Ret.Bits = std::clamp(widestWrite(F, T, X86::XMM0), 32u, 128u);
+      // Passing a callee's value through (pugixml's `get_value_double` is
+      // `return strtod(s, 0)`): the width is what its callers read
+      // (`movsd` = 64), a double when none says.
+      unsigned W = widestWrite(F, T, X86::XMM0);
+      if (!WritesXmm0) {
+        unsigned C = callerReadWidth(Sites, Fns, T, F.Start, X86::XMM0);
+        W = C ? C : 64;
+      }
+      Sig.Ret.Bits = std::clamp(W, 32u, 128u);
     } else if (RaxRet) {
       Sig.HasRet = true;
       Sig.Ret.Bits = std::clamp(RaxRetBits, 8u, 64u);
@@ -1442,6 +2273,11 @@ do {
       continue;
     const Instr *TailJump = nullptr;
     const Instr *WrapCall = nullptr;
+    // A body that runs into another function's range tail-calls it
+    // without a `jmp` (ring's perlasm prologue saves rdi/rsi, then `.pdata`
+    // opens the body at `$L$SEH_begin`).
+    std::optional<Va> FallInto;
+    bool ChunkChain = false;
     // Tail jump: straight-line body ending in an unconditional branch.
     // Wrapper call: straight-line body (calls allowed) whose last call
     // leaves rax/xmm0 untouched until the end, so the function returns
@@ -1452,8 +2288,15 @@ do {
       const Instr &Last = F->Instrs.back();
       bool Straight = true;
       for (size_t I = 0; I + 1 < F->Instrs.size(); ++I) {
-        FlowKind Fl = F->Instrs[I].Flow;
-        if (Fl != FlowKind::None && Fl != FlowKind::Call) {
+        const Instr &Ins = F->Instrs[I];
+        // A `jmp` to the next listed instruction chains two chunks of
+        // one body (a folded thunk: `jmp 0x14006c5d0; jmp free_base`).
+        if (Ins.Flow == FlowKind::Branch && Ins.HasTarget &&
+            Ins.Target == F->Instrs[I + 1].Addr) {
+          ChunkChain = true;
+          continue;
+        }
+        if (Ins.Flow != FlowKind::None && Ins.Flow != FlowKind::Call) {
           Straight = false;
           break;
         }
@@ -1463,6 +2306,14 @@ do {
       if (Last.Flow == FlowKind::Branch && Last.HasTarget &&
           Last.Target != Start) {
         TailJump = &Last;
+      } else if (Last.Flow == FlowKind::None &&
+                 llvm::any_of(F->Blocks, [&](const BasicBlock &B) {
+                   return llvm::any_of(B.Edges, [&](const Edge &E) {
+                     return E.Kind == EdgeKind::TailCall &&
+                            E.To == Last.nextVa();
+                   });
+                 })) {
+        FallInto = Last.nextVa();
       } else {
         const Instr *LastCall = nullptr;
         for (const Instr &Ins : F->Instrs)
@@ -1492,16 +2343,20 @@ do {
         }
       }
     }
-    if (!TailJump && !WrapCall)
+    if (!TailJump && !WrapCall && !FallInto)
       continue;
-    Va TargetVa = TailJump ? TailJump->Target : WrapCall->Target;
+    Va TargetVa = TailJump  ? TailJump->Target
+                  : FallInto ? *FallInto
+                             : WrapCall->Target;
     auto Target = Out.Funcs.find(TargetVa);
     if (Target == Out.Funcs.end())
       continue;
     // The return below forwards even when the target takes no ABI
     // registers; only the parameter loop needs a non-empty list.
     const Function *Body = Fns.get(TargetVa);
-    const Instr &Jump = TailJump ? *TailJump : *WrapCall;
+    // The instructions before the transfer: all of them when the body
+    // falls into the target, all but the `jmp` or last call otherwise.
+    const size_t BodyEnd = FallInto ? F->Instrs.size() : F->Instrs.size() - 1;
     bool Added = false;
     for (const Param &P_ : Target->second.Params) {
       if (P_.Loc.Tag != ParamLoc::Kind::Reg)
@@ -1515,7 +2370,7 @@ do {
 
       unsigned Input = P_.Loc.Reg;
       bool Mapped = true;
-      for (size_t I = F->Instrs.size() - 1; I > 0; --I) {
+      for (size_t I = BodyEnd; I > 0; --I) {
         const MCInst &MI = F->Instrs[I - 1].Inst;
         InsnInfo II = insnInfo(MI, T);
         bool WritesInput = false;
@@ -1551,6 +2406,24 @@ do {
         Added = true;
       }
     }
+    // A tail jump that leaves rsp where it was on entry hands the target
+    // the caller's stack arguments too (ring's `ChaCha20_ctr32` reads its
+    // block counter at `[rsp + 0x28]`).
+    if (!WrapCall) {
+      bool MovesRsp = false;
+      for (size_t I = 0; I < BodyEnd && !MovesRsp; ++I) {
+        MovesRsp |= F->Instrs[I].Flow == FlowKind::Call;
+        for (const RegUse &U : insnInfo(F->Instrs[I].Inst, T).Regs)
+          MovesRsp |= U.Write && grp(U.Reg) == grp(X86::RSP);
+      }
+      for (const Param &P_ : Target->second.Params)
+        if (!MovesRsp && P_.Loc.isStack() &&
+            llvm::none_of(Sig.Params,
+                          [&](const Param &Q) { return Q.Loc == P_.Loc; })) {
+          Sig.Params.push_back(P_);
+          Added = true;
+        }
+    }
     // A tail jump forwards the target's return even when no parameter
     // needed forwarding (zlib `crc32_z` wrapper only narrows r8d). The
     // jump transfers control with the return register intact, so the
@@ -1560,7 +2433,10 @@ do {
     // target must-defines it, both functions return (cpp-clang-o2
     // `sum_vec`, whose only caller ignores eax but whose target
     // must-defines it on every path to ret).
-    if (!Sig.HasRet) {
+    // A thunk that only became one through a chunk chain forwards its
+    // arguments; its return stays what the analysis found (the `operator
+    // delete` thunk keeps `void`, as the compiler's IR has it).
+    if (!Sig.HasRet && !ChunkChain) {
       bool BodyRax = mustDefine(*F, T, X86::RAX) &&
                      callerReads(Sites, Fns, T, Start, X86::RAX);
       bool TargetRax = Body && mustDefine(*Body, T, X86::RAX) &&
@@ -1605,40 +2481,291 @@ do {
     }
     if (!Added)
       continue;
-    Sig.HasRet = Target->second.HasRet;
-    Sig.Ret = Target->second.Ret;
-    if (!Sig.Ret.Float && Sig.HasRet) {
-      unsigned TC = callerReadWidth(Sites, Fns, T, Start, X86::RAX);
-      if (TC > 0 && TC < Sig.Ret.Bits)
-        Sig.Ret.Bits = std::clamp(TC, 8u, 64u);
+    if (!ChunkChain) {
+      Sig.HasRet = Target->second.HasRet;
+      Sig.Ret = Target->second.Ret;
+      if (!Sig.Ret.Float && Sig.HasRet) {
+        unsigned TC = callerReadWidth(Sites, Fns, T, Start, X86::RAX);
+        if (TC > 0 && TC < Sig.Ret.Bits)
+          Sig.Ret.Bits = std::clamp(TC, 8u, 64u);
+      }
+      Sig.Noreturn = Target->second.Noreturn;
     }
-    Sig.Noreturn = Target->second.Noreturn;
     Sig.VarArgs = Target->second.VarArgs;
     std::stable_sort(Sig.Params.begin(), Sig.Params.end(),
                      [](const Param &A, const Param &B) {
-                       auto Slot = [](const Param &P_) {
-                         for (unsigned K = 0; K < 4; ++K)
-                           if (P_.Loc.Tag == ParamLoc::Kind::Reg &&
-                               P_.Loc.Reg == GRP[K])
-                             return K;
-                         return 4u;
-                       };
-                       return Slot(A) < Slot(B);
+                       return argSlot(A) < argSlot(B);
                      });
     ThunkChanged = true;
   }
 } while (ThunkChanged);
 
+// A function whose every return path last leaves rax to a call of a
+// function that returns (`strlength(s) { assert(s); return strlen(s); }`
+// at -O0: `call strlen; nop; ret`) returns that value when its callers read
+// rax. Branches (the assert) keep the wrapper rule above from applying.
+for (bool Changed = true; Changed;) {
+  Changed = false;
+  for (auto &[Start, Sig] : Out.Funcs) {
+    if (Sig.HasRet || Sig.Noreturn ||
+        Sig.SigSource != Signature::Source::Inferred)
+      continue;
+    const Function *F = Fns.get(Start);
+    if (!F || F->IsNoreturn)
+      continue;
+    auto Returns = [&](const Instr &I) {
+      if (!I.HasTarget)
+        return false;
+      auto It = Out.Funcs.find(I.Target);
+      return It != Out.Funcs.end() && It->second.HasRet &&
+             !It->second.Ret.Float;
+    };
+    if (!mustDefine(*F, T, X86::RAX, false, Returns) ||
+        !callerReads(Sites, Fns, T, Start, X86::RAX))
+      continue;
+    Sig.HasRet = true;
+    Sig.Ret.Bits = std::clamp(widestWrite(*F, T, X86::RAX), 8u, 64u);
+    Changed = true;
+  }
+}
+
+// A function that returns a value and also leaves through a direct tail
+// jump returns the target's rax on that path, so the target returns when it
+// defines rax on every path to its `ret`. tracing's `event_enabled` (`xor
+// eax, eax; ret` when the filter lock is poisoned, else `jmp
+// registry::event_enabled`) sits behind a `dyn Subscriber` slot, so no call
+// site asks for the registry's `setne al`; without it every event was
+// filtered out. A void jumper (a `drop_glue` ending in `jmp dealloc`) says
+// nothing about its target.
+for (bool Changed = true; Changed;) {
+  Changed = false;
+  for (auto &[Start, Sig] : Out.Funcs) {
+    if (!Sig.HasRet || Sig.Ret.Float || Sig.Noreturn)
+      continue;
+    const Function *F = Fns.get(Start);
+    if (!F)
+      continue;
+    for (const Instr &I : F->Instrs) {
+      if ((I.Flow != FlowKind::Branch && I.Flow != FlowKind::CondBranch) ||
+          !I.HasTarget || I.Target == Start || F->blockContaining(I.Target))
+        continue;
+      auto Target = Out.Funcs.find(I.Target);
+      if (Target == Out.Funcs.end() || Target->second.HasRet ||
+          Target->second.Noreturn ||
+          Target->second.SigSource != Signature::Source::Inferred)
+        continue;
+      const Function *Body = Fns.get(I.Target);
+      if (!Body || Body->IsNoreturn || !mustDefine(*Body, T, X86::RAX))
+        continue;
+      Target->second.HasRet = true;
+      Target->second.Ret.Bits =
+          std::clamp(widestWrite(*Body, T, X86::RAX), 8u, 64u);
+      Changed = true;
+    }
+  }
+}
+
+// Forwarding: a direct call reads its register arguments; one that no path
+// from the entry has written (or passed through an earlier call) is the
+// function's own parameter, handed on untouched (a `&mut self, s: &str`
+// method calls its worker with `s` still in rdx:r8, and its only callers
+// are indirect, so no call site backfills it; yaml's `if (empty) return;
+// return worker(first, rdx)` forwards rdx past a branch).
+bool EntryChanged;
+do {
+  EntryChanged = false;
+  for (auto &[Start, Sig] : Out.Funcs) {
+    const Function *F = Fns.get(Start);
+    if (!F || Sig.VarArgs)
+      continue;
+    const size_t NB = F->Blocks.size();
+    size_t EntryIdx = NB;
+    std::map<Va, size_t> BlockAt;
+    for (size_t Bi = 0; Bi < NB; ++Bi) {
+      BlockAt[F->Blocks[Bi].Start] = Bi;
+      if (F->Blocks[Bi].Start == Start)
+        EntryIdx = Bi;
+    }
+    if (EntryIdx == NB)
+      continue;
+    // A block's effect on the four integer argument registers: written
+    // (or clobbered by a call) somewhere in it.
+    auto Writes = [&](const Instr &Ins, std::array<bool, 4> &W) {
+      if (Ins.Flow == FlowKind::Call) {
+        W.fill(true);
+        return;
+      }
+      InsnInfo II = insnInfo(Ins.Inst, T);
+      for (const RegUse &U : II.Regs)
+        if (U.Write)
+          for (unsigned K = 0; K < 4; ++K)
+            if (grp(U.Reg) == grp(GRP[K]))
+              W[K] = true;
+    };
+    // Dirty-at-entry per block: some path from the function entry wrote it.
+    std::vector<std::array<bool, 4>> In(NB, {false, false, false, false});
+    std::vector<bool> Reached(NB, false);
+    Reached[EntryIdx] = true;
+    for (bool Grew = true; Grew;) {
+      Grew = false;
+      for (size_t Bi = 0; Bi < NB; ++Bi) {
+        if (!Reached[Bi])
+          continue;
+        const BasicBlock &B = F->Blocks[Bi];
+        std::array<bool, 4> Out_ = In[Bi];
+        for (size_t I = B.InstrsBegin; I < B.InstrsEnd && I < F->Instrs.size(); ++I)
+          Writes(F->Instrs[I], Out_);
+        for (const Edge &E : B.Edges) {
+          if (E.Kind == EdgeKind::TailCall)
+            continue;
+          auto It = BlockAt.find(E.To);
+          if (It == BlockAt.end())
+            continue;
+          size_t Si = It->second;
+          bool Changed_ = !Reached[Si];
+          Reached[Si] = true;
+          for (unsigned K = 0; K < 4; ++K)
+            if (Out_[K] && !In[Si][K]) {
+              In[Si][K] = true;
+              Changed_ = true;
+            }
+          Grew |= Changed_;
+        }
+      }
+    }
+    bool Added = false;
+    for (size_t Bi = 0; Bi < NB; ++Bi) {
+      if (!Reached[Bi])
+        continue;
+      const BasicBlock &B = F->Blocks[Bi];
+      std::array<bool, 4> Written = In[Bi];
+      for (size_t I = B.InstrsBegin; I < B.InstrsEnd && I < F->Instrs.size(); ++I) {
+        const Instr &Ins = F->Instrs[I];
+        // A tail jump (pugixml -Oz `je push_back_grow` from `push_back`)
+        // hands the callee the registers it never touched, like a call.
+        const bool TailJump = (Ins.Flow == FlowKind::Branch ||
+                               Ins.Flow == FlowKind::CondBranch) &&
+                              Ins.HasTarget &&
+                              Ins.Target != Start &&
+                              !BlockAt.count(Ins.Target) &&
+                              P.Functions.count(Ins.Target);
+        if ((Ins.Flow == FlowKind::Call || TailJump) && Ins.HasTarget &&
+            Ins.Target != Start) {
+          auto Target = Out.Funcs.find(Ins.Target);
+          if (Target != Out.Funcs.end() && !Target->second.VarArgs)
+            for (const Param &P_ : Target->second.Params) {
+              if (P_.Loc.Tag != ParamLoc::Kind::Reg)
+                continue;
+              for (unsigned K = 0; K < 4; ++K) {
+                if (P_.Loc.Reg != GRP[K] || Written[K])
+                  continue;
+                // Past the entry block only a register the callee's own body
+                // reads: a parameter it got from its callers' setups may be
+                // spurious, and forwarding it would climb the call graph
+                // (clang -O0 `_Throw_bad_array_new_length(undef, undef)`).
+                if (Bi != EntryIdx) {
+                  auto Reads = BodyReads.find(Ins.Target);
+                  if (Reads == BodyReads.end() || !Reads->second.count(GRP[K]))
+                    continue;
+                }
+                bool Have = false;
+                for (const Param &Q : Sig.Params)
+                  Have |= Q.Loc == P_.Loc;
+                if (!Have) {
+                  Sig.Params.push_back(P_);
+                  Added = true;
+                }
+              }
+            }
+        }
+        // A C routine of fixed arity (`call [iat]` or a `jmp [iat]` thunk)
+        // reads all of its argument registers: one no path has written is
+        // the caller's own (`memcpy(dst, rdx, 0x28)` in a clone helper).
+        if (Ins.Flow == FlowKind::Call && P.Externs) {
+          std::optional<Va> Slot;
+          if (Ins.HasMemTarget)
+            Slot = Ins.MemTarget;
+          else if (Ins.HasTarget)
+            if (const Function *T2 = Fns.get(Ins.Target))
+              if (T2->Instrs.size() == 1 && T2->Instrs[0].HasMemTarget &&
+                  T.MII->getName(T2->Instrs[0].Inst.getOpcode()) == "JMP64m")
+                Slot = T2->Instrs[0].MemTarget;
+          auto Ext = Slot ? P.Externs->find(*Slot) : P.Externs->end();
+          unsigned Arity =
+              Ext != P.Externs->end() ? fixedImportArity(Ext->second.Name) : 0;
+          for (unsigned K = 0; K < Arity && K < 4; ++K) {
+            if (Written[K])
+              continue;
+            bool Have = false;
+            for (const Param &Q : Sig.Params)
+              Have |= argSlot(Q) == K;
+            if (!Have) {
+              Param NP;
+              NP.Loc = ParamLoc::reg(GRP[K]);
+              NP.Bits = 64;
+              Sig.Params.push_back(NP);
+              Added = true;
+            }
+          }
+        }
+        // An indirect call takes its arguments by position: a register no
+        // path has written, below one the caller does set up, is passed as
+        // it came in (spdlog's sink call sets rcx and r8 and leaves the
+        // incoming rdx in place for the callee).
+        // An indirect tail jump (`mov rcx, [rcx]; jmp r8`, a `&dyn Debug`
+        // shim calling the vtable's `fmt` with the incoming formatter in
+        // rdx) hands the target every argument register it left alone.
+        // An import thunk (`jmp [IAT slot]`) keeps the import's signature.
+        const bool IndirectTail = Ins.Flow == FlowKind::IndirectBranch &&
+                                  !Ins.HasMemTarget && I + 1 == B.InstrsEnd &&
+                                  (B.EndKind == BlockEnd::UnresolvedIndirect ||
+                                   B.EndKind == BlockEnd::TailCall);
+        if ((Ins.Flow == FlowKind::Call && !Ins.HasTarget) || IndirectTail) {
+          int Top = IndirectTail ? 4 : -1;
+          for (int K = 3; K >= 0 && Top < 0; --K)
+            if (Written[K])
+              Top = K;
+          for (int K = 0; K < Top; ++K) {
+            if (Written[K])
+              continue;
+            ParamLoc L = ParamLoc::reg(GRP[K]);
+            bool Have = false;
+            for (const Param &Q : Sig.Params)
+              Have |= argSlot(Q) == static_cast<unsigned>(K);
+            if (!Have) {
+              Param NP;
+              NP.Loc = L;
+              NP.Bits = 64;
+              Sig.Params.push_back(NP);
+              Added = true;
+            }
+          }
+        }
+        Writes(Ins, Written);
+      }
+    }
+    if (!Added)
+      continue;
+    std::stable_sort(Sig.Params.begin(), Sig.Params.end(),
+                     [](const Param &A, const Param &B) {
+                       return argSlot(A) < argSlot(B);
+                     });
+    EntryChanged = true;
+  }
+} while (EntryChanged);
+
 // Caller-prefix backfill: when every voting direct caller sets up the
 // same register-argument prefix and the callee inferred fewer integer
 // registers, the missing slots are parameters the body never reads
-// (homed without reload, or folded). Only call sites that are the last
-// call of their block vote: otherwise the setup may belong to a later
-// call in the same block. Varargs callees are excluded: callers
-// legitimately pass more than the fixed parameters. Tail-jump voters
-// only ever extend a unanimous direct prefix, never veto it: the jump
-// ends its block so its setup unambiguously targets this callee, but a
-// short tail prefix may leave registers the callee ignores unset.
+// (homed without reload, folded, or passed straight through to a callee:
+// c-clang-o2 `fill_bytes` hands its value byte to memset in dl). A site's
+// setup is what the caller writes after the previous call: the argument
+// registers are volatile, so no setup survives an earlier call. Varargs
+// callees are excluded: callers legitimately pass more than the fixed
+// parameters. Tail-jump voters only ever extend a unanimous direct prefix,
+// never veto it: the jump ends its block so its setup unambiguously
+// targets this callee, but a short tail prefix may leave registers the
+// callee ignores unset.
 for (auto &[Start, Sig] : Out.Funcs) {
   if (Sig.VarArgs)
     continue;
@@ -1652,19 +2779,6 @@ for (auto &[Start, Sig] : Out.Funcs) {
     if (!G || Ii >= G->Instrs.size())
       continue;
     Va Site = G->Instrs[Ii].Addr;
-    const BasicBlock *B = G->blockContaining(Site);
-    if (!B)
-      continue;
-    bool LaterCall = false;
-    for (size_t J = Ii + 1; J < B->InstrsEnd && J < G->Instrs.size();
-         ++J) {
-      if (G->Instrs[J].Flow == FlowKind::Call) {
-        LaterCall = true;
-        break;
-      }
-    }
-    if (LaterCall)
-      continue;
     unsigned N = callsiteArgs(*G, T, Site);
     if (G->Instrs[Ii].Flow == FlowKind::Branch) {
       AnyTail = true;
@@ -1696,8 +2810,7 @@ for (auto &[Start, Sig] : Out.Funcs) {
   for (unsigned K = 0; K < Target; ++K) {
     bool Have = false;
     for (const Param &Q : Sig.Params)
-      if (Q.Loc.Tag == ParamLoc::Kind::Reg && Q.Loc.Reg == GRP[K])
-        Have = true;
+      Have |= argSlot(Q) == K;
     if (Have)
       continue;
     Param NP;
@@ -1705,15 +2818,9 @@ for (auto &[Start, Sig] : Out.Funcs) {
     NP.Bits = 64;
     Sig.Params.push_back(NP);
   }
-  auto SlotKey = [](const Param &Q) {
-    for (unsigned K = 0; K < 4; ++K)
-      if (Q.Loc.Tag == ParamLoc::Kind::Reg && Q.Loc.Reg == GRP[K])
-        return K;
-    return 4u;
-  };
   std::stable_sort(Sig.Params.begin(), Sig.Params.end(),
-                   [&](const Param &A, const Param &B) {
-                     return SlotKey(A) < SlotKey(B);
+                   [](const Param &A, const Param &B) {
+                     return argSlot(A) < argSlot(B);
                    });
 }
 
@@ -1729,11 +2836,26 @@ for (auto &[Start, Sig] : Out.Funcs) {
     unsigned N;
     bool Indirect;
   };
+  // Most stack arguments any direct call site passes a variadic function.
+  std::map<uint64_t, unsigned> VarArgsStack;
   for (const auto &[Start, Rec] : P.Functions) {
     const Function *G = Fns.get(Start);
     if (!G)
       continue;
     for (const Instr &Ins : G->Instrs) {
+      // `jmp r10` / `jmp [rax + k]` that leaves the function is an
+      // indirect tail call: its argument registers are set the same way.
+      if (Ins.Flow == FlowKind::IndirectBranch && !Ins.HasMemTarget) {
+        unsigned N = callsiteArgs(*G, T, Ins.Addr);
+        if (auto It = Out.Funcs.find(Start); It != Out.Funcs.end())
+          for (const Param &Arg : It->second.Params)
+            if (Arg.Loc.Tag == ParamLoc::Kind::Reg)
+              for (unsigned K = 0; K < 4; ++K)
+                if (Arg.Loc.Reg == GRP[K])
+                  N = std::max(N, K + 1);
+        Out.IndirectArgs[Ins.Addr] = N;
+        continue;
+      }
       if (Ins.Flow != FlowKind::Call)
         continue;
       InsnInfo II = insnInfo(Ins.Inst, T);
@@ -1761,27 +2883,40 @@ for (auto &[Start, Sig] : Out.Funcs) {
         }
       }
       if (!Ext && Ins.HasTarget) {
-        // Call to a local thunk `jmp [iat]`? Mirrors the Rust lookup:
-        // it uses the thunk's raw displacement (not the RIP-resolved
-        // address), so this effectively never fires for RIP-relative
-        // thunks; kept faithful.
+        // Call to a local thunk `jmp [iat]`: the call site's arguments
+        // are the import's.
         if (const Function *T2 = Fns.get(Ins.Target))
-          if (T2->Instrs.size() == 1 &&
-              T.MII->getName(T2->Instrs[0].Inst.getOpcode()) == "JMP64m") {
-            InsnInfo TI = insnInfo(T2->Instrs[0].Inst, T);
-            if (!TI.Mems.empty() && P.Externs) {
-              Va S2((uint64_t)TI.Mems[0].Disp);
-              auto It = P.Externs->find(S2);
-              if (It != P.Externs->end()) {
-                Ext = &It->second;
-                ExtSlot = It->first;
-              }
+          if (T2->Instrs.size() == 1 && T2->Instrs[0].HasMemTarget &&
+              T.MII->getName(T2->Instrs[0].Inst.getOpcode()) == "JMP64m" &&
+              P.Externs) {
+            auto It = P.Externs->find(T2->Instrs[0].MemTarget);
+            if (It != P.Externs->end()) {
+              Ext = &It->second;
+              ExtSlot = It->first;
             }
           }
       }
       unsigned N = callsiteArgs(*G, T, Ins.Addr);
+      // An argument register the caller received and still holds unchanged
+      // is never written before the call (an indirect call's `this`, an
+      // import handed the caller's own argument: `GetStdHandle(id)` in a
+      // function taking `id` in ecx), so the write scan misses it. Pass
+      // the caller's integer parameter registers too: extra arguments are
+      // harmless under Win64.
+      if (Ext || !Ins.HasTarget)
+        if (auto It = Out.Funcs.find(Start); It != Out.Funcs.end())
+          for (const Param &Arg : It->second.Params)
+            if (Arg.Loc.Tag == ParamLoc::Kind::Reg)
+              for (unsigned K = 0; K < 4; ++K)
+                if (Arg.Loc.Reg == GRP[K])
+                  N = std::max(N, K + 1);
       if (Ext) {
         Signature &Entry = Out.Externs[ExtSlot];
+        // A `<math.h>` routine's prototype is fixed by the C standard.
+        if (std::string Proto = mathImportProto(Ext->Name); !Proto.empty()) {
+          Entry = mathImportSignature(Proto);
+          continue;
+        }
         if (Entry.SigSource != Signature::Source::Inferred ||
             (Entry.Params.empty() && Entry.Ret.Bits == 0 &&
              !Entry.HasRet && !Entry.Noreturn)) {
@@ -1797,7 +2932,21 @@ for (auto &[Start, Sig] : Out.Funcs) {
             Entry.SigSource = Signature::Source::Inferred;
           }
         }
-        if (Entry.Params.size() < N) {
+        // Stack arguments sit past all four register slots.
+        unsigned Stack = callsiteStackArgs(*G, T, Ins.Addr);
+        if (Stack)
+          N = 4;
+        size_t Want = N + Stack;
+        // The C memory and string routines take a fixed argument count: a
+        // caller's outgoing-area stores or untouched argument registers say
+        // nothing about them (OpenDevin's `memcpy` thunk had grown to ten
+        // arguments, and its callers lost their second register to it).
+        if (unsigned Fixed = fixedImportArity(Ext->Name)) {
+          N = Fixed;
+          Stack = 0;
+          Want = Fixed;
+        }
+        if (Entry.Params.size() < Want) {
           Entry.Params.clear();
           for (unsigned K = 0; K < N; ++K) {
             Param P_;
@@ -1805,15 +2954,88 @@ for (auto &[Start, Sig] : Out.Funcs) {
             P_.Bits = 64;
             Entry.Params.push_back(P_);
           }
+          for (unsigned K = 0; K < Stack; ++K) {
+            Param P_;
+            P_.Loc = ParamLoc::stack(0x28 + 8 * K);
+            P_.Bits = 64;
+            Entry.Params.push_back(P_);
+          }
         }
       } else {
         Out.CallsiteArgs[Ins.Addr] = N;
         bool Indirect = !Ins.HasTarget;
-        if (Indirect)
+        if (Indirect) {
+          // A virtual call with more than four arguments stores the rest in
+          // the outgoing slots; they sit past all four register slots.
+          if (unsigned Stack = callsiteStackArgs(*G, T, Ins.Addr)) {
+            N = 4;
+            Out.CallsiteStackArgs[Ins.Addr] = Stack;
+          }
+          // The callee is unknown: pass every argument register set on all
+          // paths in, not only those the call's block writes (zlib's
+          // `deflateEnd` reloads `strm->state` into rdx after each free).
+          N = std::max(N, definedCallArgs(*G, T, Ins.Addr));
           Out.IndirectArgs[Ins.Addr] = N;
+        }
+        // A variadic callee reads its arguments past the home slots through
+        // the va_list: the caller's stack arguments are parameters too.
+        else if (auto Callee = Out.Funcs.find(Ins.Target);
+                 Callee != Out.Funcs.end() && Callee->second.VarArgs) {
+          const unsigned Here = callsiteStackArgs(*G, T, Ins.Addr);
+          Out.CallsiteStackArgs[Ins.Addr] = Here;
+          unsigned &Most = VarArgsStack[Ins.Target.Value];
+          Most = std::max(Most, Here);
+        }
       }
     }
   }
+  for (const auto &[Start, Stack] : VarArgsStack) {
+    if (!Stack)
+      continue;
+    Signature &Sig = Out.Funcs[Va(Start)];
+    unsigned Regs = 0, Stacked = 0;
+    for (const Param &P_ : Sig.Params)
+      (P_.Loc.Tag == ParamLoc::Kind::Reg ? Regs : Stacked) += 1;
+    // Stack slots sit past all four register slots, in position order.
+    for (unsigned K = Regs; K < 4; ++K) {
+      Param P_;
+      P_.Loc = ParamLoc::reg(GRP[K]);
+      P_.Bits = 64;
+      Sig.Params.insert(Sig.Params.begin() + K, P_);
+    }
+    for (unsigned K = Stacked; K < Stack; ++K) {
+      Param P_;
+      P_.Loc = ParamLoc::stack(0x28 + 8 * K);
+      P_.Bits = 64;
+      Sig.Params.push_back(P_);
+    }
+  }
+  // A thunk `jmp [iat]` takes and returns exactly what its import does.
+  if (P.Externs)
+    for (auto &[Start, Sig] : Out.Funcs) {
+      const Function *F = Fns.get(Start);
+      if (!F || F->Instrs.size() != 1 || !F->Instrs[0].HasMemTarget ||
+          T.MII->getName(F->Instrs[0].Inst.getOpcode()) != "JMP64m")
+        continue;
+      auto Import = Out.Externs.find(F->Instrs[0].MemTarget);
+      if (Import == Out.Externs.end())
+        continue;
+      Out.ImportThunks[Start] = F->Instrs[0].MemTarget;
+      Sig.Params = Import->second.Params;
+      Sig.HasRet = Import->second.HasRet;
+      Sig.Ret = Import->second.Ret;
+      Sig.Noreturn = Import->second.Noreturn;
+    }
+  if (P.Externs)
+    for (const auto &[Start, Sig] : Out.Funcs) {
+      if (Out.ImportThunks.count(Start))
+        continue;
+      if (const Function *F = Fns.get(Start)) {
+        auto Copies = argCopies(P, *F, Sig, Out.ImportThunks, T);
+        if (!Copies.empty())
+          Out.ArgCopies[Start] = std::move(Copies);
+      }
+    }
   return Out;
 }
 

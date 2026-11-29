@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <string>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace revenant {
@@ -111,6 +112,19 @@ struct Signatures {
   /// Call-site VA -> observed register-arg count: backstop for callees
   /// whose own signature came back empty.
   std::map<Va, uint32_t> CallsiteArgs;
+  /// Call-site VA -> stack arguments stored before a call of a variadic
+  /// function: the callee's stack parameters cover its widest caller.
+  std::map<Va, uint32_t> CallsiteStackArgs;
+  /// Import thunk start VA (`jmp [IAT slot]`) -> the IAT slot it jumps
+  /// through.
+  std::map<Va, Va> ImportThunks;
+  /// Function start VA -> (Win64 argument slot, byte count) for each
+  /// pointer parameter its entry code hands to a fixed-size `memcpy`,
+  /// `memmove` or `memset` before anything else runs: rustc -O0's
+  /// `Arc::new` moves its by-pointer argument with `mov rdx, rcx; mov r8d,
+  /// 0x100; call memcpy`. The caller's object behind that pointer spans at
+  /// least that many bytes.
+  std::map<Va, std::vector<std::pair<unsigned, uint64_t>>> ArgCopies;
 
   const Signature *of(Va Addr) const {
     auto It = Funcs.find(Addr);
