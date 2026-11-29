@@ -64,10 +64,20 @@ struct FunctionClassification {
   /// Set only when the entry was traced via startup analysis; the pipeline
   /// applies it to the program when no discovered real name exists.
   std::optional<std::string> UserEntryName;
+  /// Rust: the C-level `main` the CRT calls, which hands `UserEntry` to
+  /// `std::rt::lang_start`. Recompiled Rust starts here so the lifted
+  /// runtime sets up and tears down (stdout flush) around the user code.
+  std::optional<Va> HostEntry;
   std::set<Va> UserReachable;
   std::set<Va> Startup;
   std::set<Va> LibraryStarts;
   std::map<Va, std::string> LibraryNames;
+  /// The matched record's linker symbol (MSVC decorated name for C++
+  /// functions), when it has one: a C++ library function links by it.
+  std::map<Va, std::string> LibrarySymbols;
+  /// Path of the static library the matched record came from
+  /// (`.../libcpmt.lib`).
+  std::map<Va, std::string> LibraryArchives;
   bool HasLibraryDB = false;
 };
 
@@ -90,6 +100,10 @@ struct DecompileOpts {
   /// provides them at link time, and emitting ours redefines the header's
   /// function. Default on. Opt out with `--full-emit`.
   bool UserBodiesOnly = true;
+  /// MSVC linker map (`/MAP`) of the input. Source definitions at its
+  /// public symbols' addresses define those symbols, so code that links by
+  /// name (a driver calling an exportless DLL's functions) binds to them.
+  std::string SymbolMapPath;
 };
 
 /// Per-function decompile result plus stage outputs.

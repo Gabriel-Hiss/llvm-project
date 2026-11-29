@@ -13,6 +13,7 @@
 
 #include "revenant/Analysis/Analysis.h"
 #include "revenant/Analysis/EmbeddedMeta.h"
+#include "revenant/Analysis/EHTables.h"
 #include "revenant/Analysis/Resolver.h"
 #include "revenant/Analysis/LibMatch.h"
 #include "revenant/Core/Instr.h"
@@ -30,6 +31,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 
 using namespace llvm;
 
@@ -268,11 +270,103 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
     const LibraryDatabase &DB = **DBOrErr;
     std::vector<LibraryMatch> Matches = matchLibraryFunctions(Prog, DB);
     extendLibraryMatchesByCalleeEvidence(Prog, DB, Matches);
-    for (const LibraryMatch &Match : Matches) {
-      Result.LibraryStarts.insert(Match.Start);
+    // The record a function is, when the candidates disagree and callee
+    // evidence settles it (`fclose` and `_close_nolock` are the same `ptd`
+    // wrapper around different workers): only that candidate names it.
+    // Starts left ambiguous keep every candidate, as before.
+    const std::map<Va, uint32_t> Chosen = chooseLibraryMatches(Prog, Matches, DB);
+    std::map<Va, std::vector<uint32_t>> CandidatesOf;
+    for (const LibraryMatch &Match : Matches)
       if (Match.FunctionIndex < DB.Functions.size())
-        Result.LibraryNames[Match.Start] =
-            DB.Functions[Match.FunctionIndex].Name;
+        CandidatesOf[Match.Start].push_back(Match.FunctionIndex);
+    // A direct-jump thunk's candidate is confirmed by what it jumps to:
+    // `_localtime64_s` is one `jmp common_localtime_s<__int64>`, and the
+    // target matched that worker. Of the candidates it confirms, the one
+    // plain C name is the library's symbol (the header templates that
+    // forward to the same worker compile to the same jump).
+    auto confirmedThunk = [&](Va Start, Va Target) -> std::optional<uint32_t> {
+      auto Targets = CandidatesOf.find(Target);
+      auto Mine = CandidatesOf.find(Start);
+      if (Targets == CandidatesOf.end() || Mine == CandidatesOf.end())
+        return std::nullopt;
+      std::optional<uint32_t> Pick;
+      for (uint32_t I : Mine->second) {
+        const LibraryFunction &F = DB.Functions[I];
+        bool Reaches = llvm::any_of(F.Callees, [&](const std::string &C) {
+          return llvm::any_of(Targets->second, [&](uint32_t T) {
+            return DB.Functions[T].Name == C;
+          });
+        });
+        if (!Reaches || StringRef(F.Name).contains("::") ||
+            StringRef(F.Name).contains('<'))
+          continue;
+        if (Pick && DB.Functions[*Pick].Name != F.Name)
+          return std::nullopt;
+        Pick = I;
+      }
+      return Pick;
+    };
+    for (const LibraryMatch &Match : Matches) {
+      if (auto C = Chosen.find(Match.Start);
+          C != Chosen.end() && C->second != Match.FunctionIndex)
+        continue;
+      // A lone direct `jmp` (an incremental-link or ICF thunk) or a lone
+      // `jmp [IAT slot]` (an import thunk) has no identity of its own: every
+      // such thunk matches every library thunk's bytes, and the function is
+      // whatever it jumps to, unless the target confirms one candidate.
+      bool Confirmed = false;
+      if (auto Rec = Prog.Functions.find(Match.Start);
+          Rec != Prog.Functions.end() && Rec->second.InstrRvas.size() == 1) {
+        auto Thunk = materialize(Match.Start);
+        if (!Thunk) {
+          consumeError(Thunk.takeError());
+        } else if (Thunk->Instrs.size() == 1) {
+          const Instr &Jump = Thunk->Instrs[0];
+          if (Jump.Flow == FlowKind::Branch && Jump.HasTarget) {
+            if (confirmedThunk(Match.Start, Jump.Target) != Match.FunctionIndex)
+              continue;
+            Confirmed = true;
+          } else if (Jump.Flow == FlowKind::IndirectBranch && Jump.HasMemTarget &&
+                     Prog.Externs && Prog.Externs->count(Jump.MemTarget)) {
+            continue;
+          }
+        }
+      }
+      // `load reg, [rip + constant]; ret` (`nan`, `nanl`, any function that
+      // returns one constant) matches every other such stub: the masked
+      // relocation is the only content. So does a register-only body before
+      // `ret` (`xor eax, eax; ret`, a virtual `ToElement` returning null that
+      // matches a `std::messages` member) or before a direct tail jump
+      // (`xor r8d, r8d; jmp common_strtod` matching `_mbsupr_s`). The body is
+      // the whole meaning, so lifting it is exact.
+      if (auto Rec = Prog.Functions.find(Match.Start);
+          !Confirmed && Rec != Prog.Functions.end() &&
+          Rec->second.InstrRvas.size() <= 2) {
+        auto Stub = materialize(Match.Start);
+        if (!Stub) {
+          consumeError(Stub.takeError());
+        } else if (!Stub->Instrs.empty() &&
+                   (Stub->Instrs.back().Flow == FlowKind::Return ||
+                    (Stub->Instrs.back().Flow == FlowKind::Branch &&
+                     Stub->Instrs.back().HasTarget)) &&
+                   llvm::all_of(llvm::drop_end(Stub->Instrs), [&](const Instr &I) {
+                     return I.Flow == FlowKind::None &&
+                            (!I.HasMemTarget ||
+                             !Pe->Img->isWritable(I.MemTarget));
+                   })) {
+          continue;
+        }
+      }
+      Result.LibraryStarts.insert(Match.Start);
+      if (Match.FunctionIndex < DB.Functions.size()) {
+        const LibraryFunction &F = DB.Functions[Match.FunctionIndex];
+        Result.LibraryNames[Match.Start] = F.Name;
+        if (!F.MangledName.empty())
+          Result.LibrarySymbols[Match.Start] = F.MangledName;
+        else
+          Result.LibrarySymbols.erase(Match.Start);
+        Result.LibraryArchives[Match.Start] = F.Archive;
+      }
     }
   }
 
@@ -484,7 +578,8 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
       --PeEntry;
       std::queue<std::pair<Va, unsigned>> Pending;
       std::set<Va> Seen;
-      std::optional<std::pair<size_t, Va>> PointerEntry;
+      // (size, user entry, the function handing it to lang_start).
+      std::optional<std::tuple<size_t, Va, Va>> PointerEntry;
       std::optional<std::tuple<unsigned, size_t, Va>> TailEntry;
       Pending.push({PeEntry->first, 0});
       while (!Pending.empty()) {
@@ -518,8 +613,8 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
               !Result.LibraryStarts.count(*PendingCodePointer)) {
             size_t Size =
                 Prog.Functions.find(*PendingCodePointer)->second.InstrRvas.size();
-            if (!PointerEntry || Size > PointerEntry->first)
-              PointerEntry = {Size, *PendingCodePointer};
+            if (!PointerEntry || Size > std::get<0>(*PointerEntry))
+              PointerEntry = {Size, *PendingCodePointer, At};
             PendingCodePointer.reset();
           }
           if (I.Flow == FlowKind::Branch && I.Target != At &&
@@ -540,10 +635,12 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
             Pending.push({I.Target, Depth + 1});
         }
       }
-      if (Out == Lang::Rust && PointerEntry)
-        Result.UserEntry = PointerEntry->second;
-      else if (!Result.UserEntry && TailEntry)
+      if (Out == Lang::Rust && PointerEntry) {
+        Result.UserEntry = std::get<1>(*PointerEntry);
+        Result.HostEntry = std::get<2>(*PointerEntry);
+      } else if (!Result.UserEntry && TailEntry) {
         Result.UserEntry = std::get<2>(*TailEntry);
+      }
     }
   }
   if (Out != Lang::Rust && Result.UserEntry)
@@ -594,9 +691,85 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
            isRuntimeProvidedName(Lib->second);
   };
 
+  // Rust output links only the C runtime, by plain C name: a matched Rust
+  // std/core/alloc function has no stable symbol in the recompiled crate
+  // (its hash differs per build), and a C++ runtime template has no C
+  // name, so user code reaching one needs its lifted body.
+  auto linksAsLibrary = [&](Va Start) {
+    if (!Result.LibraryStarts.count(Start))
+      return false;
+    if (Out != Lang::Rust)
+      return true;
+    auto Archive = Result.LibraryArchives.find(Start);
+    if (Archive == Result.LibraryArchives.end())
+      return true;
+    auto Name = Result.LibraryNames.find(Start);
+    if (Name == Result.LibraryNames.end() || Name->second.empty() ||
+        !all_of(Name->second, [](char Ch) { return isAlnum(Ch) || Ch == '_'; }))
+      return false;
+    StringRef File = sys::path::filename(Archive->second);
+    for (StringRef Prefix : {"libucrt", "libvcruntime", "libcmt", "msvcrt",
+                             "ucrt", "vcruntime"})
+      if (File.starts_with_insensitive(Prefix))
+        return true;
+    return false;
+  };
+
+  // Rust output: a function's catch and cleanup funclets are lifted into it,
+  // so whatever they call needs a definition too. The EH tables are the
+  // only reference to them.
+  std::map<Va, std::vector<Va>> Funclets;
+  if (Out == Lang::Rust)
+    for (const FunctionEH &EH : decodeEHTables(*Pe)) {
+      std::vector<Va> &List = Funclets[EH.Function];
+      for (const EHHandler &H : EH.Handlers)
+        List.push_back(H.Address);
+      for (const EHCleanup &C : EH.Cleanups)
+        List.push_back(C.Address);
+    }
+
   std::queue<Va> UserPending;
   UserPending.push(*Result.UserEntry);
-  while (!UserPending.empty()) {
+  if (Result.HostEntry)
+    UserPending.push(*Result.HostEntry);
+  // Data the user code references names functions through relocated
+  // pointer slots, with plain words between them (a vtable's size and
+  // align, zlib's `configuration_table` of four u16 then a function). Walk
+  // each referenced object's slots; Rust output also follows the objects
+  // they point to (fmt argument tables, statics), a few levels deep.
+  std::vector<std::pair<Va, unsigned>> DataPending;
+  std::set<Va> DataSeen;
+  auto walkData = [&](Va Start, unsigned Depth) {
+    if (!DataSeen.insert(Start).second)
+      return;
+    const std::vector<Va> &Slots = Pe->Img->PointerSlots;
+    unsigned Gap = 0;
+    for (unsigned K = 0; K < 64 && Gap <= 3; ++K) {
+      Va Slot = Start + 8 * K;
+      if (!std::binary_search(Slots.begin(), Slots.end(), Slot)) {
+        ++Gap;
+        continue;
+      }
+      Gap = 0;
+      auto Target = Pe->Img->readU64(Slot);
+      if (!Target)
+        continue;
+      Va To(*Target);
+      if (Prog.Functions.count(To)) {
+        if (!linksAsLibrary(To))
+          UserPending.push(To);
+      } else if (Out == Lang::Rust && Depth < 3) {
+        DataPending.push_back({To, Depth + 1});
+      }
+    }
+  };
+  while (!UserPending.empty() || !DataPending.empty()) {
+    if (UserPending.empty()) {
+      auto [Start, Depth] = DataPending.back();
+      DataPending.pop_back();
+      walkData(Start, Depth);
+      continue;
+    }
     Va At = UserPending.front();
     UserPending.pop();
     if (MinGWRuntimeHooks.count(At))
@@ -613,27 +786,59 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
       consumeError(FOrErr.takeError());
       continue;
     }
+    if (auto It = Funclets.find(At); It != Funclets.end())
+      for (Va Funclet : It->second)
+        if (Prog.Functions.count(Funclet))
+          UserPending.push(Funclet);
     for (const Instr &I : FOrErr->Instrs) {
       // Calls into libdb-matched functions stay library: user code calling
       // the CRT must not pull the whole static CRT into the user set.
-      // Branch targets are still followed: GCC .text.unlikely cold parts
+      // GCC branch targets are still followed: .text.unlikely cold parts
       // are reached by jumps from the hot body, and the matcher can match
       // them (same code as a library function), but they are user code.
+      // Elsewhere a jump to a library function is a tail call (a user
+      // destructor ending in `jmp std::_Lockit::~_Lockit`).
       if (I.HasTarget && Prog.Functions.count(I.Target)) {
-        if (I.Flow == FlowKind::Call && Result.LibraryStarts.count(I.Target))
+        if (linksAsLibrary(I.Target) &&
+            (I.Flow == FlowKind::Call ||
+             Compiler.Producer != revenant::Compiler::MinGwGcc))
           continue;
         UserPending.push(I.Target);
       }
       if (I.HasMemTarget && Prog.Functions.count(I.MemTarget) &&
-          !Result.LibraryStarts.count(I.MemTarget))
+          !linksAsLibrary(I.MemTarget))
         UserPending.push(I.MemTarget);
+      // Execution that runs off an instruction into another function's
+      // start (a hand-written routine whose entry points are a one-line
+      // prologue before a shared body: `vzeroupper` then fall-through)
+      // reaches that function; the lift emits the edge as a tail call.
+      if ((I.Flow == FlowKind::None || I.Flow == FlowKind::Call ||
+           I.Flow == FlowKind::CondBranch) &&
+          I.nextVa() != At && Prog.Functions.count(I.nextVa()) &&
+          !linksAsLibrary(I.nextVa()))
+        UserPending.push(I.nextVa());
+      // A table of function pointers in data (`binop ops[] = {add, sub}`):
+      // the run of relocated pointer slots starting at the referenced
+      // address. The functions it names are called through it.
+      if (I.HasMemTarget && !Prog.Functions.count(I.MemTarget)) {
+        const std::vector<Va> &Slots = Pe->Img->PointerSlots;
+        auto It = std::lower_bound(Slots.begin(), Slots.end(), I.MemTarget);
+        for (Va Expect = I.MemTarget; It != Slots.end() && *It == Expect;
+             ++It, Expect = Expect + 8) {
+          auto Target = Pe->Img->readU64(*It);
+          if (Target && Prog.Functions.count(Va(*Target)) &&
+              !linksAsLibrary(Va(*Target)))
+            UserPending.push(Va(*Target));
+        }
+        DataPending.push_back({I.MemTarget, 0});
+      }
       for (unsigned OpIdx = 0; OpIdx < I.Inst.getNumOperands(); ++OpIdx) {
         const MCOperand &Operand = I.Inst.getOperand(OpIdx);
         if (!Operand.isImm() || Operand.getImm() < 0)
           continue;
         Va Target(static_cast<uint64_t>(Operand.getImm()));
         if (Prog.Functions.count(Target) &&
-            !Result.LibraryStarts.count(Target))
+            !linksAsLibrary(Target))
           UserPending.push(Target);
       }
     }

@@ -86,6 +86,11 @@ static cl::opt<std::string>
               cl::desc("static-library match database (default: optional "
                        "libdb.json next to the executable)"),
               cl::value_desc("file"));
+static cl::opt<std::string> SymbolMap(
+    "map",
+    cl::desc("MSVC linker map of the input: emitted definitions take its "
+             "public symbols"),
+    cl::value_desc("file"));
 static std::optional<EmitKind> emitKind(StringRef S) {
   return StringSwitch<std::optional<EmitKind>>(S)
       .Case("asm", EmitKind::Asm)
@@ -258,6 +263,7 @@ int main(int Argc, char **Argv) {
   Opts.Patterns = Patterns;
   Opts.LibraryDBPath = LibraryDBPath.str().str();
   Opts.UserBodiesOnly = !FullEmit;
+  Opts.SymbolMapPath = SymbolMap;
   if (!NoArtifacts) {
     // Artifact base: the output path if given, else <pe>.decompiled.
     std::string Base =
