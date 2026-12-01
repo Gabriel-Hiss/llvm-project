@@ -8,7 +8,12 @@
 
 #include "revenant/Disasm/Disasm.h"
 
+#include "llvm/ADT/STLExtras.h"
+
+#include <algorithm>
+#include <cstdlib>
 #include <map>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,26 +46,29 @@ XrefKind classifyRef(const Disasm &D, const Instr &I, RefKind Kind) {
   return XrefKind::Read;
 }
 
-// Record one reference, dropping targets that map to no section (Rust
-// `push_xref`'s `section_of` gate).
-void pushXref(std::map<Va, std::vector<Xref>> &Xrefs, const Image &Img,
-              Va Target, XrefKind Kind, Va From) {
-  if (!Img.sectionOf(Target))
-    return;
-  Xrefs[Target].push_back({From, Kind});
-}
+struct FlatXref {
+  uint64_t Target;
+  Rva From;
+  XrefKind Kind;
+};
 
-// Flatten in target order into the compact pools (Rust's BTreeMap iteration
-// is already sorted, like std::map here).
-Xrefs flatten(const Image &Img, std::map<Va, std::vector<Xref>> &ByTarget) {
+Xrefs flattenFlat(const Image &Img, std::vector<FlatXref> &Entries) {
+  std::stable_sort(Entries.begin(), Entries.end(),
+                   [](const FlatXref &A, const FlatXref &B) {
+                     return A.Target < B.Target;
+                   });
   Xrefs Out;
   Out.Base = Img.Base;
   Out.Offsets.push_back(0);
-  for (auto &[Target, Refs] : ByTarget) {
-    Out.Targets.push_back(rvaOf(Img.Base, Target));
-    for (const Xref &R : Refs) {
-      Out.Froms.push_back(rvaOf(Img.Base, R.From));
-      Out.Kinds.push_back(R.Kind);
+  Out.Froms.reserve(Entries.size());
+  Out.Kinds.reserve(Entries.size());
+  for (size_t I = 0; I < Entries.size();) {
+    uint64_t T = Entries[I].Target;
+    Out.Targets.push_back(rvaOf(Img.Base, Va(T)));
+    while (I < Entries.size() && Entries[I].Target == T) {
+      Out.Froms.push_back(Entries[I].From);
+      Out.Kinds.push_back(Entries[I].Kind);
+      ++I;
     }
     Out.Offsets.push_back((uint32_t)Out.Froms.size());
   }
@@ -71,21 +79,63 @@ Xrefs flatten(const Image &Img, std::map<Va, std::vector<Xref>> &ByTarget) {
 
 Xrefs collectXrefs(const Image &Img, llvm::ArrayRef<Function> Funcs,
                    const Disasm &D) {
-  std::map<Va, std::vector<Xref>> ByTarget;
-  for (const Function &F : Funcs)
-    for (const Instr &I : F.Instrs)
-      for (auto [Target, Kind] : D.refs(I))
-        pushXref(ByTarget, Img, Target, classifyRef(D, I, Kind), I.Addr);
-  return flatten(Img, ByTarget);
+  unsigned Threads = 1;
+  if (Funcs.size() >= 1024) {
+    unsigned HW = std::thread::hardware_concurrency();
+    if (const char *V = std::getenv("REVENANT_THREADS"))
+      HW = std::max(1u, static_cast<unsigned>(std::atoi(V)));
+    Threads = std::clamp(HW, 1u, 20u);
+  }
+  std::vector<FlatXref> All;
+  if (Threads <= 1) {
+    for (const Function &F : Funcs)
+      for (const Instr &I : F.Instrs)
+        for (auto [Target, Kind] : D.refs(I))
+          if (Img.sectionOf(Target))
+            All.push_back({Target.Value, rvaOf(Img.Base, I.Addr),
+                           classifyRef(D, I, Kind)});
+  } else {
+    std::vector<std::vector<FlatXref>> Parts(Threads);
+    std::vector<std::thread> Workers;
+    Workers.reserve(Threads - 1);
+    const size_t Chunk = (Funcs.size() + Threads - 1) / Threads;
+    auto RunPart = [&](unsigned W) {
+      size_t Lo = W * Chunk;
+      size_t Hi = std::min(Funcs.size(), Lo + Chunk);
+      auto &Out = Parts[W];
+      for (size_t Fi = Lo; Fi < Hi; ++Fi)
+        for (const Instr &I : Funcs[Fi].Instrs)
+          for (auto [Target, Kind] : D.refs(I))
+            if (Img.sectionOf(Target))
+              Out.push_back({Target.Value, rvaOf(Img.Base, I.Addr),
+                             classifyRef(D, I, Kind)});
+    };
+    for (unsigned W = 1; W < Threads; ++W)
+      if (W * Chunk < Funcs.size())
+        Workers.emplace_back(RunPart, W);
+    RunPart(0);
+    for (std::thread &T : Workers)
+      T.join();
+    size_t Total = 0;
+    for (const auto &Part : Parts)
+      Total += Part.size();
+    All.reserve(Total);
+    for (auto &Part : Parts)
+      All.insert(All.end(), Part.begin(), Part.end());
+  }
+  return flattenFlat(Img, All);
 }
 
 Xrefs collectXrefs(const Image &Img, llvm::ArrayRef<Instr> Instrs,
                    const Disasm &D) {
-  std::map<Va, std::vector<Xref>> ByTarget;
+  std::vector<FlatXref> All;
+  All.reserve(Instrs.size());
   for (const Instr &I : Instrs)
     for (auto [Target, Kind] : D.refs(I))
-      pushXref(ByTarget, Img, Target, classifyRef(D, I, Kind), I.Addr);
-  return flatten(Img, ByTarget);
+      if (Img.sectionOf(Target))
+        All.push_back(
+            {Target.Value, rvaOf(Img.Base, I.Addr), classifyRef(D, I, Kind)});
+  return flattenFlat(Img, All);
 }
 
 } // end namespace revenant

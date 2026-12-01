@@ -149,12 +149,59 @@ uint64_t padLen(const Disasm &Dis, const Image &Img, Va Addr) {
   return 0;
 }
 
+static bool isX86PrefixByte(uint8_t B) {
+  if (B >= 0x40 && B <= 0x4F)
+    return true;
+  switch (B) {
+  case 0x26:
+  case 0x2E:
+  case 0x36:
+  case 0x3E:
+  case 0x64:
+  case 0x65:
+  case 0x66:
+  case 0x67:
+  case 0xF0:
+  case 0xF2:
+  case 0xF3:
+    return true;
+  default:
+    return false;
+  }
+}
+
 std::optional<Va> fillerHead(const Disasm &Dis, Va Addr) {
   const Image &Img = Dis.image();
+  // Fast byte-window reject: any multi-byte `isFiller` instruction (`NOOP*`,
+  // `INT3`, `XCHG rAX, rAX`) spanning strictly past `Addr` from `Addr - K`
+  // (`1 <= K < 15`) must either contain a `0x0F` escape or `0x87` opcode in
+  // `[Addr - 14 .. Addr - 1]`, or have a prefix byte directly before `Addr`.
+  const uint64_t MaxK = std::min<uint64_t>(14, Addr.Value);
+  if (MaxK == 0)
+    return std::nullopt;
+  auto Win = Img.dataAt(Va(Addr.Value - MaxK), static_cast<size_t>(MaxK));
+  if (Win.size() == MaxK) {
+    bool MaybeMulti = isX86PrefixByte(Win[MaxK - 1]);
+    if (!MaybeMulti) {
+      for (size_t I = 0; I < MaxK; ++I) {
+        if (Win[I] == 0x0F || Win[I] == 0x87) {
+          MaybeMulti = true;
+          break;
+        }
+      }
+    }
+    if (!MaybeMulti)
+      return std::nullopt;
+  }
   std::optional<Va> Head;
   for (uint64_t K = 1; K < 15; ++K) {
     if (Addr.Value < K)
       break;
+    if (Win.size() == MaxK) {
+      uint8_t Lead = Win[MaxK - K];
+      if (Lead != 0x0F && Lead != 0x87 && !isX86PrefixByte(Lead))
+        continue;
+    }
     Va X(Addr.Value - K);
     auto I = Dis.decodeOne(X);
     if (I && isFiller(*I, Img) && I->nextVa() > Addr)

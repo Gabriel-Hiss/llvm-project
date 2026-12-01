@@ -11,6 +11,10 @@
 #include "revenant/Analysis/Noreturn.h"
 #include "revenant/Target/TargetHooks.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -150,21 +154,25 @@ std::set<Va> propagateImpl(std::vector<Function> &Funcs,
   // returning since then must stop poisoning its callers. Only explicit
   // name proofs reapply.
   std::set<Va> Noreturn;
+  llvm::DenseSet<uint64_t> NrFast;
+  NrFast.reserve(Externs.size() + 64);
+  for (const auto &[Addr, Ext] : Externs)
+    if (Ext.Noreturn && Addr.Value != ~0ULL && Addr.Value != ~1ULL)
+      NrFast.insert(Addr.Value);
+  llvm::DenseSet<uint64_t> NamedNr;
+  for (const auto &[Addr, Name] : Names)
+    if (nameIsNoreturn(Name) && Addr.Value != ~0ULL && Addr.Value != ~1ULL) {
+      NamedNr.insert(Addr.Value);
+      NrFast.insert(Addr.Value);
+    }
   for (Function &F : Funcs) {
-    auto It = Names.find(F.Start);
-    F.IsNoreturn = It != Names.end() && nameIsNoreturn(It->second);
+    F.IsNoreturn = NamedNr.contains(F.Start.Value);
     if (F.IsNoreturn)
       Noreturn.insert(F.Start);
   }
 
   auto staticNr = [&](Va T) {
-    auto E = Externs.find(T);
-    if (E != Externs.end() && E->second.Noreturn)
-      return true;
-    auto N = Names.find(T);
-    if (N != Names.end() && nameIsNoreturn(N->second))
-      return true;
-    return Noreturn.count(T) != 0;
+    return T.Value != ~0ULL && T.Value != ~1ULL && NrFast.contains(T.Value);
   };
 
   // Worklist: a candidate (no `ret`, no unknown exit, >=1 exit) turns
@@ -172,7 +180,7 @@ std::set<Va> propagateImpl(std::vector<Function> &Funcs,
   // counts unproven tail targets; `Waiters[t]` lists candidates waiting
   // on `t`.
   std::vector<size_t> Pending(Funcs.size(), 0);
-  std::map<Va, std::vector<size_t>> Waiters;
+  llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 2>> Waiters;
   std::vector<size_t> Ready;
   for (size_t Ci = 0, N = Funcs.size(); Ci < N; ++Ci) {
     const Function &F = Funcs[Ci];
@@ -204,9 +212,10 @@ std::set<Va> propagateImpl(std::vector<Function> &Funcs,
         ++NrCalls;
       else if (E.Kind == Exit::Tag::Call && staticNr(E.Target))
         ++NrCalls;
-      else if (E.Kind == Exit::Tag::Call) {
+      else if (E.Kind == Exit::Tag::Call && E.Target.Value != ~0ULL &&
+               E.Target.Value != ~1ULL) {
         ++Pending[Ci];
-        Waiters[E.Target].push_back(Ci);
+        Waiters[E.Target.Value].push_back(Ci);
       }
     }
     if (Pending[Ci] == 0 && NrCalls > 0)
@@ -218,7 +227,7 @@ std::set<Va> propagateImpl(std::vector<Function> &Funcs,
     Function &F = Funcs[Ci];
     F.IsNoreturn = true;
     Noreturn.insert(F.Start);
-    auto W = Waiters.find(F.Start);
+    auto W = Waiters.find(F.Start.Value);
     if (W == Waiters.end())
       continue;
     for (size_t Dw : W->second) {

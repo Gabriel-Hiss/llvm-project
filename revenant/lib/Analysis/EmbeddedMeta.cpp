@@ -133,6 +133,8 @@ void collectRtti(Program &P, const Image &Img) {
   std::map<Va, size_t> TypeByDescriptor;
   std::map<std::string, size_t> TypeByName;
   for (const Section &S : Img.Sections) {
+    if (S.Flags.Execute)
+      continue;
     for (size_t Off = 16; Off + 8 < S.Data.size(); ++Off) {
       StringRef Tail(reinterpret_cast<const char *>(S.Data.data() + Off),
                      S.Data.size() - Off);
@@ -164,6 +166,8 @@ void collectRtti(Program &P, const Image &Img) {
   }
 
   for (const Section &S : Img.Sections) {
+    if (S.Flags.Execute)
+      continue;
     for (size_t Off = 0; Off + 24 <= S.Data.size(); Off += 4) {
       Va Locator = S.SecVa.wrappingAdd(Off);
       auto Signature = Img.readU32(Locator);

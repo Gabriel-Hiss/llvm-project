@@ -7,12 +7,20 @@
 #include "revenant/Analysis/Strings.h"
 #include "revenant/Analysis/Xrefs.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <functional>
 #include <iterator>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <tuple>
 #include <map>
 #include <set>
@@ -89,10 +97,135 @@ bool validStart(const Image &Img, const PdataMap &Pdata, Va Start) {
   return true;
 }
 
-void appendFunctionClaims(std::map<Va, Va> &Claims, const Function &F) {
-  for (const Range &R : F.Chunks)
-    addClaim(Claims, R.first, R.second);
-}
+/// Reusable thread pool where each worker holds its own Disasm instance.
+/// Lazily spawns workers on the first batch large enough to benefit, so
+/// small binaries and unit tests pay no thread-creation overhead.
+class AnalyzePool {
+public:
+  AnalyzePool(const Image &Img, const Disasm &MainDis)
+      : Img(Img), MainDis(MainDis) {
+    unsigned HW = std::thread::hardware_concurrency();
+    if (const char *V = std::getenv("REVENANT_THREADS"))
+      HW = std::max(1u, static_cast<unsigned>(std::atoi(V)));
+    NumThreads = std::clamp(HW, 1u, 20u);
+  }
+
+  ~AnalyzePool() {
+    if (Workers.empty())
+      return;
+    {
+      std::lock_guard<std::mutex> Lock(Mu);
+      Stop = true;
+      ++Gen;
+    }
+    CvStart.notify_all();
+    for (std::thread &T : Workers)
+      T.join();
+  }
+
+  void run(size_t Count, std::function<void(size_t, const Disasm &)> Fn) {
+    if (Count == 0)
+      return;
+    if (Count < 8 || NumThreads <= 1) {
+      for (size_t I = 0; I < Count; ++I)
+        Fn(I, MainDis);
+      return;
+    }
+    if (!Started)
+      startWorkers();
+    if (Workers.empty()) {
+      for (size_t I = 0; I < Count; ++I)
+        Fn(I, MainDis);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> Lock(Mu);
+      TaskFn = &Fn;
+      TaskCount = Count;
+      NextIdx.store(0, std::memory_order_relaxed);
+      Pending = Workers.size();
+      ++Gen;
+    }
+    CvStart.notify_all();
+    // Main thread also participates using MainDis.
+    constexpr size_t Batch = 16;
+    for (;;) {
+      size_t Lo = NextIdx.fetch_add(Batch, std::memory_order_relaxed);
+      if (Lo >= Count)
+        break;
+      size_t Hi = std::min(Count, Lo + Batch);
+      for (size_t I = Lo; I < Hi; ++I)
+        Fn(I, MainDis);
+    }
+    std::unique_lock<std::mutex> Lock(Mu);
+    CvDone.wait(Lock, [&] { return Pending == 0; });
+    TaskFn = nullptr;
+  }
+
+private:
+  void startWorkers() {
+    Started = true;
+    unsigned Extra = NumThreads - 1;
+    std::vector<Disasm> LocalDis;
+    LocalDis.reserve(Extra);
+    for (unsigned W = 0; W < Extra; ++W) {
+      auto D = Disasm::create(Img);
+      if (!D) {
+        llvm::consumeError(D.takeError());
+        break;
+      }
+      LocalDis.push_back(std::move(*D));
+    }
+    Workers.reserve(LocalDis.size());
+    for (unsigned W = 0; W < LocalDis.size(); ++W) {
+      Workers.emplace_back([this, D = std::move(LocalDis[W])]() mutable {
+        uint64_t Seen = 0;
+        for (;;) {
+          std::function<void(size_t, const Disasm &)> *Fn = nullptr;
+          size_t Count = 0;
+          {
+            std::unique_lock<std::mutex> Lock(Mu);
+            CvStart.wait(Lock, [&] { return Stop || Gen != Seen; });
+            if (Stop)
+              return;
+            Seen = Gen;
+            Fn = TaskFn;
+            Count = TaskCount;
+          }
+          constexpr size_t Batch = 16;
+          for (;;) {
+            size_t Lo = NextIdx.fetch_add(Batch, std::memory_order_relaxed);
+            if (Lo >= Count)
+              break;
+            size_t Hi = std::min(Count, Lo + Batch);
+            for (size_t I = Lo; I < Hi; ++I)
+              (*Fn)(I, D);
+          }
+          {
+            std::lock_guard<std::mutex> Lock(Mu);
+            if (--Pending == 0)
+              CvDone.notify_one();
+          }
+        }
+      });
+    }
+  }
+
+  const Image &Img;
+  const Disasm &MainDis;
+  unsigned NumThreads = 1;
+  bool Started = false;
+  std::vector<std::thread> Workers;
+  std::mutex Mu;
+  std::condition_variable CvStart;
+  std::condition_variable CvDone;
+  bool Stop = false;
+  uint64_t Gen = 0;
+  size_t Pending = 0;
+  std::function<void(size_t, const Disasm &)> *TaskFn = nullptr;
+  size_t TaskCount = 0;
+  std::atomic<size_t> NextIdx{0};
+};
 
 } // namespace
 
@@ -167,6 +300,7 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
     return P;
   }
   Disasm Dis = std::move(*ExpectedDis);
+  AnalyzePool Pool(*P.Img, Dis);
 
   PdataMap Pdata;
   PdataGroups Groups;
@@ -184,7 +318,8 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
   std::set<Va> Starts;
   std::set<Va> Weak = analysis_detail::collectInitialWeakCandidates(Pe);
   std::set<Va> SharedRipRefs;
-  std::vector<Va> Worklist(Seeds.begin(), Seeds.end());
+  std::vector<Va> Worklist;
+  Worklist.reserve(Seeds.size());
   auto IsNoreturn = [&](Va Address) {
     auto It = P.Externs->find(Address);
     if (It != P.Externs->end() && It->second.Noreturn)
@@ -201,35 +336,132 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
     TargetStarts.insert(Candidate);
     Pending.push_back(Candidate);
   };
+  for (Va Seed : Seeds)
+    enqueueStrong(Seed, Starts, Worklist);
 
   // Strong discovery collects direct call targets before weak pointers are
   // accepted. The sorted worklist makes output independent of thread order.
+  // Build full functions during discovery so Iteration 1 can reuse every
+  // function unaffected by newly discovered starts or shared RIP refs
+  // (avoiding a redundant full-binary decode pass).
+  std::map<Va, Function> Built;
+  std::set<Va> Processed;
+  std::vector<Va> DiscoveredDuringLoop;
+  bool FirstDiscoveryPass = true;
+  auto IsNamedNoreturnOnly = [&](Va Address) {
+    auto Ext = P.Externs->find(Address);
+    if (Ext != P.Externs->end() && Ext->second.Noreturn)
+      return false;
+    auto Name = P.Names->find(Address);
+    return Name != P.Names->end() && nameIsNoreturn(Name->second);
+  };
+  auto hasJumpTable = [](const Function &F) {
+    if (!F.UnresolvedIndirects.empty() || !F.DataRanges.empty())
+      return true;
+    for (const BasicBlock &B : F.Blocks)
+      if (B.SwitchIndex)
+        return true;
+    return false;
+  };
   while (!Worklist.empty()) {
+    std::vector<Va> ExecWork;
+    ExecWork.reserve(Worklist.size());
+    for (Va Start : Worklist)
+      if (P.Img->isExecutable(Start))
+        ExecWork.push_back(Start);
+    std::vector<analysis_detail::BuildResult> Results(ExecWork.size());
+    auto IsExternNoreturn = [&](Va Target) {
+      auto It = P.Externs->find(Target);
+      return It != P.Externs->end() && It->second.Noreturn;
+    };
+    Pool.run(ExecWork.size(), [&](size_t I, const Disasm &LocalDis) {
+      Results[I] = analysis_detail::buildFunction(
+          *P.Img, LocalDis, Hooks, ExecWork[I], Starts, Pdata, Groups,
+          SharedRipRefs, IsExternNoreturn, /*DiscoveryOnly=*/false);
+    });
     std::vector<Va> Calls;
     std::vector<Va> RipBatch;
-    for (Va Start : Worklist) {
-      if (!P.Img->isExecutable(Start))
-        continue;
-      analysis_detail::BuildResult Result = analysis_detail::buildFunction(
-          *P.Img, Dis, Hooks, Start, Starts, Pdata, Groups, SharedRipRefs,
-          [&](Va Target) {
-            auto It = P.Externs->find(Target);
-            return It != P.Externs->end() && It->second.Noreturn;
-          },
-          true);
+    for (analysis_detail::BuildResult &Result : Results) {
       Calls.insert(Calls.end(), Result.F.CallTargets.begin(),
                    Result.F.CallTargets.end());
       Weak.insert(Result.LeaTargets.begin(), Result.LeaTargets.end());
       Weak.insert(Result.ForeignTargets.begin(), Result.ForeignTargets.end());
       RipBatch.insert(RipBatch.end(), Result.RipRefs.begin(),
                       Result.RipRefs.end());
+      bool NeedsRebuild = hasJumpTable(Result.F);
+      if (!NeedsRebuild) {
+        for (Va Call : Result.F.CallTargets)
+          if (IsNamedNoreturnOnly(Call)) {
+            NeedsRebuild = true;
+            break;
+          }
+      }
+      if (!NeedsRebuild) {
+        const Va Start = Result.F.Start;
+        Built.insert_or_assign(Start, std::move(Result.F));
+        Processed.insert(Start);
+      }
     }
+    // Destroy remaining temporary discovery BuildResults in parallel.
+    Pool.run(Results.size(), [&](size_t I, const Disasm &) {
+      Results[I] = analysis_detail::BuildResult{};
+    });
     SharedRipRefs.insert(RipBatch.begin(), RipBatch.end());
     Worklist.clear();
-    for (Va Seed : Seeds)
-      enqueueStrong(Seed, Starts, Worklist);
     for (Va Call : Calls)
       enqueueStrong(Call, Starts, Worklist);
+    if (!Worklist.empty())
+      DiscoveredDuringLoop.insert(DiscoveredDuringLoop.end(), Worklist.begin(),
+                                  Worklist.end());
+    FirstDiscoveryPass = false;
+  }
+  (void)FirstDiscoveryPass;
+  // Any cached function that jumped to a newly discovered start, or whose
+  // chunks contain a newly discovered start, must rebuild so block splits and
+  // tail-call edges classify identically to building after discovery.
+  if (!DiscoveredDuringLoop.empty()) {
+    llvm::sort(DiscoveredDuringLoop);
+    DiscoveredDuringLoop.erase(
+        std::unique(DiscoveredDuringLoop.begin(), DiscoveredDuringLoop.end()),
+        DiscoveredDuringLoop.end());
+    llvm::DenseSet<uint64_t> NewlyDiscovered;
+    NewlyDiscovered.reserve(DiscoveredDuringLoop.size());
+    for (Va V : DiscoveredDuringLoop)
+      NewlyDiscovered.insert(V.Value);
+    std::vector<Va> Invalidate;
+    for (const auto &[Start, F] : Built) {
+      bool Bad = false;
+      for (const Range &R : F.Chunks) {
+        auto It = std::lower_bound(DiscoveredDuringLoop.begin(),
+                                   DiscoveredDuringLoop.end(), R.first);
+        while (It != DiscoveredDuringLoop.end() && *It < R.second) {
+          if (*It != Start) {
+            Bad = true;
+            break;
+          }
+          ++It;
+        }
+        if (Bad)
+          break;
+      }
+      if (!Bad) {
+        for (const BasicBlock &B : F.Blocks) {
+          for (const Edge &E : B.Edges)
+            if (NewlyDiscovered.contains(E.To.Value)) {
+              Bad = true;
+              break;
+            }
+          if (Bad)
+            break;
+        }
+      }
+      if (Bad)
+        Invalidate.push_back(Start);
+    }
+    for (Va V : Invalidate) {
+      Built.erase(V);
+      Processed.erase(V);
+    }
   }
 
   // ---- full descent, weak candidates, orphan sweep ------------------------
@@ -239,8 +471,6 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
   // sweep runs once, and call targets found along the way promote to strong
   // starts for the next round.
   std::set<Va> StrongStarts = Starts;
-  std::map<Va, Function> Built;
-  std::set<Va> Processed;
   bool OrphanDone = false;
   std::vector<Function> Functions;
   constexpr size_t BatchSize = 64;
@@ -365,12 +595,13 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
     }
 
     {
-      std::vector<analysis_detail::BuildResult> Results;
-      Results.reserve(Rebuild.size());
-      for (Va Start : Rebuild)
-        Results.push_back(analysis_detail::buildFunction(
-            *P.Img, Dis, Hooks, Start, StrongStarts, Pdata, Groups,
-            SharedRipRefs, IsNoreturn));
+      std::vector<Va> Batch(Rebuild.begin(), Rebuild.end());
+      std::vector<analysis_detail::BuildResult> Results(Batch.size());
+      Pool.run(Batch.size(), [&](size_t I, const Disasm &LocalDis) {
+        Results[I] = analysis_detail::buildFunction(
+            *P.Img, LocalDis, Hooks, Batch[I], StrongStarts, Pdata, Groups,
+            SharedRipRefs, IsNoreturn);
+      });
       for (analysis_detail::BuildResult &Result : Results) {
         Weak.insert(Result.LeaTargets.begin(), Result.LeaTargets.end());
         Weak.insert(Result.ForeignTargets.begin(), Result.ForeignTargets.end());
@@ -381,10 +612,35 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
     }
     Processed.insert(NewStrong.begin(), NewStrong.end());
 
-    std::map<Va, Va> StrongClaims;
+    auto buildMergedClaims = [](std::vector<Range> &Ranges) {
+      std::map<Va, Va> Out;
+      if (Ranges.empty())
+        return Out;
+      llvm::sort(Ranges, [](const Range &A, const Range &B) {
+        return A.first != B.first ? A.first < B.first : A.second < B.second;
+      });
+      Va CurStart = Ranges[0].first;
+      Va CurEnd = Ranges[0].second;
+      for (size_t I = 1; I < Ranges.size(); ++I) {
+        if (Ranges[I].first <= CurEnd) {
+          if (Ranges[I].second > CurEnd)
+            CurEnd = Ranges[I].second;
+        } else {
+          Out.emplace_hint(Out.end(), CurStart, CurEnd);
+          CurStart = Ranges[I].first;
+          CurEnd = Ranges[I].second;
+        }
+      }
+      Out.emplace_hint(Out.end(), CurStart, CurEnd);
+      return Out;
+    };
+    std::vector<Range> StrongRanges;
+    StrongRanges.reserve(Built.size());
     for (const auto &[Start, F] : Built)
       if (StrongStarts.count(Start))
-        appendFunctionClaims(StrongClaims, F);
+        StrongRanges.insert(StrongRanges.end(), F.Chunks.begin(),
+                            F.Chunks.end());
+    std::map<Va, Va> StrongClaims = buildMergedClaims(StrongRanges);
     for (auto It = Built.begin(); It != Built.end();) {
       if (!StrongStarts.count(It->first) && claimedAt(StrongClaims, It->first))
         It = Built.erase(It);
@@ -395,14 +651,18 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
     std::set<Va> Pending = std::move(Weak);
     Weak.clear();
     std::set<Va> Rejected;
-    std::map<Va, Va> Claims;
-    std::map<Va, Va> DataClaims;
+    std::vector<Range> AllClaimRanges;
+    std::vector<Range> DataClaimRanges;
+    AllClaimRanges.reserve(Built.size());
     for (const auto &[Start, F] : Built) {
       (void)Start;
-      appendFunctionClaims(Claims, F);
-      for (const Range &R : F.DataRanges)
-        addClaim(DataClaims, R.first, R.second);
+      AllClaimRanges.insert(AllClaimRanges.end(), F.Chunks.begin(),
+                            F.Chunks.end());
+      DataClaimRanges.insert(DataClaimRanges.end(), F.DataRanges.begin(),
+                             F.DataRanges.end());
     }
+    std::map<Va, Va> Claims = buildMergedClaims(AllClaimRanges);
+    std::map<Va, Va> DataClaims = buildMergedClaims(DataClaimRanges);
     while (!Pending.empty()) {
       std::vector<Va> Candidates;
       while (Candidates.size() < BatchSize && !Pending.empty()) {
@@ -439,12 +699,12 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
       }
       if (Candidates.empty())
         break;
-      std::vector<analysis_detail::BuildResult> Results;
-      Results.reserve(Candidates.size());
-      for (Va S : Candidates)
-        Results.push_back(analysis_detail::buildFunction(
-            *P.Img, Dis, Hooks, S, StrongStarts, Pdata, Groups, SharedRipRefs,
-            IsNoreturn, false, &Claims));
+      std::vector<analysis_detail::BuildResult> Results(Candidates.size());
+      Pool.run(Candidates.size(), [&](size_t I, const Disasm &LocalDis) {
+        Results[I] = analysis_detail::buildFunction(
+            *P.Img, LocalDis, Hooks, Candidates[I], StrongStarts, Pdata, Groups,
+            SharedRipRefs, IsNoreturn, false, &Claims);
+      });
       for (analysis_detail::BuildResult &Result : Results) {
         Function &F = Result.F;
         if (claimedAt(Claims, F.Start)) {
@@ -570,11 +830,24 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
     std::set<Va> NoreturnStarts =
         propagateNoreturn(Functions, *P.Externs, *P.Names, Hooks);
     for (unsigned Pass = 0; Pass < 4; ++Pass) {
+      llvm::DenseSet<uint64_t> NrSet;
+      NrSet.reserve(P.Externs->size() + NoreturnStarts.size() + 32);
+      for (const auto &[Addr, Ext] : *P.Externs)
+        if (Ext.Noreturn && Addr.Value != ~0ULL && Addr.Value != ~1ULL)
+          NrSet.insert(Addr.Value);
+      for (const auto &[Addr, Name] : *P.Names)
+        if (nameIsNoreturn(Name) && Addr.Value != ~0ULL && Addr.Value != ~1ULL)
+          NrSet.insert(Addr.Value);
+      for (Va Addr : NoreturnStarts)
+        if (Addr.Value != ~0ULL && Addr.Value != ~1ULL)
+          NrSet.insert(Addr.Value);
       auto IsNoreturn2 = [&](Va Target) {
-        return IsNoreturn(Target) || NoreturnStarts.count(Target) != 0;
+        return Target.Value != ~0ULL && Target.Value != ~1ULL &&
+               NrSet.contains(Target.Value);
       };
-      std::set<Va> DirtyCallers;
-      for (const Function &F : Functions) {
+      std::vector<uint8_t> DirtyFlags(Functions.size(), 0);
+      Pool.run(Functions.size(), [&](size_t Fi, const Disasm &) {
+        const Function &F = Functions[Fi];
         for (const Instr &I : F.Instrs) {
           auto Target = callSiteTarget(I);
           if (!Target || !IsNoreturn2(*Target))
@@ -583,23 +856,33 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
           if (!B || B->EndKind == BlockEnd::Noreturn ||
               B->InstrsEnd == B->InstrsBegin)
             continue;
-          if (I.Addr != F.Instrs[B->InstrsEnd - 1].Addr)
-            DirtyCallers.insert(F.Start);
+          if (I.Addr != F.Instrs[B->InstrsEnd - 1].Addr) {
+            DirtyFlags[Fi] = 1;
+            break;
+          }
         }
-      }
-      if (DirtyCallers.empty())
+      });
+      std::vector<Va> DirtyBatch;
+      for (size_t Fi = 0; Fi < Functions.size(); ++Fi)
+        if (DirtyFlags[Fi])
+          DirtyBatch.push_back(Functions[Fi].Start);
+      if (DirtyBatch.empty())
         break;
-      for (Va Start : DirtyCallers) {
-        analysis_detail::BuildResult Result = analysis_detail::buildFunction(
-            *P.Img, Dis, Hooks, Start, StrongStarts, Pdata, Groups,
+      std::vector<analysis_detail::BuildResult> DirtyResults(DirtyBatch.size());
+      Pool.run(DirtyBatch.size(), [&](size_t I, const Disasm &LocalDis) {
+        DirtyResults[I] = analysis_detail::buildFunction(
+            *P.Img, LocalDis, Hooks, DirtyBatch[I], StrongStarts, Pdata, Groups,
             SharedRipRefs, IsNoreturn2);
+      });
+      llvm::DenseMap<uint64_t, size_t> FnIdx;
+      FnIdx.reserve(Functions.size());
+      for (size_t I = 0; I < Functions.size(); ++I)
+        FnIdx[Functions[I].Start.Value] = I;
+      for (size_t I = 0; I < DirtyBatch.size(); ++I) {
+        analysis_detail::BuildResult &Result = DirtyResults[I];
         setFunctionName(Result.F, *P.Names);
-        auto It = std::find_if(Functions.begin(), Functions.end(),
-                               [&](const Function &F) {
-                                 return F.Start == Start;
-                               });
-        if (It != Functions.end())
-          *It = std::move(Result.F);
+        if (auto It = FnIdx.find(DirtyBatch[I].Value); It != FnIdx.end())
+          Functions[It->second] = std::move(Result.F);
         SharedRipRefs.insert(Result.RipRefs.begin(), Result.RipRefs.end());
       }
       NoreturnStarts =
@@ -693,17 +976,25 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
       }
       if (Grown.empty())
         break;
-      for (Function &F : Functions) {
-        if (!Grown.count(F.Start))
-          continue;
-        analysis_detail::BuildResult Result = analysis_detail::buildFunction(
-            *P.Img, Dis, Hooks, F.Start, StrongStarts, Pdata, Groups,
-            SharedRipRefs, [&](Va Target) {
-              return IsNoreturn(Target) || NoreturnStarts.count(Target) != 0;
-            });
+      std::vector<size_t> GrownIndices;
+      for (size_t I = 0; I < Functions.size(); ++I)
+        if (Grown.count(Functions[I].Start))
+          GrownIndices.push_back(I);
+      std::vector<analysis_detail::BuildResult> GrownResults(
+          GrownIndices.size());
+      auto IsNoreturnGrown = [&](Va Target) {
+        return IsNoreturn(Target) || NoreturnStarts.count(Target) != 0;
+      };
+      Pool.run(GrownIndices.size(), [&](size_t I, const Disasm &LocalDis) {
+        GrownResults[I] = analysis_detail::buildFunction(
+            *P.Img, LocalDis, Hooks, Functions[GrownIndices[I]].Start,
+            StrongStarts, Pdata, Groups, SharedRipRefs, IsNoreturnGrown);
+      });
+      for (size_t I = 0; I < GrownIndices.size(); ++I) {
+        analysis_detail::BuildResult &Result = GrownResults[I];
         setFunctionName(Result.F, *P.Names);
         SharedRipRefs.insert(Result.RipRefs.begin(), Result.RipRefs.end());
-        F = std::move(Result.F);
+        Functions[GrownIndices[I]] = std::move(Result.F);
       }
     }
     break;
@@ -729,6 +1020,9 @@ Program analyze(const PeFile &Pe, const TargetHooks &Hooks) {
   P.Padding = decodePadding(Pe, AllChunks, AllData);
   for (Function &F : Functions)
     insertFunction(P, std::move(F));
+  // Release moved-from Function instruction/block buffers in parallel.
+  Pool.run(Functions.size(),
+           [&](size_t I, const Disasm &) { Functions[I] = Function{}; });
   buildChunkIndex(P);
   P.Resolver = makeResolver(P.Names, P.Externs, P.Strings);
   return P;
