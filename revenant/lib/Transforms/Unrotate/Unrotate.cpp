@@ -405,6 +405,8 @@ bool tryBlock(Function &F, BasicBlock *L) {
 } // namespace
 
 PreservedAnalyses revenant::UnrotatePass::run(Function &F, FunctionAnalysisManager &) {
+  if (F.isDeclaration() || F.hasOptNone() || F.size() < 2)
+    return PreservedAnalyses::all();
   bool Changed = false;
   // Snapshot blocks: the rewrite inserts one block per latch.
   SmallVector<BasicBlock *, 16> Blocks;

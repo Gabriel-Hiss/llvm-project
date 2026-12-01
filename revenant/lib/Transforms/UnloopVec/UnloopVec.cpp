@@ -3242,6 +3242,33 @@ bool runOnFunction(Function &F) {
 PreservedAnalyses UnloopVecPass::run(Function &F, FunctionAnalysisManager &) {
   if (F.isDeclaration() || F.hasOptNone())
     return PreservedAnalyses::all();
+  bool HasSelfLoop = false;
+  bool HasVecStore = false;
+  for (BasicBlock &BB : F) {
+    if (!HasSelfLoop) {
+      if (auto *Br = dyn_cast<BranchInst>(BB.getTerminator()))
+        if (Br->isConditional() &&
+            (Br->getSuccessor(0) == &BB || Br->getSuccessor(1) == &BB))
+          HasSelfLoop = true;
+    }
+    if (!HasVecStore) {
+      for (Instruction &I : BB) {
+        if (auto *SI = dyn_cast<StoreInst>(&I))
+          if (isa<FixedVectorType>(SI->getValueOperand()->getType())) {
+            HasVecStore = true;
+            break;
+          }
+      }
+    }
+    if (HasSelfLoop)
+      break;
+  }
+  if (!HasSelfLoop) {
+    if (!HasVecStore)
+      return PreservedAnalyses::all();
+    return scalarizeCountedWideMemory(F) ? PreservedAnalyses::none()
+                                         : PreservedAnalyses::all();
+  }
   bool Changed = runOnFunction(F);
   Changed |= unvecmaps::runUnvecMaps(F);
   if (!Changed)

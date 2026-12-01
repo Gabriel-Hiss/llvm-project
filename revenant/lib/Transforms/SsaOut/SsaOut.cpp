@@ -13,6 +13,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
@@ -134,13 +135,25 @@ bool inlineableByKind(Instruction *I, unsigned Uses) {
 void copyProvenance(const Instruction *Src, Instruction *Dst) {
   // Copy only revenant.va and dbg; nonnull/noundef on the source describe
   // the original pointer/value and are invalid on a fresh alloca or store.
-  if (MDNode *VA = Src->getMetadata("revenant.va"))
-    Dst->setMetadata("revenant.va", VA);
+  if (Src->hasMetadataOtherThanDebugLoc())
+    if (MDNode *VA = Src->getMetadata("revenant.va"))
+      Dst->setMetadata("revenant.va", VA);
   Dst->setDebugLoc(Src->getDebugLoc());
+}
+
+bool isCleanIdent(StringRef N) {
+  if (N.empty())
+    return false;
+  for (char C : N)
+    if (!((C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') ||
+          (C >= '0' && C <= '9') || C == '_' || C == '.'))
+      return false;
+  return true;
 }
 
 std::string sanitize(StringRef N) {
   std::string S;
+  S.reserve(N.size());
   for (char C : N) {
     if ((C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') ||
         (C >= '0' && C <= '9') || C == '_' || C == '.')
@@ -282,37 +295,62 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
   // One local per phi web + per materialized def. Keyed by canonical
   // name so web members share the slot.
   DenseMap<Value *, AllocaInst *> Materialized;
-  std::map<std::string, AllocaInst *> LocalByName;
+  StringMap<AllocaInst *> LocalByName;
   DenseMap<AllocaInst *, DILocalVariable *> LocalVar;
   unsigned TmpN = 0;
 
-  auto getOrCreateLocal = [&](std::string Key, Type *Ty,
+  // Cache common debug-info nodes once per function instead of recreating
+  // identical DIBasicType/DIExpression/DILocation nodes on every local.
+  DIType *DoubleDT = nullptr;
+  DIType *BoolDT = nullptr;
+  DIType *PtrDT = nullptr;
+  DenseMap<unsigned, DIType *> IntDT;
+  DIExpression *EmptyExpr = nullptr;
+  DILocation *EntryLoc = nullptr;
+
+  auto getOrCreateLocal = [&](StringRef Key, Type *Ty,
                               const Instruction *Provenance) -> AllocaInst * {
     auto It = LocalByName.find(Key);
     if (It != LocalByName.end())
       return It->second;
     IRBuilder<> B(&F.getEntryBlock(), F.getEntryBlock().begin());
     B.SetCurrentDebugLocation(DebugLoc());
-    AllocaInst *AI = B.CreateAlloca(Ty, nullptr, "v_" + sanitize(Key));
+    AllocaInst *AI =
+        isCleanIdent(Key)
+            ? B.CreateAlloca(Ty, nullptr, Twine("v_") + Key)
+            : B.CreateAlloca(Ty, nullptr, Twine("v_") + sanitize(Key));
     if (Provenance)
       copyProvenance(Provenance, AI);
     // Named local with a DI type: i64 for ints/pointers, double for
     // floating point. Frontends read the name and type from DI.
     DIType *DT = nullptr;
-    if (Ty->isFloatingPointTy())
-      DT = DIB.createBasicType("double", 64, dwarf::DW_ATE_float);
-    else if (Ty->isIntegerTy(1))
-      DT = DIB.createBasicType("bool", 1, dwarf::DW_ATE_boolean);
-    else if (Ty->isIntegerTy())
-      DT = DIB.createBasicType("long", Ty->getIntegerBitWidth(),
-                               dwarf::DW_ATE_signed);
-    else
-      DT = DIB.createBasicType("ptr", 64, dwarf::DW_ATE_address);
+    if (Ty->isFloatingPointTy()) {
+      if (!DoubleDT)
+        DoubleDT = DIB.createBasicType("double", 64, dwarf::DW_ATE_float);
+      DT = DoubleDT;
+    } else if (Ty->isIntegerTy(1)) {
+      if (!BoolDT)
+        BoolDT = DIB.createBasicType("bool", 1, dwarf::DW_ATE_boolean);
+      DT = BoolDT;
+    } else if (Ty->isIntegerTy()) {
+      unsigned Bits = Ty->getIntegerBitWidth();
+      DIType *&Slot = IntDT[Bits];
+      if (!Slot)
+        Slot = DIB.createBasicType("long", Bits, dwarf::DW_ATE_signed);
+      DT = Slot;
+    } else {
+      if (!PtrDT)
+        PtrDT = DIB.createBasicType("ptr", 64, dwarf::DW_ATE_address);
+      DT = PtrDT;
+    }
+    if (!EmptyExpr)
+      EmptyExpr = DIB.createExpression();
+    if (!EntryLoc)
+      EntryLoc = DILocation::get(Ctx, 1, 0, SP);
     DILocalVariable *Var =
         DIB.createAutoVariable(SP, AI->getName(), File, 1, DT);
-    DIB.insertDeclare(AI, Var, DIB.createExpression(),
-                      DILocation::get(Ctx, 1, 0, SP), AI->getNextNode());
-    LocalByName[Key] = AI;
+    DIB.insertDeclare(AI, Var, EmptyExpr, EntryLoc, AI->getNextNode());
+    LocalByName.try_emplace(Key, AI);
     LocalVar[AI] = Var;
     Changed = true;
     return AI;
@@ -320,14 +358,16 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
   // Key: the value's name (a web's root name), qualified by type when the
   // same name already holds a slot of another type (`rax.0` i64 next to
   // `rax.1` i32 must not share one alloca).
-  auto keyFor = [&](StringRef Name, Type *Ty) -> std::string {
-    std::string Base = Name.str();
-    auto It = LocalByName.find(Base);
+  auto keyFor = [&](StringRef Name, Type *Ty,
+                    std::string &Storage) -> StringRef {
+    auto It = LocalByName.find(Name);
     if (It == LocalByName.end() || It->second->getAllocatedType() == Ty)
-      return Base;
-    std::string TS;
-    raw_string_ostream(TS) << *Ty;
-    return Base + "." + TS;
+      return Name;
+    Storage.clear();
+    Storage.append(Name.data(), Name.size());
+    Storage.push_back('.');
+    raw_string_ostream(Storage) << *Ty;
+    return Storage;
   };
   // Demote materialized defs: every non-inlineable instruction with
   // uses gets a local; its def becomes `store`, each use a `load`.
@@ -340,6 +380,7 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
           !isa<PHINode>(&I) && !I.use_empty())
         DefOrder.push_back(&I);
 
+  std::string KeyBuf;
   for (Instruction *I : DefOrder) {
     unsigned U = Uses.lookup(I);
     // The exchange's `{ old, success }` has no local of its own: its
@@ -350,11 +391,13 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
     bool ExchangeField = EV && isa<AtomicCmpXchgInst>(EV->getAggregateOperand());
     if (!ExchangeField && inlineableByKind(I, U))
       continue; // stays inline for the frontend
-    std::string Key;
-    if (I->hasName())
-      Key = keyFor(I->getName(), I->getType());
-    else
-      Key = "tmp" + std::to_string(TmpN++);
+    StringRef Key;
+    if (I->hasName()) {
+      Key = keyFor(I->getName(), I->getType(), KeyBuf);
+    } else {
+      KeyBuf = "tmp" + std::to_string(TmpN++);
+      Key = KeyBuf;
+    }
     AllocaInst *AI = getOrCreateLocal(Key, I->getType(), I);
     Materialized[I] = AI;
   }
@@ -374,18 +417,18 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
     AllocaInst *AI;
     SmallVector<PHINode *, 8> Phis;
   };
-  std::map<std::string, SmallVector<Temporary, 2>> Temporaries;
+  StringMap<SmallVector<Temporary, 2>> Temporaries;
   DenseMap<PHINode *, AllocaInst *> WebLocal;
   for (BasicBlock &BB : F) {
     for (PHINode &PN : BB.phis()) {
       PHINode *Root = Webs.root(&PN);
       AllocaInst *&AI = WebLocal[Root];
       if (!AI && Root->hasName()) {
-        AI = getOrCreateLocal(keyFor(Root->getName(), PN.getType()),
+        AI = getOrCreateLocal(keyFor(Root->getName(), PN.getType(), KeyBuf),
                               PN.getType(), &PN);
       } else if (!AI) {
         ArrayRef<PHINode *> Web = Webs.members(Root);
-        std::string Key = keyFor("", PN.getType());
+        StringRef Key = keyFor("", PN.getType(), KeyBuf);
         SmallVector<Temporary, 2> &Shared = Temporaries[Key];
         for (Temporary &T : Shared)
           if (!Webs.interferes(T.Phis, Web)) {
@@ -394,8 +437,13 @@ PreservedAnalyses SsaOutPass::run(Function &F, FunctionAnalysisManager &) {
             break;
           }
         if (!AI) {
-          AI = getOrCreateLocal(Shared.empty() ? Key : freshTmpKey(),
-                                PN.getType(), &PN);
+          std::string Fresh;
+          StringRef LocalKey = Key;
+          if (!Shared.empty()) {
+            Fresh = freshTmpKey();
+            LocalKey = Fresh;
+          }
+          AI = getOrCreateLocal(LocalKey, PN.getType(), &PN);
           Shared.push_back({AI, SmallVector<PHINode *, 8>(Web)});
         }
       }

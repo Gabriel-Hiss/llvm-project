@@ -68,11 +68,8 @@ bool endsMirBlock(const CallBase &CB) {
   return true;
 }
 
-/// A block name that no other block uses. The contract names the blocks
-/// a pass synthesizes `bb_x<index>`; the index is the position of the
-/// block in the function, but a block that an earlier split moved keeps
-/// its old index in its name, so the next free index is scanned for.
-std::string freshBlockName(const Function &F) {
+/// Next unused `bb_x<index>` suffix in `F`.
+unsigned nextFreshBlockIndex(const Function &F) {
   unsigned Next = 0;
   for (const BasicBlock &BB : F) {
     StringRef N = BB.getName();
@@ -82,7 +79,7 @@ std::string freshBlockName(const Function &F) {
     if (!N.drop_front(4).getAsInteger(10, Idx))
       Next = std::max(Next, Idx + 1);
   }
-  return "bb_x" + utostr(Next);
+  return Next;
 }
 
 /// Split every block right after a call that is not its last instruction.
@@ -129,11 +126,12 @@ bool splitAfterCalls(Function &F, unsigned &Changed) {
     return false;
 
   bool Any = false;
+  unsigned NextIdx = nextFreshBlockIndex(F);
   for (CallBase *CB : Splittable) {
     Instruction *Next = CB->getNextNode();
     BasicBlock *BB = CB->getParent();
     // The tail moves into the new block; the successor PHIs follow.
-    BB->splitBasicBlock(Next->getIterator(), freshBlockName(F));
+    BB->splitBasicBlock(Next->getIterator(), "bb_x" + utostr(NextIdx++));
     // The new branch stands where the call was: it keeps the call's
     // provenance, as the contract requires of every instruction. A call
     // without provenance (a deopt pass rebuilt it) lends it to the

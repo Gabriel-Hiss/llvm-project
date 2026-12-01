@@ -696,6 +696,8 @@ bool rewrite(Function &F, const LoopShape &S) {
 
 PreservedAnalyses revenant::UntailRecPass::run(Function &F,
                                                FunctionAnalysisManager &) {
+  if (F.isDeclaration() || F.hasOptNone() || F.size() < 2)
+    return PreservedAnalyses::all();
   // Never turn an existing recursive call into a loop.
   if (hasSelfCall(F))
     return PreservedAnalyses::all();
