@@ -22,8 +22,10 @@
 #define REVENANT_ANALYSIS_SIGNATURES_H
 
 #include "revenant/Core/Va.h"
+#include "llvm/ADT/DenseMap.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <map>
 #include <utility>
@@ -32,6 +34,7 @@
 namespace revenant {
 
 class Disasm;
+struct Function;
 struct Program;
 
 /// Where a parameter arrives (Rust `sigs::ParamLoc`).
@@ -132,10 +135,18 @@ struct Signatures {
   }
 };
 
+using MaterializedFnCallback = std::function<void(
+    const std::vector<Function> &Storage,
+    const llvm::DenseMap<uint64_t, const Function *> &ByVa)>;
+
 /// Compute signatures for all functions + externs (Rust
 /// `sigs::analyze`). `Dis` decodes the compact `FuncRecord` instruction
-/// lists back into `Instr`s; it must reference `*Prog.Img`.
-Signatures analyzeSignatures(const Program &Prog, const Disasm &Dis);
+/// lists back into `Instr`s; it must reference `*Prog.Img`. When
+/// `OnMaterialized` is supplied and the prebuilt cache is active, it is
+/// invoked before the materialized functions are released so callers can
+/// reuse them without re-decoding.
+Signatures analyzeSignatures(const Program &Prog, const Disasm &Dis,
+                             const MaterializedFnCallback &OnMaterialized = nullptr);
 
 } // end namespace revenant
 
