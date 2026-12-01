@@ -94,6 +94,7 @@ GenContext::GenContext(LiftState &LS)
     : llvm::revenant::X86LiftContext(LS.Mod.getContext(), LS.Mod, LS.Fn,
                                      *LS.MC.MII, *LS.MC.MRI),
       LS(LS) {
+  setEmitInsnVA(LS.EmitInsnVA);
   for (const Instr &I : LS.Instrs)
     for (const MCOperand &Op : I.Inst)
       if (Op.isReg() && X86II::isYMMReg(Op.getReg()))

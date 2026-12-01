@@ -1593,9 +1593,10 @@ Value *X86LiftContext::atomicNeg(Value *Addr, unsigned W) {
     auto *Result = HB.CreatePHI(Ty, 1);
     Result->addIncoming(Old, Loop);
     HB.CreateRet(Result);
-    for (BasicBlock &BB : *Helper)
-      for (Instruction &I : BB)
-        ::revenant::ir::setInstructionVA(I, curVA());
+    if (emitInsnVA())
+      for (BasicBlock &BB : *Helper)
+        for (Instruction &I : BB)
+          ::revenant::ir::setInstructionVA(I, curVA());
   }
   CallInst *Call = B.CreateCall(Helper, {B.CreateIntToPtr(Addr, ptrTy())});
   Helper->setCallingConv(CallingConv::Win64);

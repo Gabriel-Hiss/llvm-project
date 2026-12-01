@@ -19,8 +19,9 @@ LiftContext::LiftContext(LLVMContext &C, Module &M, Function &F)
 
 void LiftContext::setVA(uint64_t VA) {
   CurVA = VA;
-  VAMD = VA ? MDNode::get(Ctx, ConstantAsMetadata::get(constI(VA, 64)))
-            : nullptr;
+  VAMD = (EmitInsnVA && VA)
+             ? MDNode::get(Ctx, ConstantAsMetadata::get(constI(VA, 64)))
+             : nullptr;
 }
 
 void LiftContext::emitOpaque(const MCInst &MI, StringRef Name) {

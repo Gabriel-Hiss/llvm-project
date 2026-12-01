@@ -340,11 +340,13 @@ llvm::Error LiftState::liftInstr(const Instr &I) {
   liftInstrBody(I);
   // Provenance for everything this instruction created through LiftState's
   // builder (the generated table tags its own).
-  llvm::BasicBlock::iterator It =
-      Before ? std::next(Before->getIterator()) : BB->begin();
-  for (; It != BB->end(); ++It)
-    if (!ir::getInstructionVA(*It))
-      ir::setInstructionVA(*It, I.Addr.Value);
+  if (EmitInsnVA) {
+    llvm::BasicBlock::iterator It =
+        Before ? std::next(Before->getIterator()) : BB->begin();
+    for (; It != BB->end(); ++It)
+      if (!ir::getInstructionVA(*It))
+        ir::setInstructionVA(*It, I.Addr.Value);
+  }
   return llvm::Error::success();
 }
 
@@ -399,7 +401,8 @@ void LiftState::liftOpaque(const Instr &I) {
   llvm::CallInst *Call = B.CreateCall(Stub, Args);
   Call->setMetadata(ir::MDKindOpaque,
                     llvm::MDNode::get(Mod.getContext(), {}));
-  ir::setInstructionVA(*Call, I.Addr.Value);
+  if (EmitInsnVA)
+    ir::setInstructionVA(*Call, I.Addr.Value);
   Fallbacks.push_back({I.Addr, Mn + " (" + D.format(I, P.Resolver) + ")"});
   // Opaque instructions clobber flags; volatile regs become unknown like
   // after a call (the Rust opaque writes back used regs, this keeps the

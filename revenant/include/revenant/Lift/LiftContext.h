@@ -66,9 +66,15 @@ public:
 
   /// VA of the instruction currently being lifted. Every instruction created
   /// after this call gets !revenant.va !{i64 <VA>} until setVA is called
-  /// again (0 clears it).
+  /// again (0 clears it), unless per-instruction VA tagging is disabled.
   void setVA(uint64_t VA);
   uint64_t curVA() const { return CurVA; }
+  void setEmitInsnVA(bool Emit) {
+    EmitInsnVA = Emit;
+    if (!Emit)
+      VAMD = nullptr;
+  }
+  bool emitInsnVA() const { return EmitInsnVA; }
 
   /// End VA (VA + Size) of the instruction being lifted; needed for
   /// RIP-relative and call-return-address semantics.
@@ -165,6 +171,7 @@ protected:
   unsigned OpaqueMDKind;
   uint64_t CurVA = 0;
   uint64_t NextVA = 0;
+  bool EmitInsnVA = true;
   std::vector<PendingFlow> Flows;
 };
 

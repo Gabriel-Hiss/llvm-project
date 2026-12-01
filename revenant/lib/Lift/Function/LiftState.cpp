@@ -15,6 +15,8 @@
 #include "X86MCTargetDesc.h"
 #include "X86BaseInfo.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -26,6 +28,10 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Triple.h"
+
+#include <atomic>
+#include <algorithm>
+#include <thread>
 
 using namespace llvm;
 
@@ -334,8 +340,8 @@ bool isRbp(MCRegister R) { return R == X86::RBP || R == X86::EBP; }
 /// Is `va` an import thunk for `__chkstk`?
 bool isChkstk(const Program &P, Va Addr) {
   if (P.Externs)
-    for (auto &[Slot, E] : *P.Externs)
-      if (E.Name.find("chkstk") != std::string::npos && E.Slot == Addr)
+    if (auto It = P.Externs->find(Addr); It != P.Externs->end())
+      if (It->second.Name.find("chkstk") != std::string::npos)
         return true;
   if (P.Names)
     if (auto It = P.Names->find(Addr); It != P.Names->end())
@@ -351,8 +357,16 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
                                              ArrayRef<Instr> Instrs) {
   const X86MCTools &MC = X86MCTools::get();
   StackInfo Out;
-  std::map<Va, int64_t> BlockIn;
-  std::vector<std::pair<Va, int64_t>> Work = {{F.Start, 0}};
+  Out.Deltas.reserve(Instrs.size());
+  DenseMap<uint64_t, int64_t> BlockIn;
+  BlockIn.reserve(F.Blocks.size());
+  DenseMap<uint64_t, const BlockRec *> BlockByStart;
+  if (F.Blocks.size() > 8) {
+    BlockByStart.reserve(F.Blocks.size());
+    for (const BlockRec &BB : F.Blocks)
+      BlockByStart.try_emplace(BB.startVa(*P.Img).Value, &BB);
+  }
+  SmallVector<std::pair<Va, int64_t>, 16> Work = {{F.Start, 0}};
   // The instruction that established the frame pointer, if any.
   Va RbpSetup{};
 
@@ -364,17 +378,20 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
   };
 
   while (!Work.empty()) {
-    auto [Start, InDelta] = Work.back();
-    Work.pop_back();
+    auto [Start, InDelta] = Work.pop_back_val();
     const BlockRec *B = nullptr;
-    for (const BlockRec &BB : F.Blocks)
-      if (BB.startVa(*P.Img) == Start) {
-        B = &BB;
-        break;
-      }
+    if (!BlockByStart.empty()) {
+      B = BlockByStart.lookup(Start.Value);
+    } else {
+      for (const BlockRec &BB : F.Blocks)
+        if (BB.startVa(*P.Img) == Start) {
+          B = &BB;
+          break;
+        }
+    }
     if (!B)
       continue;
-    if (auto It = BlockIn.find(Start); It != BlockIn.end()) {
+    if (auto It = BlockIn.find(Start.Value); It != BlockIn.end()) {
       // Paths that reach a block at different rsp depths (shrink-wrapped
       // epilogues, Go stack-growth stubs) keep the first depth seen; the
       // function still lifts, with frame offsets right for that path.
@@ -382,12 +399,12 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
         Out.JoinMismatches++;
       continue;
     }
-    BlockIn[Start] = InDelta;
+    BlockIn[Start.Value] = InDelta;
     int64_t Delta = InDelta;
     std::optional<int64_t> ChkstkSize;
 
-    auto bump = [&](int64_t D2, const Instr &I) {
-      auto Ops = logicalOps(I.Inst, MC.MII->get(I.Inst.getOpcode()));
+    auto bump = [&](int64_t D2, const Instr &I,
+                    const std::vector<LogOp> &Ops) {
       for (unsigned L = 0; L < Ops.size(); ++L) {
         if (Ops[L].Kind != LogOpKind::Mem)
           continue;
@@ -412,8 +429,8 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
       const Instr &Ins = Instrs[I];
       auto Ops = logicalOps(Ins.Inst, MC.MII->get(Ins.Inst.getOpcode()));
       Va Ip = Ins.Addr;
-      Out.Deltas[Ip] = Delta;
-      bump(Delta, Ins);
+      Out.Deltas[Ip.Value] = Delta;
+      bump(Delta, Ins, Ops);
       StringRef N = opName(Ins, MC);
 
       // Frame-pointer detection: `mov rbp, rsp` / `lea rbp, [rsp+X]`.
@@ -516,7 +533,7 @@ llvm::Expected<StackInfo> lift::analyzeStack(const Program &P,
     for (const BlockRec &BB : F.Blocks) {
       for (size_t I = BB.InstrsBegin; I < BB.InstrsEnd && !Rewritten; ++I) {
         const Instr &Ins = Instrs[I];
-        if (Ins.Addr == RbpSetup || !BlockIn.count(BB.startVa(*P.Img)))
+        if (Ins.Addr == RbpSetup || !BlockIn.count(BB.startVa(*P.Img).Value))
           continue;
         const MCInstrDesc &Desc = MC.MII->get(Ins.Inst.getOpcode());
         StringRef N = opName(Ins, MC);
@@ -547,7 +564,22 @@ LiftState::LiftState(llvm::Module &M, llvm::Function &Fn, const Program &P,
                      const Signatures *Sigs, StackInfo S,
                      llvm::ArrayRef<Instr> Is)
     : Mod(M), Fn(Fn), B(M.getContext()), P(P), F(F), D(D), Sigs(Sigs),
-      Stack(std::move(S)), Instrs(Is), MC(X86MCTools::get()) {}
+      Stack(std::move(S)), Instrs(Is), MC(X86MCTools::get()) {
+  LLVMContext &C = M.getContext();
+  TyI1 = IntegerType::getInt1Ty(C);
+  TyI8 = IntegerType::getInt8Ty(C);
+  TyI16 = IntegerType::getInt16Ty(C);
+  TyI32 = IntegerType::getInt32Ty(C);
+  TyI64 = IntegerType::getInt64Ty(C);
+  TyI128 = IntegerType::get(C, 128);
+  TyPtr = PointerType::getUnqual(C);
+  CZero1 = ConstantInt::getFalse(C);
+  COne1 = ConstantInt::getTrue(C);
+  CZero32 = ConstantInt::get(TyI32, 0);
+  COne32 = ConstantInt::get(TyI32, 1);
+  CZero64 = ConstantInt::get(TyI64, 0);
+  COne64 = ConstantInt::get(TyI64, 1);
+}
 
 llvm::AllocaInst *LiftState::entryAlloca(llvm::Type *Ty,
                                          llvm::StringRef Name) {
@@ -691,6 +723,196 @@ unsigned LiftState::opBits(const Instr &I, unsigned L) const {
 // Registers and flags
 //===--------------------------------------------------------------------===//
 
+int LiftState::gprSlotIndex(MCRegister Root) {
+  switch (Root.id()) {
+  case X86::RAX: return 0;
+  case X86::RCX: return 1;
+  case X86::RDX: return 2;
+  case X86::RBX: return 3;
+  case X86::RSI: return 4;
+  case X86::RDI: return 5;
+  case X86::RBP: return 6;
+  case X86::R8:  return 7;
+  case X86::R9:  return 8;
+  case X86::R10: return 9;
+  case X86::R11: return 10;
+  case X86::R12: return 11;
+  case X86::R13: return 12;
+  case X86::R14: return 13;
+  case X86::R15: return 14;
+  default: return -1;
+  }
+}
+
+int LiftState::flagSlotIndex(StringRef N) {
+  if (N.empty())
+    return -1;
+  switch (N[0]) {
+  case 'z': return 31;
+  case 's': return 32;
+  case 'c': return 33;
+  case 'o': return 34;
+  case 'p': return 35;
+  default: return -1;
+  }
+}
+
+static const char *ssaSlotName(unsigned Slot) {
+  static const char *Names[LiftState::NumSSASlots] = {
+      "rax",   "rcx",   "rdx",   "rbx",   "rsi",   "rdi",   "rbp",   "r8",
+      "r9",    "r10",   "r11",   "r12",   "r13",   "r14",   "r15",   "xmm0",
+      "xmm1",  "xmm2",  "xmm3",  "xmm4",  "xmm5",  "xmm6",  "xmm7",  "xmm8",
+      "xmm9",  "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "zf",
+      "sf",    "cf",    "of",    "pf"};
+  return Slot < LiftState::NumSSASlots ? Names[Slot] : "reg";
+}
+
+static Type *ssaSlotType(LLVMContext &C, unsigned Slot) {
+  if (Slot < 15)
+    return Type::getInt64Ty(C);
+  if (Slot < 31)
+    return Type::getInt128Ty(C);
+  return Type::getInt1Ty(C);
+}
+
+void LiftState::initEntrySSA(llvm::BasicBlock *Entry) {
+  DirectSSA = true;
+  BBToIdx.clear();
+  IdxToBB.clear();
+  CurDef.clear();
+  IncompletePhis.clear();
+  BBToIdx[Entry] = 0;
+  IdxToBB.push_back(Entry);
+  std::array<Value *, NumSSASlots> Init{};
+  Value *U64 = UndefValue::get(i64());
+  Value *U128 = UndefValue::get(iN(128));
+  Value *U1 = UndefValue::get(iN(1));
+  for (unsigned K = 0; K < 15; ++K)
+    Init[K] = U64;
+  for (unsigned K = 15; K < 31; ++K)
+    Init[K] = U128;
+  for (unsigned K = 31; K < 36; ++K)
+    Init[K] = U1;
+  CurDef.push_back(Init);
+  LastSSABB = Entry;
+  LastSSABBIdx = 0;
+}
+
+unsigned LiftState::ssaBBIdx(llvm::BasicBlock *BB) {
+  if (BB == LastSSABB)
+    return LastSSABBIdx;
+  auto [It, New] = BBToIdx.try_emplace(BB, static_cast<unsigned>(IdxToBB.size()));
+  if (New) {
+    IdxToBB.push_back(BB);
+    CurDef.emplace_back(std::array<Value *, NumSSASlots>{});
+  }
+  LastSSABB = BB;
+  LastSSABBIdx = It->second;
+  return It->second;
+}
+
+Value *LiftState::ssaRead(unsigned Slot) {
+  llvm::BasicBlock *BB = B.GetInsertBlock();
+  unsigned BI = ssaBBIdx(BB);
+  if (Value *V = CurDef[BI][Slot])
+    return V;
+  if (BI == 0)
+    return UndefValue::get(ssaSlotType(Mod.getContext(), Slot));
+  PHINode *Phi =
+      PHINode::Create(ssaSlotType(Mod.getContext(), Slot), 2, ssaSlotName(Slot));
+  Phi->insertInto(BB, BB->begin());
+  CurDef[BI][Slot] = Phi;
+  IncompletePhis.push_back({BI, Slot, Phi});
+  return Phi;
+}
+
+void LiftState::ssaWrite(unsigned Slot, Value *V) {
+  CurDef[ssaBBIdx(B.GetInsertBlock())][Slot] = V;
+}
+
+void LiftState::finalizeSSA() {
+  if (!DirectSSA)
+    return;
+  LLVMContext &Ctx = Mod.getContext();
+  auto readRecursive = [&](unsigned BI, unsigned Slot) -> Value * {
+    if (Value *V = CurDef[BI][Slot])
+      return V;
+    if (BI == 0)
+      return UndefValue::get(ssaSlotType(Ctx, Slot));
+    llvm::BasicBlock *BB = IdxToBB[BI];
+    if (pred_empty(BB)) {
+      Value *U = UndefValue::get(ssaSlotType(Ctx, Slot));
+      CurDef[BI][Slot] = U;
+      return U;
+    }
+    PHINode *Phi = PHINode::Create(ssaSlotType(Ctx, Slot), pred_size(BB),
+                                   ssaSlotName(Slot));
+    Phi->insertInto(BB, BB->begin());
+    CurDef[BI][Slot] = Phi;
+    IncompletePhis.push_back({BI, Slot, Phi});
+    return Phi;
+  };
+  for (size_t K = 0; K < IncompletePhis.size(); ++K) {
+    unsigned BI = IncompletePhis[K].BBIdx;
+    unsigned Slot = IncompletePhis[K].Slot;
+    PHINode *Phi = IncompletePhis[K].Phi;
+    llvm::BasicBlock *BB = IdxToBB[BI];
+    if (pred_empty(BB)) {
+      Value *U = UndefValue::get(Phi->getType());
+      if (CurDef[BI][Slot] == Phi)
+        CurDef[BI][Slot] = U;
+      Phi->replaceAllUsesWith(U);
+      Phi->eraseFromParent();
+      IncompletePhis[K].Phi = nullptr;
+      continue;
+    }
+    for (llvm::BasicBlock *Pred : predecessors(BB)) {
+      unsigned PredIdx = ssaBBIdx(Pred);
+      Value *In = readRecursive(PredIdx, Slot);
+      Phi->addIncoming(In, Pred);
+    }
+  }
+  SmallVector<PHINode *, 64> Work;
+  SmallPtrSet<PHINode *, 32> InWork;
+  Work.reserve(IncompletePhis.size());
+  for (const PendingPhi &PP : IncompletePhis) {
+    if (PP.Phi && InWork.insert(PP.Phi).second)
+      Work.push_back(PP.Phi);
+  }
+  while (!Work.empty()) {
+    PHINode *Phi = Work.pop_back_val();
+    InWork.erase(Phi);
+    if (Phi->use_empty()) {
+      Phi->eraseFromParent();
+      continue;
+    }
+    Value *Same = nullptr;
+    bool Trivial = true;
+    for (Value *In : Phi->incoming_values()) {
+      if (In == Phi || In == Same)
+        continue;
+      if (Same != nullptr) {
+        Trivial = false;
+        break;
+      }
+      Same = In;
+    }
+    if (!Trivial)
+      continue;
+    if (!Same)
+      Same = UndefValue::get(Phi->getType());
+    SmallVector<PHINode *, 8> Users;
+    for (User *U : Phi->users())
+      if (auto *UP = dyn_cast<PHINode>(U); UP && UP != Phi)
+        Users.push_back(UP);
+    Phi->replaceAllUsesWith(Same);
+    Phi->eraseFromParent();
+    for (PHINode *UP : Users)
+      if (InWork.insert(UP).second)
+        Work.push_back(UP);
+  }
+}
+
 Value *LiftState::regRead(MCRegister R) {
   if (R == X86::RIP || R == X86::EIP)
     return ci(0); // RIP is never read directly; mem RIP uses MemTarget.
@@ -708,6 +930,8 @@ Value *LiftState::regRead(MCRegister R) {
     return B.CreatePtrToInt(P, i64(), "rsp");
   }
   if (auto Slot = xmmSlotOf(R)) {
+    if (DirectSSA)
+      return ssaRead(15u + *Slot);
     auto It = Xmm.find(*Slot);
     if (It == Xmm.end())
       return UndefValue::get(iN(128));
@@ -719,8 +943,15 @@ Value *LiftState::regRead(MCRegister R) {
       return UndefValue::get(iN(128));
     return UndefValue::get(i64());
   }
-  AllocaInst *Al = Gpr[Root];
-  Value *V = B.CreateLoad(i64(), Al, "r");
+  Value *V = nullptr;
+  if (DirectSSA) {
+    int Slot = gprSlotIndex(Root);
+    V = Slot >= 0 ? ssaRead(static_cast<unsigned>(Slot))
+                  : UndefValue::get(i64());
+  } else {
+    AllocaInst *Al = Gpr[Root];
+    V = B.CreateLoad(i64(), Al, "r");
+  }
   auto [Off, Bits] = regOffsetBits(R, *MC.MRI);
   if (Off)
     V = B.CreateLShr(V, ci(Off), "s");
@@ -733,6 +964,10 @@ void LiftState::regWrite(MCRegister R, Value *V) {
   if (isRsp(R) || R == X86::RIP || R == X86::EIP)
     return; // rsp is virtual: the frame delta tracks it.
   if (auto Slot = xmmSlotOf(R)) {
+    if (DirectSSA) {
+      ssaWrite(15u + *Slot, extTo(V, 128));
+      return;
+    }
     auto It = Xmm.find(*Slot);
     if (It != Xmm.end())
       B.CreateStore(extTo(V, 128), It->second);
@@ -741,9 +976,31 @@ void LiftState::regWrite(MCRegister R, Value *V) {
   MCRegister Root = gprRootOf(R);
   if (!Root.isValid())
     return;
-  AllocaInst *Al = Gpr[Root];
   auto [Off, Bits] = regOffsetBits(R, *MC.MRI);
   V = extTo(V, Bits);
+  if (DirectSSA) {
+    int Slot = gprSlotIndex(Root);
+    if (Slot < 0)
+      return;
+    unsigned USlot = static_cast<unsigned>(Slot);
+    if (Bits == 64) {
+      ssaWrite(USlot, V);
+      return;
+    }
+    if (Bits == 32 && Off == 0) {
+      ssaWrite(USlot, B.CreateZExt(V, i64(), "z"));
+      return;
+    }
+    Value *Old = ssaRead(USlot);
+    uint64_t Mask = ~(((uint64_t)-1 >> (64 - Bits)) << Off);
+    Value *Cleared = B.CreateAnd(Old, ci(Mask), "clr");
+    Value *Ins = B.CreateZExt(V, i64(), "z");
+    if (Off)
+      Ins = B.CreateShl(Ins, ci(Off), "sh");
+    ssaWrite(USlot, B.CreateOr(Cleared, Ins, "m"));
+    return;
+  }
+  AllocaInst *Al = Gpr[Root];
   if (Bits == 64) {
     B.CreateStore(V, Al);
     return;
@@ -763,6 +1020,11 @@ void LiftState::regWrite(MCRegister R, Value *V) {
 }
 
 Value *LiftState::flagRead(StringRef N) {
+  if (DirectSSA) {
+    int Slot = flagSlotIndex(N);
+    return Slot >= 0 ? ssaRead(static_cast<unsigned>(Slot))
+                     : UndefValue::get(iN(1));
+  }
   return B.CreateLoad(iN(1), Flags[N], N);
 }
 
@@ -770,6 +1032,12 @@ void LiftState::flagWrite(StringRef N, Value *I1) {
   Value *V = I1;
   if (V->getType()->getIntegerBitWidth() != 1)
     V = B.CreateICmpNE(V, ConstantInt::get(V->getType(), 0), "f");
+  if (DirectSSA) {
+    int Slot = flagSlotIndex(N);
+    if (Slot >= 0)
+      ssaWrite(static_cast<unsigned>(Slot), V);
+    return;
+  }
   B.CreateStore(V, Flags[N]);
 }
 
@@ -931,11 +1199,19 @@ Value *LiftState::globalPtr(Va Addr) {
   // True when Init came straight from the image, i.e. the bytes are the
   // program's data, not an analyzer-recognized string.
   bool FromImage = false;
-  if (!Init && !P.Functions.count(Addr)) {
-    Init = P.Img->readAtMost(Addr, 4096);
-    FromImage = true;
+  bool HasInit = false;
+  ArrayRef<uint8_t> InitBytes;
+  if (Init) {
+    HasInit = true;
+    InitBytes = *Init;
+  } else if (!P.Functions.count(Addr)) {
+    if (P.Img->sectionOf(Addr)) {
+      InitBytes = P.Img->dataAt(Addr, 4096);
+      HasInit = true;
+      FromImage = true;
+    }
   }
-  unsigned Sz = Init ? (unsigned)Init->size() : 16;
+  unsigned Sz = HasInit ? static_cast<unsigned>(InitBytes.size()) : 16;
   if (Sz == 0)
     Sz = 16;
   // Writable image data (the security cookie, mutable tables) carries the
@@ -952,17 +1228,17 @@ Value *LiftState::globalPtr(Va Addr) {
   auto Slot = std::lower_bound(Slots.begin(), Slots.end(), Addr);
   bool Rebased = Slot != Slots.end() &&
                  (FromImage ? *Slot == Addr : Slot->Value < Addr.Value + Sz);
+  ArrayType *ArrTy = ArrayType::get(iN(8), Sz);
   auto *G = new GlobalVariable(
-      Mod, ArrayType::get(iN(8), Sz),
-      /*isConstant=*/Init && !Writable && !Rebased,
-      Init ? GlobalValue::InternalLinkage : GlobalValue::ExternalLinkage,
+      Mod, ArrTy,
+      /*isConstant=*/HasInit && !Writable && !Rebased,
+      HasInit ? GlobalValue::InternalLinkage : GlobalValue::ExternalLinkage,
       nullptr, Name);
-  if (Init) {
-    SmallVector<Constant *, 16> Vals;
-    Vals.reserve(Init->size());
-    for (uint8_t V2 : *Init)
-      Vals.push_back(ci(V2, 8));
-    G->setInitializer(ConstantArray::get(ArrayType::get(iN(8), Sz), Vals));
+  if (HasInit) {
+    if (InitBytes.empty())
+      G->setInitializer(ConstantAggregateZero::get(ArrTy));
+    else
+      G->setInitializer(ConstantDataArray::get(Mod.getContext(), InitBytes));
   }
   ir::setGlobalVA(*G, Addr.Value);
   Globals[Addr] = G;
@@ -1028,20 +1304,16 @@ void LiftState::coverStringReads() {
     accessExtent(G, 0, Max, DL, Seen);
     if (Max <= Sz)
       continue;
-    std::optional<std::vector<uint8_t>> Raw = P.Img->readAtMost(Addr, Max);
-    if (!Raw || Raw->size() <= Sz)
+    ArrayRef<uint8_t> Raw = P.Img->dataAt(Addr, Max);
+    if (Raw.size() <= Sz)
       continue;
     const std::vector<Va> &Slots = P.Img->PointerSlots;
     auto Slot = std::lower_bound(Slots.begin(), Slots.end(), Addr);
-    bool Rebased = Slot != Slots.end() && Slot->Value < Addr.Value + Raw->size();
-    SmallVector<Constant *, 16> Vals;
-    Vals.reserve(Raw->size());
-    for (uint8_t Byte : *Raw)
-      Vals.push_back(ci(Byte, 8));
-    auto *Ty = ArrayType::get(iN(8), Raw->size());
+    bool Rebased = Slot != Slots.end() && Slot->Value < Addr.Value + Raw.size();
+    auto *Ty = ArrayType::get(iN(8), Raw.size());
     auto *Wide = new GlobalVariable(Mod, Ty, G->isConstant() && !Rebased,
                                     G->getLinkage(),
-                                    ConstantArray::get(Ty, Vals));
+                                    ConstantDataArray::get(Mod.getContext(), Raw));
     Wide->takeName(G);
     ir::setGlobalVA(*Wide, Addr.Value);
     G->replaceAllUsesWith(Wide);
@@ -1348,11 +1620,30 @@ Value *LiftState::evalCmpOperand(const CmpOperand &Loc, Va At) {
 }
 
 void LiftState::clobberFlags() {
+  if (DirectSSA) {
+    Value *U = UndefValue::get(iN(1));
+    unsigned BI = ssaBBIdx(B.GetInsertBlock());
+    for (unsigned Slot = 31; Slot < 36; ++Slot)
+      CurDef[BI][Slot] = U;
+    return;
+  }
   for (auto &[N, Al] : Flags)
     B.CreateStore(UndefValue::get(iN(1)), Al);
 }
 
 void LiftState::clobberVolatile() {
+  if (DirectSSA) {
+    Value *U64 = UndefValue::get(i64());
+    Value *U128 = UndefValue::get(iN(128));
+    unsigned BI = ssaBBIdx(B.GetInsertBlock());
+    static const unsigned VolSlots[7] = {0, 1, 2, 7, 8, 9, 10};
+    for (unsigned Slot : VolSlots)
+      CurDef[BI][Slot] = U64;
+    for (unsigned K = 0; K < 6; ++K)
+      CurDef[BI][15u + K] = U128;
+    clobberFlags();
+    return;
+  }
   for (MCRegister R : {X86::RAX, X86::RCX, X86::RDX, X86::R8, X86::R9,
                        X86::R10, X86::R11})
     B.CreateStore(UndefValue::get(i64()), Gpr[R]);
@@ -1364,6 +1655,11 @@ void LiftState::clobberVolatile() {
 namespace {
 /// Call clobber bits: rax rcx rdx r8 r9 r10 r11, then xmm0-5.
 constexpr uint32_t AllCallClobbers = (1u << 13) - 1;
+/// Extra metadata bits stored in `Signatures::CallClobbers` after fixpoint:
+/// - `CallClobberLeafExact`: `!Own.Unknown && Own.Next.empty()` (exact leaf mask).
+/// - `CallClobberSecCookie`: first instruction compares against `P.SecurityCookie`.
+constexpr uint32_t CallClobberLeafExact = 1u << 13;
+constexpr uint32_t CallClobberSecCookie = 1u << 14;
 
 /// The volatile registers one function body writes (explicit outs and
 /// implicit defs), and the functions it hands control to directly.
@@ -1372,6 +1668,8 @@ struct OwnWrites {
   /// Control can leave the known functions: an import, an indirect call or
   /// jump, a trap.
   bool Unknown = false;
+  /// True when the entry instruction is `cmp ..., [SecurityCookie]`.
+  bool SecurityCheckCookie = false;
   /// Direct callees and tail-call targets other than the function itself.
   SmallVector<Va, 4> Next;
 };
@@ -1379,6 +1677,12 @@ struct OwnWrites {
 OwnWrites ownWrites(const Program &P, const Disasm &D, const FuncRecord &F) {
   const X86MCTools &MC = X86MCTools::get();
   OwnWrites W;
+  if (P.SecurityCookie) {
+    if (auto First = D.decodeOne(F.Start);
+        First && First->HasMemTarget && First->MemTarget == *P.SecurityCookie &&
+        MC.MII->getName(First->Inst.getOpcode()).starts_with("CMP"))
+      W.SecurityCheckCookie = true;
+  }
   auto Mark = [&](MCRegister R) {
     switch (rootRegOf(R, *MC.MRI)) {
     case X86::RAX: W.Mask |= 1u << 0; break;
@@ -1427,6 +1731,65 @@ OwnWrites ownWrites(const Program &P, const Disasm &D, const FuncRecord &F) {
   return W;
 }
 
+OwnWrites ownWritesFromFn(const Program &P, const FuncRecord &F,
+                          const Function &Fn,
+                          const DenseSet<uint64_t> &KnownFns) {
+  const X86MCTools &MC = X86MCTools::get();
+  OwnWrites W;
+  if (P.SecurityCookie && P.Img) {
+    if (auto StartIdx = F.instrIndex(*P.Img, F.Start);
+        StartIdx && *StartIdx < Fn.Instrs.size()) {
+      const Instr &First = Fn.Instrs[*StartIdx];
+      if (First.HasMemTarget && First.MemTarget == *P.SecurityCookie &&
+          MC.MII->getName(First.Inst.getOpcode()).starts_with("CMP"))
+        W.SecurityCheckCookie = true;
+    }
+  }
+  auto Mark = [&](MCRegister R) {
+    switch (rootRegOf(R, *MC.MRI)) {
+    case X86::RAX: W.Mask |= 1u << 0; break;
+    case X86::RCX: W.Mask |= 1u << 1; break;
+    case X86::RDX: W.Mask |= 1u << 2; break;
+    case X86::R8: W.Mask |= 1u << 3; break;
+    case X86::R9: W.Mask |= 1u << 4; break;
+    case X86::R10: W.Mask |= 1u << 5; break;
+    case X86::R11: W.Mask |= 1u << 6; break;
+    default: break;
+    }
+    if (auto S = LiftState::xmmSlot(R); S && *S < 6)
+      W.Mask |= 1u << (7 + *S);
+  };
+  for (const Instr &DI : Fn.Instrs) {
+    if (DI.Addr == Va(0)) {
+      W.Unknown = true;
+      return W;
+    }
+    const MCInstrDesc &Desc = MC.MII->get(DI.Inst.getOpcode());
+    bool Leaves = DI.HasTarget && !F.instrIndex(*P.Img, DI.Target);
+    if ((Desc.isCall() || Leaves) && DI.HasTarget &&
+        DI.Flow != FlowKind::IndirectBranch) {
+      if (DI.Target != F.Start) {
+        if (!KnownFns.contains(DI.Target.Value)) {
+          W.Unknown = true;
+          return W;
+        }
+        W.Next.push_back(DI.Target);
+      }
+    } else if (Desc.isCall() || DI.Flow == FlowKind::IndirectBranch ||
+               DI.Flow == FlowKind::Trap) {
+      W.Unknown = true;
+      return W;
+    }
+    auto Ops = logicalOps(DI.Inst, Desc);
+    for (unsigned K = 0; K < Desc.getNumDefs() && K < Ops.size(); ++K)
+      if (Ops[K].Kind == LogOpKind::Reg)
+        Mark(DI.Inst.getOperand(Ops[K].MI).getReg());
+    for (MCPhysReg Def : Desc.implicit_defs())
+      Mark(Def);
+  }
+  return W;
+}
+
 /// The call clobbers of `F` from at most 64 reachable functions, for a
 /// lift without a precomputed table.
 uint32_t boundedCallClobbers(const Program &P, const Disasm &D,
@@ -1451,16 +1814,95 @@ uint32_t boundedCallClobbers(const Program &P, const Disasm &D,
 }
 } // namespace
 
-void computeCallClobbers(const Program &P, const Disasm &D, Signatures &S) {
+void computeCallClobbers(
+    const Program &P, const Disasm &D, Signatures &S,
+    const llvm::DenseMap<uint64_t, const Function *> *Prebuilt) {
   DenseMap<uint64_t, uint32_t> &Mask = S.CallClobbers;
   Mask.clear();
   DenseMap<uint64_t, SmallVector<uint64_t, 4>> Callers;
+  std::vector<const FuncRecord *> Recs;
+  Recs.reserve(P.Functions.size());
+  DenseSet<uint64_t> KnownFns;
+  if (Prebuilt)
+    KnownFns.reserve(P.Functions.size());
   for (const auto &[Start, Rec] : P.Functions) {
-    OwnWrites W = ownWrites(P, D, Rec);
-    Mask[Start.Value] = W.Unknown ? AllCallClobbers : W.Mask;
+    Recs.push_back(&Rec);
+    if (Prebuilt)
+      KnownFns.insert(Start.Value);
+  }
+  std::vector<OwnWrites> Results(Recs.size());
+  const unsigned Threads =
+      (P.Img && Recs.size() >= 256)
+          ? std::min<unsigned>(
+                std::max(1u, std::thread::hardware_concurrency()), 20u)
+          : 1u;
+  if (Prebuilt && Threads > 1) {
+    std::atomic<size_t> Next{0};
+    auto Worker = [&] {
+      for (;;) {
+        size_t Lo = Next.fetch_add(128, std::memory_order_relaxed);
+        if (Lo >= Recs.size())
+          break;
+        size_t Hi = std::min(Recs.size(), Lo + 128);
+        for (size_t I = Lo; I < Hi; ++I) {
+          const Function *Fn = Prebuilt->lookup(Recs[I]->Start.Value);
+          if (Fn)
+            Results[I] = ownWritesFromFn(P, *Recs[I], *Fn, KnownFns);
+          else
+            Results[I].Unknown = true;
+        }
+      }
+    };
+    std::vector<std::thread> Workers;
+    Workers.reserve(Threads - 1);
+    for (unsigned W = 1; W < Threads; ++W)
+      Workers.emplace_back(Worker);
+    Worker();
+    for (std::thread &W : Workers)
+      W.join();
+  } else if (Prebuilt) {
+    for (size_t I = 0; I < Recs.size(); ++I) {
+      const Function *Fn = Prebuilt->lookup(Recs[I]->Start.Value);
+      if (Fn)
+        Results[I] = ownWritesFromFn(P, *Recs[I], *Fn, KnownFns);
+      else
+        Results[I].Unknown = true;
+    }
+  } else if (Threads > 1) {
+    std::vector<std::thread> Workers;
+    Workers.reserve(Threads);
+    const size_t Chunk = (Recs.size() + Threads - 1) / Threads;
+    for (unsigned W = 0; W < Threads; ++W) {
+      size_t Lo = W * Chunk;
+      size_t Hi = std::min(Recs.size(), Lo + Chunk);
+      if (Lo >= Hi)
+        break;
+      Workers.emplace_back([&, Lo, Hi] {
+        auto LocalDis = Disasm::create(*P.Img);
+        if (!LocalDis) {
+          consumeError(LocalDis.takeError());
+          for (size_t I = Lo; I < Hi; ++I)
+            Results[I].Unknown = true;
+          return;
+        }
+        for (size_t I = Lo; I < Hi; ++I)
+          Results[I] = ownWrites(P, *LocalDis, *Recs[I]);
+      });
+    }
+    for (std::thread &W : Workers)
+      W.join();
+  } else {
+    for (size_t I = 0; I < Recs.size(); ++I)
+      Results[I] = ownWrites(P, D, *Recs[I]);
+  }
+  Mask.reserve(Recs.size());
+  for (size_t I = 0; I < Recs.size(); ++I) {
+    uint64_t Start = Recs[I]->Start.Value;
+    const OwnWrites &W = Results[I];
+    Mask[Start] = W.Unknown ? AllCallClobbers : W.Mask;
     if (!W.Unknown)
       for (Va T : W.Next)
-        Callers[T.Value].push_back(Start.Value);
+        Callers[T.Value].push_back(Start);
   }
   // A caller may change whatever its callees change.
   std::vector<uint64_t> Work;
@@ -1482,88 +1924,138 @@ void computeCallClobbers(const Program &P, const Disasm &D, Signatures &S) {
       }
     }
   }
+  // Attach per-callee leaf-exact and security-cookie metadata bits AFTER the
+  // transitive clobber fixpoint so they never propagate into callers.
+  for (size_t I = 0; I < Recs.size(); ++I) {
+    const OwnWrites &W = Results[I];
+    uint32_t Flags = 0;
+    if (!W.Unknown && W.Next.empty())
+      Flags |= CallClobberLeafExact;
+    if (W.SecurityCheckCookie)
+      Flags |= CallClobberSecCookie;
+    if (Flags)
+      Mask[Recs[I]->Start.Value] |= Flags;
+  }
 }
 
 void LiftState::clobberCallee(llvm::Function *Callee, std::optional<Va> Target,
                               Va After) {
-  // Only a local function we can decode has a bounded clobber set; everything
-  // else (imports, indirect calls, the CFG dispatch stubs) keeps the
-  // conservative Win64 volatile set.
-  const FuncRecord *Rec = nullptr;
-  if (Target)
-    if (auto It = P.Functions.find(*Target); It != P.Functions.end())
-      Rec = &It->second;
-  if (!Rec) {
-    clobberVolatile();
-    return;
-  }
-  // `__security_check_cookie` compares rcx with the /GS cookie first and
-  // either returns having touched only rcx and the flags or never returns
-  // (`__report_gsfailure`): the return value the caller computed before it
-  // stays in rax.
-  if (P.SecurityCookie)
-    if (auto First = D.decodeOne(Rec->Start);
-        First && First->HasMemTarget && First->MemTarget == *P.SecurityCookie &&
-        MC.MII->getName(First->Inst.getOpcode()).starts_with("CMP")) {
-      clobberFlags();
-      return;
-    }
   static const MCRegister Vol[13] = {
       X86::RAX,  X86::RCX,  X86::RDX,  X86::R8,   X86::R9,
       X86::R10,  X86::R11,  X86::XMM0, X86::XMM1, X86::XMM2,
       X86::XMM3, X86::XMM4, X86::XMM5};
-  // Whether an instruction after the call reads `R` before writing it, up
-  // to the next control transfer.
-  auto readAfter = [&](MCRegister R) {
+  // Compute which volatile registers are read before being written in the
+  // up-to-32 straight-line instructions after the call in one single pass
+  // over the already-decoded `Instrs` array (zero `D.decodeOne` calls).
+  auto readAfterMask = [&](uint32_t CandMask) -> uint32_t {
+    if (!CandMask || !P.Img)
+      return 0;
+    uint32_t ReadBits = 0;
+    uint32_t Active = CandMask;
     Va At = After;
-    for (unsigned N = 0; N < 32 && F.instrIndex(*P.Img, At); ++N) {
-      auto DI = D.decodeOne(At);
-      if (!DI)
-        return false;
-      const MCInstrDesc &Desc = MC.MII->get(DI->Inst.getOpcode());
-      for (unsigned K = Desc.getNumDefs(); K < DI->Inst.getNumOperands(); ++K)
-        if (const MCOperand &Op = DI->Inst.getOperand(K);
-            Op.isReg() && Op.getReg() && MC.MRI->regsOverlap(Op.getReg(), R))
-          return true;
-      for (MCPhysReg U : Desc.implicit_uses())
-        if (MC.MRI->regsOverlap(U, R))
-          return true;
-      if (Desc.hasDefOfPhysReg(DI->Inst, R, *MC.MRI) ||
-          DI->Flow != FlowKind::None)
-        return false;
-      At = DI->nextVa();
+    for (unsigned N = 0; N < 32 && Active; ++N) {
+      auto Idx = F.instrIndex(*P.Img, At);
+      if (!Idx || *Idx >= Instrs.size())
+        break;
+      const Instr &DI = Instrs[*Idx];
+      const MCInstrDesc &Desc = MC.MII->get(DI.Inst.getOpcode());
+      auto markRead = [&](MCRegister Reg) {
+        uint32_t Rem = Active;
+        while (Rem) {
+          unsigned K = llvm::countr_zero(Rem);
+          Rem &= Rem - 1;
+          if (MC.MRI->regsOverlap(Reg, Vol[K])) {
+            ReadBits |= 1u << K;
+            Active &= ~(1u << K);
+          }
+        }
+      };
+      for (unsigned K = Desc.getNumDefs(); K < DI.Inst.getNumOperands() && Active; ++K)
+        if (const MCOperand &Op = DI.Inst.getOperand(K); Op.isReg() && Op.getReg())
+          markRead(Op.getReg());
+      for (MCPhysReg U : Desc.implicit_uses()) {
+        if (!Active)
+          break;
+        markRead(U);
+      }
+      if (DI.Flow != FlowKind::None)
+        break;
+      uint32_t Rem = Active;
+      while (Rem) {
+        unsigned K = llvm::countr_zero(Rem);
+        Rem &= Rem - 1;
+        if (Desc.hasDefOfPhysReg(DI.Inst, Vol[K], *MC.MRI))
+          Active &= ~(1u << K);
+      }
+      At = DI.nextVa();
     }
-    return false;
+    return ReadBits;
   };
-  // A callee without calls changes exactly what it writes (gcc's fib keeps
-  // edx and r8d for the next call's arguments). Through nested calls the
-  // registers it keeps stay only where the caller reads them right after
-  // the call: SQLite's `sqlite3RowSetTest`, built by MSVC, stores through
-  // r11 after calling the static `rowSetListToTree`. Values no instruction
-  // reads would only reach later calls as stale extra arguments.
+
   uint32_t Mask = AllCallClobbers;
-  if (OwnWrites Own = ownWrites(P, D, *Rec); !Own.Unknown && Own.Next.empty()) {
-    Mask = Own.Mask;
-  } else {
-    uint32_t Kept = AllCallClobbers;
-    if (Sigs && !Sigs->CallClobbers.empty()) {
-      if (auto It = Sigs->CallClobbers.find(Rec->Start.Value);
-          It != Sigs->CallClobbers.end())
-        Kept = It->second;
-    } else {
-      Kept = boundedCallClobbers(P, D, *Rec);
+  if (Target && Sigs && !Sigs->CallClobbers.empty()) {
+    auto It = Sigs->CallClobbers.find(Target->Value);
+    if (It == Sigs->CallClobbers.end()) {
+      clobberVolatile();
+      return;
     }
-    for (unsigned K = 0; K < 13; ++K)
-      if (!(Kept >> K & 1) && readAfter(Vol[K]))
-        Mask &= ~(1u << K);
+    const uint32_t Entry = It->second;
+    if (Entry & CallClobberSecCookie) {
+      clobberFlags();
+      return;
+    }
+    if (Entry & CallClobberLeafExact) {
+      Mask = Entry & AllCallClobbers;
+    } else {
+      const uint32_t Kept = Entry & AllCallClobbers;
+      const uint32_t Unclobbered = (~Kept) & AllCallClobbers;
+      Mask &= ~readAfterMask(Unclobbered);
+    }
+  } else {
+    // Fallback path when CallClobbers was not precomputed (unit tests).
+    const FuncRecord *Rec = nullptr;
+    if (Target)
+      if (auto It = P.Functions.find(*Target); It != P.Functions.end())
+        Rec = &It->second;
+    if (!Rec) {
+      clobberVolatile();
+      return;
+    }
+    if (P.SecurityCookie)
+      if (auto First = D.decodeOne(Rec->Start);
+          First && First->HasMemTarget && First->MemTarget == *P.SecurityCookie &&
+          MC.MII->getName(First->Inst.getOpcode()).starts_with("CMP")) {
+        clobberFlags();
+        return;
+      }
+    if (OwnWrites Own = ownWrites(P, D, *Rec); !Own.Unknown && Own.Next.empty()) {
+      Mask = Own.Mask;
+    } else {
+      const uint32_t Kept = boundedCallClobbers(P, D, *Rec);
+      const uint32_t Unclobbered = (~Kept) & AllCallClobbers;
+      Mask &= ~readAfterMask(Unclobbered);
+    }
   }
   (void)Callee;
-  for (unsigned K = 0; K < 7; ++K)
-    if (Mask >> K & 1)
-      B.CreateStore(UndefValue::get(i64()), Gpr[Vol[K]]);
-  for (unsigned K = 0; K < 6; ++K)
-    if (Mask >> (7 + K) & 1)
-      B.CreateStore(UndefValue::get(iN(128)), Xmm[K]);
+  if (DirectSSA) {
+    Value *U64 = UndefValue::get(i64());
+    Value *U128 = UndefValue::get(iN(128));
+    unsigned BI = ssaBBIdx(B.GetInsertBlock());
+    static const unsigned VolSlots[7] = {0, 1, 2, 7, 8, 9, 10};
+    for (unsigned K = 0; K < 7; ++K)
+      if (Mask >> K & 1)
+        CurDef[BI][VolSlots[K]] = U64;
+    for (unsigned K = 0; K < 6; ++K)
+      if (Mask >> (7 + K) & 1)
+        CurDef[BI][15u + K] = U128;
+  } else {
+    for (unsigned K = 0; K < 7; ++K)
+      if (Mask >> K & 1)
+        B.CreateStore(UndefValue::get(i64()), Gpr[Vol[K]]);
+    for (unsigned K = 0; K < 6; ++K)
+      if (Mask >> (7 + K) & 1)
+        B.CreateStore(UndefValue::get(iN(128)), Xmm[K]);
+  }
   // Flags are always dead across a call in the modeled semantics.
   clobberFlags();
 }

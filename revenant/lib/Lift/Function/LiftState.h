@@ -19,6 +19,7 @@
 #include "revenant/Core/Program.h"
 #include "revenant/Lift/LiftFunction.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -56,7 +57,7 @@ namespace lift {
 /// Per-instruction rsp deltas plus frame-pointer info for one function.
 struct StackInfo {
   /// instr VA -> bytes of stack between entry rsp and rsp at that point.
-  std::map<Va, int64_t> Deltas;
+  llvm::DenseMap<uint64_t, int64_t> Deltas;
   /// If `mov rbp,rsp` / `lea rbp,[rsp+X]` established a frame pointer:
   /// rbp == entry_rsp - rbp_delta at that point.
   std::optional<int64_t> RbpDelta;
@@ -71,7 +72,7 @@ struct StackInfo {
   unsigned JoinMismatches = 0;
 
   int64_t deltaAt(Va Addr) const {
-    auto It = Deltas.find(Addr);
+    auto It = Deltas.find(Addr.Value);
     return It == Deltas.end() ? 0 : It->second;
   }
   /// Frame offset of `[rsp + disp]` at `va` (locals are negative).
@@ -158,6 +159,15 @@ public:
   const FuncRecord &F;
   const Disasm &D;
   const Signatures *Sigs;
+  const Signature *SelfSig = nullptr;
+  /// The signature of `A` as this lift sees it: the function's own
+  /// (`SelfSig`, a funclet's fixed shape) for its start, else the recovered
+  /// one.
+  const Signature *sigOf(Va A) const {
+    if (SelfSig && A == F.Start)
+      return SelfSig;
+    return Sigs ? Sigs->of(A) : nullptr;
+  }
   StackInfo Stack;
   llvm::ArrayRef<Instr> Instrs;
   const X86MCTools &MC;
@@ -178,11 +188,46 @@ public:
   std::vector<std::pair<Va, std::string>> Fallbacks;
   /// VA of the instruction being lowered (for rsp reads).
   Va CurVa;
+  /// When false, skip attaching per-instruction `!revenant.va` metadata.
+  bool EmitInsnVA = true;
+  /// When true, still attach `!revenant.va` to call instructions (needed by
+  /// `liftEH` for cleanup-only EH functions without tagging all instructions).
+  bool EmitCallVA = true;
+  /// When true, track the 36 register/flag slots directly in SSA form instead
+  /// of emitting entry-block allocas and loads/stores.
+  bool DirectSSA = false;
+  static constexpr unsigned NumSSASlots = 36;
+  llvm::DenseMap<llvm::BasicBlock *, unsigned> BBToIdx;
+  llvm::SmallVector<llvm::BasicBlock *, 16> IdxToBB;
+  llvm::SmallVector<std::array<llvm::Value *, NumSSASlots>, 16> CurDef;
+  struct PendingPhi {
+    unsigned BBIdx;
+    unsigned Slot;
+    llvm::PHINode *Phi;
+  };
+  llvm::SmallVector<PendingPhi, 32> IncompletePhis;
+  llvm::BasicBlock *LastSSABB = nullptr;
+  unsigned LastSSABBIdx = 0;
   /// Dynamic-alloca pointer slot + delta recorded at the dynamic point.
   llvm::AllocaInst *DynSp = nullptr;
   int64_t DynDelta = 0;
   /// The generated lift table's context over this state (LiftX86.h).
   std::unique_ptr<GenContext> Gen;
+
+  // Cached primitive LLVM types and small constants for hot lifting paths.
+  llvm::IntegerType *TyI1 = nullptr;
+  llvm::IntegerType *TyI8 = nullptr;
+  llvm::IntegerType *TyI16 = nullptr;
+  llvm::IntegerType *TyI32 = nullptr;
+  llvm::IntegerType *TyI64 = nullptr;
+  llvm::IntegerType *TyI128 = nullptr;
+  llvm::Type *TyPtr = nullptr;
+  llvm::ConstantInt *CZero1 = nullptr;
+  llvm::ConstantInt *COne1 = nullptr;
+  llvm::ConstantInt *CZero32 = nullptr;
+  llvm::ConstantInt *COne32 = nullptr;
+  llvm::ConstantInt *CZero64 = nullptr;
+  llvm::ConstantInt *COne64 = nullptr;
 
   LiftState(llvm::Module &M, llvm::Function &Fn, const Program &P,
             const FuncRecord &F, const Disasm &D, const Signatures *Sigs,
@@ -191,13 +236,31 @@ public:
 
   // ---- types / constants ---------------------------------------------------
   llvm::IntegerType *iN(unsigned Bits) const {
-    return llvm::IntegerType::get(Mod.getContext(), Bits);
+    switch (Bits) {
+    case 64: return TyI64;
+    case 32: return TyI32;
+    case 8: return TyI8;
+    case 1: return TyI1;
+    case 16: return TyI16;
+    case 128: return TyI128;
+    default: return llvm::IntegerType::get(Mod.getContext(), Bits);
+    }
   }
-  llvm::IntegerType *i64() const { return iN(64); }
-  llvm::Type *ptrTy() const {
-    return llvm::PointerType::getUnqual(Mod.getContext());
-  }
+  llvm::IntegerType *i64() const { return TyI64; }
+  llvm::Type *ptrTy() const { return TyPtr; }
   llvm::ConstantInt *ci(uint64_t V, unsigned Bits = 64) const {
+    if (Bits == 64) {
+      if (V == 0) return CZero64;
+      if (V == 1) return COne64;
+      return llvm::ConstantInt::get(TyI64, V);
+    }
+    if (Bits == 32) {
+      if (V == 0) return CZero32;
+      if (V == 1) return COne32;
+      return llvm::ConstantInt::get(TyI32, V);
+    }
+    if (Bits == 1)
+      return V ? COne1 : CZero1;
     return llvm::ConstantInt::get(iN(Bits), V);
   }
   llvm::Value *extTo(llvm::Value *V, unsigned Bits);
@@ -241,6 +304,15 @@ public:
   static std::optional<unsigned> xmmSlot(llvm::MCRegister R);
   llvm::Value *flagRead(llvm::StringRef N);
   void flagWrite(llvm::StringRef N, llvm::Value *I1);
+
+  // ---- direct SSA register/flag tracking -------------------------------------
+  static int gprSlotIndex(llvm::MCRegister Root);
+  static int flagSlotIndex(llvm::StringRef N);
+  void initEntrySSA(llvm::BasicBlock *Entry);
+  unsigned ssaBBIdx(llvm::BasicBlock *BB);
+  llvm::Value *ssaRead(unsigned Slot);
+  void ssaWrite(unsigned Slot, llvm::Value *V);
+  void finalizeSSA();
 
   // ---- operands ---------------------------------------------------------------
   /// Read logical operand `L` as an integer of `bits` width.
