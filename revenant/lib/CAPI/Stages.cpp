@@ -23,6 +23,7 @@
 #include "SourceVectors.h"
 #include "Unoptimized.h"
 
+#include "revenant/Analysis/Analysis.h"
 #include "revenant/Analysis/LibMatch.h"
 #include "revenant/Analysis/EHTables.h"
 #include "revenant/Analysis/Signatures.h"
@@ -34,13 +35,18 @@
 #include "revenant/IR/Contract.h"
 #include "revenant/Lift/LiftFunction.h"
 #include "revenant/Object/PeFile.h"
+#include "revenant/Transforms/LiftNormalize/LiftNormalize.h"
 #include "revenant/Transforms/Pipeline/Pipeline.h"
 #include "revenant/Transforms/Uncxx/Uncxx.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <numeric>
 #include <thread>
 
@@ -48,9 +54,17 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/IR/AssemblyAnnotationWriter.h"
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/DebugProgramInstruction.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/ValueMap.h"
+#include "llvm/Support/FormattedStream.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Verifier.h"
@@ -388,29 +402,39 @@ lift::Signature convertSig(const revenant::Signature &S) {
 }
 
 Expected<std::shared_ptr<const lift::Signatures>>
-recoverSignatures(Program &Prog, const Disasm &Dis, StringRef LibraryDBPath) {
-  revenant::Signatures A = revenant::analyzeSignatures(Prog, Dis);
+recoverSignatures(Program &Prog, const Disasm &Dis, StringRef LibraryDBPath,
+                  const std::vector<LibraryMatch> *PrecomputedMatches = nullptr,
+                  const MaterializedFnCallback &OnMaterialized = nullptr,
+                  DenseMap<uint64_t, uint32_t> *PrecomputedClobbers = nullptr) {
+  revenant::Signatures A =
+      revenant::analyzeSignatures(Prog, Dis, OnMaterialized);
   if (!LibraryDBPath.empty()) {
     auto DB = loadLibraryDatabaseCached(LibraryDBPath);
     if (!DB)
       return DB.takeError();
-    std::vector<LibraryMatch> Matches = matchLibraryFunctions(Prog, **DB);
-    extendLibraryMatchesByCalleeEvidence(Prog, **DB, Matches);
-    applyLibraryMatches(Prog, A, Matches, **DB);
+    if (PrecomputedMatches) {
+      applyLibraryMatches(Prog, A, *PrecomputedMatches, **DB);
+    } else {
+      std::vector<LibraryMatch> Matches = matchLibraryFunctions(Prog, **DB);
+      extendLibraryMatchesByCalleeEvidence(Prog, **DB, Matches);
+      applyLibraryMatches(Prog, A, Matches, **DB);
+    }
   }
   auto Out = std::make_shared<lift::Signatures>();
   for (const auto &[At, S] : A.Funcs)
-    Out->Funcs.emplace(At, convertSig(S));
+    Out->Funcs.emplace_hint(Out->Funcs.end(), At, convertSig(S));
   for (const auto &[At, S] : A.Externs)
-    Out->Externs.emplace(At, convertSig(S));
+    Out->Externs.emplace_hint(Out->Externs.end(), At, convertSig(S));
   for (const auto &[At, N] : A.IndirectArgs)
-    Out->IndirectArgs.emplace(At, N);
+    Out->IndirectArgs.emplace_hint(Out->IndirectArgs.end(), At, N);
   for (const auto &[At, N] : A.CallsiteArgs)
-    Out->CallsiteArgs.emplace(At, N);
+    Out->CallsiteArgs.emplace_hint(Out->CallsiteArgs.end(), At, N);
   for (const auto &[At, N] : A.CallsiteStackArgs)
-    Out->CallsiteStackArgs.emplace(At, N);
-  Out->ImportThunks = A.ImportThunks;
-  Out->ArgCopies = A.ArgCopies;
+    Out->CallsiteStackArgs.emplace_hint(Out->CallsiteStackArgs.end(), At, N);
+  Out->ImportThunks = std::move(A.ImportThunks);
+  Out->ArgCopies = std::move(A.ArgCopies);
+  if (PrecomputedClobbers && !PrecomputedClobbers->empty())
+    Out->CallClobbers = std::move(*PrecomputedClobbers);
   return std::shared_ptr<const lift::Signatures>(std::move(Out));
 }
 
@@ -459,7 +483,8 @@ Error runFunctionPipeline(StringRef Stage, Module &M, StringRef Pipeline,
                           function_ref<void(size_t, llvm::Function &)>
                               AfterRun = nullptr,
                           ArrayRef<llvm::Function *> Only = {},
-                          std::string *BrokenName = nullptr) {
+                          std::string *BrokenName = nullptr,
+                          bool Verify = true) {
   PassBuilder PB;
   registerRevenantPasses(PB);
   LoopAnalysisManager LAM;
@@ -511,12 +536,13 @@ Error runFunctionPipeline(StringRef Stage, Module &M, StringRef Pipeline,
                       CloneFunctionChangeType::LocalChangesOnly, Returns);
   };
   for (size_t I = 0; I < Managers.size(); ++I) {
+    auto PassStart = StageClock::now();
     SmallVector<llvm::Function *, 32> Functions;
     for (llvm::Function &F : M)
       if (!F.isDeclaration() && (Only.empty() || llvm::is_contained(Only, &F)))
         Functions.push_back(&F);
     for (llvm::Function *F : Functions) {
-      if (!Guarded && Only.empty()) {
+      if (!Guarded) {
         FunctionStageTrace Trace(Stage, Passes[I], F->getName());
         Managers[I].run(*F, FAM);
         if (AfterRun)
@@ -542,12 +568,31 @@ Error runFunctionPipeline(StringRef Stage, Module &M, StringRef Pipeline,
       }
       Saved->eraseFromParent();
     }
+    if (Only.empty())
+      reportArtifactTiming(
+          (Stage + "/" + Passes[I]).str(),
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              StageClock::now() - PassStart)
+              .count());
+  }
+  if (!Verify) {
+    if (BrokenName)
+      *BrokenName = "";
+    return Error::success();
   }
   std::string VerifyMessage;
   bool Valid = true;
   {
+    // Function passes change only function bodies (and add declarations):
+    // the bodies are what can break. The module-wide verifier also walks
+    // every claimed declaration and global, which costs a sharded module
+    // more than its own definitions do.
     raw_string_ostream OS(VerifyMessage);
-    Valid = !verifyModule(M, &OS);
+    for (llvm::Function &F : M)
+      if (!F.isDeclaration() && verifyFunction(F, &OS)) {
+        Valid = false;
+        break;
+      }
   }
   // The verifier names the function in the message it prints for the
   // checks that can fail here ("Basic Block in function 'f' does not have
@@ -580,7 +625,7 @@ SmallVector<StringRef, 16> pipelineElements(StringRef Pipeline) {
   return Elements;
 }
 
-Error runModulePass(Module &M, StringRef Pass) {
+Error runModulePass(Module &M, StringRef Pass, bool Verify = true) {
   PassBuilder PB;
   registerRevenantPasses(PB);
   LoopAnalysisManager LAM;
@@ -596,7 +641,7 @@ Error runModulePass(Module &M, StringRef Pass) {
   if (Error E = PB.parsePassPipeline(MPM, Pass))
     return E;
   MPM.run(M, MAM);
-  return verifyStage(Pass, M);
+  return Verify ? verifyStage(Pass, M) : Error::success();
 }
 
 /// The recovery of one broken function. The unguarded run left the module
@@ -684,10 +729,12 @@ Error runPipelineText(
   if (Error E = PB.parsePassPipeline(Parsed, Pipeline))
     return E;
   auto Elements = pipelineElements(Pipeline);
-  auto RunAll = [&](bool Guarded) -> Error {
-    // Both element kinds verify the module when they succeed; verify at the
-    // end only when the last element left it unverified (a rolled-back
-    // module pass, or an empty pipeline).
+  auto RunAll = [&](bool Guarded, bool PerElementVerify) -> Error {
+    // On the unguarded fast path (`!Guarded && !PerElementVerify`), verify
+    // the module once at the end of the stage instead of after every element.
+    // On failure, the caller restores the stage input and retries with
+    // per-element verification so single-function recovery still isolates the
+    // failing element before falling back to a full guarded rerun.
     bool Verified = false;
     for (size_t I = 0; I < Elements.size(); ++I) {
       StringRef Element = Elements[I];
@@ -697,7 +744,8 @@ Error runPipelineText(
         std::string BrokenName;
         if (Error E = runFunctionPipeline(Stage, *M, Element, Reports,
                                           Flavor, UserNames, Guarded, nullptr,
-                                          {}, Guarded ? nullptr : &BrokenName)) {
+                                          {}, Guarded ? nullptr : &BrokenName,
+                                          PerElementVerify)) {
           if (Guarded || BrokenName.empty())
             return E;
           // One function was broken by a pass: recover it alone and keep
@@ -725,7 +773,7 @@ Error runPipelineText(
           Verified = true;
           continue;
         }
-        Verified = true;
+        Verified = PerElementVerify;
         continue;
       }
       FunctionStageTrace Trace(Stage, Element, "module");
@@ -739,8 +787,14 @@ Error runPipelineText(
         Saved = CloneModule(*M);
       // Analysis managers die inside runModulePass before the module is
       // swapped.
-      Error E = runModulePass(*M, Element);
-      Verified = !E;
+      auto ModStart = StageClock::now();
+      Error E = runModulePass(*M, Element, PerElementVerify);
+      reportArtifactTiming(
+          (Stage + "/" + Element).str(),
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              StageClock::now() - ModStart)
+              .count());
+      Verified = PerElementVerify && !E;
       if (E) {
         if (!Snapshot)
           return E;
@@ -763,29 +817,49 @@ Error runPipelineText(
   std::unique_ptr<Module> Saved;
   if (InputText.empty() && !Rebuild)
     Saved = CloneModule(*M);
-  if (Error E = RunAll(/*Guarded=*/false)) {
-    errs() << "[failed] " << Stage << ": " << toString(std::move(E)) << "\n";
+  auto restoreInput = [&](bool KeepSavedCopy) -> Error {
     if (Saved) {
-      M.swap(Saved);
-    } else if (InputText.empty()) {
+      if (KeepSavedCopy)
+        M = CloneModule(*Saved);
+      else
+        M.swap(Saved);
+      return Error::success();
+    }
+    if (InputText.empty()) {
       auto Rebuilt = Rebuild();
       if (!Rebuilt)
         return createStringError("failed to restore stage input for " +
                                  Stage.str() + ": " +
                                  toString(Rebuilt.takeError()));
       M = std::move(*Rebuilt);
-    } else {
-      SMDiagnostic ParseErr;
-      std::unique_ptr<Module> Restored =
-          parseIR(MemoryBufferRef(InputText, Stage), ParseErr,
-                  M->getContext());
-      if (!Restored)
-        return createStringError("failed to restore stage input for " +
-                                 Stage.str() + ": " +
-                                 ParseErr.getMessage().str());
-      M.swap(Restored);
+      return Error::success();
     }
-    return RunAll(/*Guarded=*/true);
+    SMDiagnostic ParseErr;
+    std::unique_ptr<Module> Restored =
+        parseIR(MemoryBufferRef(InputText, Stage), ParseErr, M->getContext());
+    if (!Restored)
+      return createStringError("failed to restore stage input for " +
+                               Stage.str() + ": " +
+                               ParseErr.getMessage().str());
+    M.swap(Restored);
+    return Error::success();
+  };
+  const bool MultiElement = Elements.size() > 1;
+  if (Error E = RunAll(/*Guarded=*/false, /*PerElementVerify=*/!MultiElement)) {
+    errs() << "[failed] " << Stage << ": " << toString(std::move(E)) << "\n";
+    if (MultiElement) {
+      if (Error R = restoreInput(/*KeepSavedCopy=*/true))
+        return R;
+      if (Error E2 = RunAll(/*Guarded=*/false, /*PerElementVerify=*/true)) {
+        errs() << "[failed] " << Stage << ": " << toString(std::move(E2))
+               << "\n";
+      } else {
+        return Error::success();
+      }
+    }
+    if (Error R = restoreInput(/*KeepSavedCopy=*/false))
+      return R;
+    return RunAll(/*Guarded=*/true, /*PerElementVerify=*/true);
   }
   return Error::success();
 }
@@ -1097,10 +1171,1821 @@ Expected<EmitResult> emitClangSource(Module &M, bool Cpp, bool UserBodiesOnly) {
   return R;
 }
 
-/// ir-final .ll -> Rust through the rustc fork driver flag
-/// (`-Z revenant-decompile=<file.ll>`). REVENANT_RUSTC overrides the binary
-/// path.
-Expected<EmitResult> emitRustcSource(StringRef LlText) {
+//==--------------------------------------------------------------------==//
+// Direct `.rvdump` serializer for the rustc fork (mirrors RevenantWrapper.cpp)
+//==--------------------------------------------------------------------==//
+
+static void dumpEsc(llvm::raw_ostream &OS, llvm::StringRef S) {
+  const char *Data = S.data();
+  size_t Len = S.size();
+  size_t RunStart = 0;
+  for (size_t I = 0; I < Len; ++I) {
+    const char *Rep = nullptr;
+    switch (Data[I]) {
+    case '\\': Rep = "\\\\"; break;
+    case '\n': Rep = "\\n"; break;
+    case '\x1f': Rep = "\\u"; break;
+    case ' ': Rep = "\\s"; break;
+    case '(': Rep = "\\l"; break;
+    case ')': Rep = "\\r"; break;
+    default: continue;
+    }
+    if (I > RunStart)
+      OS.write(Data + RunStart, I - RunStart);
+    OS.write(Rep, 2);
+    RunStart = I + 1;
+  }
+  if (Len > RunStart)
+    OS.write(Data + RunStart, Len - RunStart);
+}
+
+// The rustc fork reads the dump as if its own LLVM, a newer one, had
+// printed this module after parsing the `.ll` text. Two things that LLVM
+// prints differently from this one reach the dump.
+
+/// A floating-point literal in the newer syntax (llvm-project#190649):
+/// `+inf`, `-qnan`, `+nan(0x1)`, `-snan(0x2)`, a decimal string that reads
+/// back to the same value at the literal's own width, else `f0x` and the
+/// bits at that width.
+static void writeRustcFPLiteral(llvm::raw_ostream &Out,
+                                const llvm::APFloat &APF) {
+  auto fullHex = [&Out](const llvm::APInt &Val) {
+    SmallString<32> Bits;
+    Val.toStringUnsigned(Bits, 16);
+    unsigned NumDigits = std::max((Val.getBitWidth() + 3) / 4, 1U);
+    Out << "0x";
+    for (unsigned I = Bits.size(); I < NumDigits; ++I)
+      Out << '0';
+    Out << Bits;
+  };
+  bool ForceBitwise = false;
+  if (&APF.getSemantics() == &llvm::APFloat::PPCDoubleDouble())
+    ForceBitwise = !APF.bitcastToAPInt().lshr(64).isZero();
+  if (!ForceBitwise) {
+    if (APF.isInfinity()) {
+      Out << (APF.isNegative() ? '-' : '+') << "inf";
+      return;
+    }
+    if (APF.isNaN()) {
+      Out << (APF.isNegative() ? '-' : '+');
+      // The significand bits below the (maybe implied) integer bit; a
+      // double-double's are its first double's.
+      const bool DD = &APF.getSemantics() == &llvm::APFloat::PPCDoubleDouble();
+      unsigned PayloadBits =
+          (DD ? 53 : llvm::APFloat::semanticsPrecision(APF.getSemantics())) - 1;
+      llvm::APInt Payload = APF.bitcastToAPInt().trunc(PayloadBits);
+      if (Payload.isSignMask()) {
+        Out << "qnan";
+      } else {
+        if (APF.isSignaling())
+          Out << 's';
+        Out << "nan(";
+        Payload.clearBit(Payload.getBitWidth() - 1);
+        fullHex(Payload.trunc(Payload.getActiveBits()));
+        Out << ')';
+      }
+      return;
+    }
+  }
+  SmallString<128> StrVal;
+  APF.toString(StrVal, 6, 0, false);
+  if (llvm::APFloat(APF.getSemantics(), StrVal) == APF) {
+    Out << StrVal;
+    return;
+  }
+  Out << 'f';
+  fullHex(APF.bitcastToAPInt());
+}
+
+/// Every floating-point literal in `C` whose newer spelling differs, as
+/// (this LLVM's spelling, the newer one).
+static void collectRustcFPRewrites(
+    const llvm::Constant *C, SmallPtrSetImpl<const llvm::Constant *> &Seen,
+    SmallVectorImpl<std::pair<std::string, std::string>> &Out) {
+  if (!Seen.insert(C).second)
+    return;
+  if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(C)) {
+    std::string Old, New;
+    llvm::raw_string_ostream OldOS(Old), NewOS(New);
+    CFP->printAsOperand(OldOS, /*PrintType=*/false);
+    writeRustcFPLiteral(NewOS, CFP->getValueAPF());
+    if (Old != New)
+      Out.emplace_back(std::move(Old), std::move(New));
+    return;
+  }
+  if (auto *CDS = llvm::dyn_cast<llvm::ConstantDataSequential>(C)) {
+    if (CDS->getElementType()->isFloatingPointTy())
+      for (unsigned I = 0, E = CDS->getNumElements(); I != E; ++I)
+        collectRustcFPRewrites(CDS->getElementAsConstant(I), Seen, Out);
+    return;
+  }
+  if (llvm::isa<llvm::GlobalValue>(C))
+    return;
+  for (const llvm::Use &Op : C->operands())
+    if (auto *OpC = llvm::dyn_cast<llvm::Constant>(Op.get()))
+      collectRustcFPRewrites(OpC, Seen, Out);
+}
+
+/// Replaces each whole-token occurrence of the old spellings in `Text`.
+static void applyRustcFPRewrites(
+    std::string &Text,
+    ArrayRef<std::pair<std::string, std::string>> Rewrites) {
+  auto isTokenChar = [](char Ch) {
+    return llvm::isAlnum(Ch) || Ch == '_' || Ch == '.';
+  };
+  for (const auto &[Old, New] : Rewrites) {
+    size_t Pos = 0;
+    while ((Pos = Text.find(Old, Pos)) != std::string::npos) {
+      size_t End = Pos + Old.size();
+      if ((Pos > 0 && isTokenChar(Text[Pos - 1])) ||
+          (End < Text.size() && isTokenChar(Text[End]))) {
+        Pos = End;
+        continue;
+      }
+      Text.replace(Pos, Old.size(), New);
+      Pos += New.size();
+    }
+  }
+}
+
+static void dumpTypeSexp(llvm::raw_ostream &OS, llvm::Type *T) {
+  if (T->isVoidTy()) { OS << "(void)"; return; }
+  if (T->isIntegerTy()) { OS << "(int " << T->getIntegerBitWidth() << ")"; return; }
+  if (T->isHalfTy()) { OS << "(half)"; return; }
+  if (T->isBFloatTy()) { OS << "(bfloat)"; return; }
+  if (T->isFloatTy()) { OS << "(float)"; return; }
+  if (T->isDoubleTy()) { OS << "(double)"; return; }
+  if (T->isX86_FP80Ty()) { OS << "(x86fp80)"; return; }
+  if (T->isFP128Ty()) { OS << "(fp128)"; return; }
+  if (T->isPointerTy()) { OS << "(ptr " << T->getPointerAddressSpace() << ")"; return; }
+  if (auto *AT = llvm::dyn_cast<llvm::ArrayType>(T)) {
+    OS << "(array " << AT->getNumElements() << " ";
+    dumpTypeSexp(OS, AT->getElementType());
+    OS << ")";
+    return;
+  }
+  if (auto *VT = llvm::dyn_cast<llvm::VectorType>(T)) {
+    OS << "(vector " << VT->getElementCount().getKnownMinValue() << " ";
+    dumpTypeSexp(OS, VT->getElementType());
+    OS << ")";
+    return;
+  }
+  if (auto *ST = llvm::dyn_cast<llvm::StructType>(T)) {
+    OS << "(struct ";
+    if (ST->hasName())
+      dumpEsc(OS, ST->getName());
+    else
+      OS << "-";
+    for (llvm::Type *Elt : ST->elements()) {
+      OS << " ";
+      dumpTypeSexp(OS, Elt);
+    }
+    OS << ")";
+    return;
+  }
+  if (auto *FT = llvm::dyn_cast<llvm::FunctionType>(T)) {
+    OS << "(fn " << (FT->isVarArg() ? "vararg" : "fixed") << " ";
+    dumpTypeSexp(OS, FT->getReturnType());
+    for (llvm::Type *P : FT->params()) {
+      OS << " ";
+      dumpTypeSexp(OS, P);
+    }
+    OS << ")";
+    return;
+  }
+  if (T->isLabelTy()) { OS << "(label)"; return; }
+  std::string S;
+  llvm::raw_string_ostream SS(S);
+  T->print(SS);
+  OS << "(raw ";
+  dumpEsc(OS, SS.str());
+  OS << ")";
+}
+
+static void dumpDIScopeRef(llvm::raw_ostream &OS, const llvm::Metadata *M);
+
+static void dumpDITypeSexp(llvm::raw_ostream &OS, const llvm::DIType *T) {
+  if (!T) { OS << "(none)"; return; }
+  if (auto *B = llvm::dyn_cast<llvm::DIBasicType>(T)) {
+    OS << "(basic ";
+    dumpEsc(OS, B->getName());
+    OS << " " << B->getSizeInBits() << " " << B->getEncoding() << ")";
+    return;
+  }
+  if (auto *D = llvm::dyn_cast<llvm::DIDerivedType>(T)) {
+    if (D->getTag() == llvm::dwarf::DW_TAG_pointer_type) {
+      OS << "(ptr ";
+      dumpDIScopeRef(OS, D->getBaseType());
+      OS << ")";
+      return;
+    }
+    if (D->getTag() == llvm::dwarf::DW_TAG_typedef) {
+      OS << "(typedef ";
+      dumpEsc(OS, D->getName());
+      OS << " ";
+      dumpDIScopeRef(OS, D->getBaseType());
+      OS << ")";
+      return;
+    }
+    OS << "(derived " << D->getTag() << " ";
+    dumpEsc(OS, D->getName());
+    OS << " ";
+    dumpDIScopeRef(OS, D->getBaseType());
+    OS << ")";
+    return;
+  }
+  if (auto *SRT = llvm::dyn_cast<llvm::DISubroutineType>(T)) {
+    OS << "(subroutine";
+    for (llvm::DIType *Elt : SRT->getTypeArray()) {
+      OS << " ";
+      dumpDITypeSexp(OS, Elt);
+    }
+    OS << ")";
+    return;
+  }
+  if (auto *C = llvm::dyn_cast<llvm::DICompositeType>(T)) {
+    if (C->getTag() == llvm::dwarf::DW_TAG_array_type) {
+      int64_t Count = -1;
+      if (llvm::DINodeArray Elems = C->getElements())
+        for (llvm::DINode *N : Elems)
+          if (auto *SR = llvm::dyn_cast<llvm::DISubrange>(N))
+            if (auto *CI = llvm::dyn_cast_if_present<llvm::ConstantInt *>(SR->getCount()))
+              Count = CI->getSExtValue();
+      OS << "(array ";
+      if (Count >= 0)
+        OS << Count;
+      else
+        OS << "-";
+      OS << " ";
+      dumpDIScopeRef(OS, C->getBaseType());
+      OS << ")";
+      return;
+    }
+    OS << "(composite " << C->getTag() << " ";
+    dumpEsc(OS, C->getName());
+    OS << " " << C->getSizeInBits();
+    if (llvm::DINodeArray Elems = C->getElements()) {
+      for (llvm::DINode *N : Elems) {
+        auto *M = llvm::dyn_cast<llvm::DIDerivedType>(N);
+        if (!M || M->getTag() != llvm::dwarf::DW_TAG_member)
+          continue;
+        OS << " (member ";
+        dumpEsc(OS, M->getName());
+        OS << " " << M->getOffsetInBits() << " ";
+        dumpDIScopeRef(OS, M->getBaseType());
+        OS << ")";
+      }
+    }
+    OS << ")";
+    return;
+  }
+  OS << "(none)";
+}
+
+static void dumpDIScopeRef(llvm::raw_ostream &OS, const llvm::Metadata *M) {
+  if (auto *DT = llvm::dyn_cast_or_null<llvm::DIType>(M))
+    dumpDITypeSexp(OS, DT);
+  else
+    OS << "(none)";
+}
+
+static std::string dumpValueName(const llvm::Value *V,
+                                 llvm::ModuleSlotTracker &MST) {
+  if (!V || V->getType()->isVoidTy())
+    return "-";
+  if (V->hasName())
+    return V->getName().str();
+  if (llvm::isa<llvm::Instruction>(V) || llvm::isa<llvm::Argument>(V))
+    if (int Slot = MST.getLocalSlot(V); Slot >= 0)
+      return "%" + std::to_string(Slot);
+  std::string S;
+  llvm::raw_string_ostream SS(S);
+  V->printAsOperand(SS, false, MST);
+  return SS.str();
+}
+
+static std::string dumpMetadataVa(const llvm::MDNode *N) {
+  if (!N || N->getNumOperands() == 0)
+    return "-";
+  auto *CAM = llvm::dyn_cast<llvm::ConstantAsMetadata>(N->getOperand(0));
+  auto *CI = CAM ? llvm::dyn_cast<llvm::ConstantInt>(CAM->getValue()) : nullptr;
+  if (!CI)
+    return "-";
+  llvm::SmallString<20> Buf;
+  CI->getValue().toStringUnsigned(Buf, 16);
+  return "0x" + Buf.str().str();
+}
+
+static std::string dumpRegionOf(const llvm::Instruction &I) {
+  llvm::MDNode *N = I.getMetadata("revenant.region");
+  if (!N || N->getNumOperands() == 0)
+    return "-";
+  auto *MS = llvm::dyn_cast<llvm::MDString>(N->getOperand(0));
+  if (!MS)
+    return "-";
+  std::string Out;
+  llvm::raw_string_ostream OS(Out);
+  OS << MS->getString() << ":";
+  for (unsigned J = 1; J < N->getNumOperands(); J++) {
+    if (J > 1)
+      OS << ",";
+    auto *CAM = llvm::dyn_cast<llvm::ConstantAsMetadata>(N->getOperand(J));
+    auto *CI = CAM ? llvm::dyn_cast<llvm::ConstantInt>(CAM->getValue()) : nullptr;
+    if (CI)
+      OS << CI->getValue();
+    else
+      OS << "-";
+  }
+  return OS.str();
+}
+
+static void printLlvmIdent(llvm::raw_ostream &OS, llvm::StringRef Name) {
+  bool Simple = !Name.empty();
+  if (Simple) {
+    unsigned char C0 = static_cast<unsigned char>(Name[0]);
+    Simple = (std::isalpha(C0) || C0 == '_' || C0 == '$' || C0 == '.' ||
+              C0 == '-');
+    for (size_t I = 1; Simple && I < Name.size(); ++I) {
+      unsigned char C = static_cast<unsigned char>(Name[I]);
+      Simple = (std::isalnum(C) || C == '_' || C == '$' || C == '.' ||
+                C == '-');
+    }
+  }
+  if (Simple) {
+    OS << Name;
+    return;
+  }
+  OS << '"';
+  for (unsigned char C : Name) {
+    if (C == '"' || C == '\\' || C < 32 || C >= 127) {
+      static const char Hex[] = "0123456789ABCDEF";
+      OS << '\\' << Hex[C >> 4] << Hex[C & 0xF];
+    } else {
+      OS << static_cast<char>(C);
+    }
+  }
+  OS << '"';
+}
+
+static bool printTypeFast(llvm::raw_ostream &OS, const llvm::Type *Ty) {
+  switch (Ty->getTypeID()) {
+  case llvm::Type::VoidTyID:
+    OS << "void";
+    return true;
+  case llvm::Type::HalfTyID:
+    OS << "half";
+    return true;
+  case llvm::Type::BFloatTyID:
+    OS << "bfloat";
+    return true;
+  case llvm::Type::FloatTyID:
+    OS << "float";
+    return true;
+  case llvm::Type::DoubleTyID:
+    OS << "double";
+    return true;
+  case llvm::Type::X86_FP80TyID:
+    OS << "x86_fp80";
+    return true;
+  case llvm::Type::FP128TyID:
+    OS << "fp128";
+    return true;
+  case llvm::Type::PointerTyID: {
+    unsigned AS = Ty->getPointerAddressSpace();
+    if (AS == 0)
+      OS << "ptr";
+    else
+      OS << "ptr addrspace(" << AS << ")";
+    return true;
+  }
+  case llvm::Type::IntegerTyID:
+    OS << 'i' << Ty->getIntegerBitWidth();
+    return true;
+  case llvm::Type::ArrayTyID: {
+    auto *AT = llvm::cast<llvm::ArrayType>(Ty);
+    OS << '[' << AT->getNumElements() << " x ";
+    if (!printTypeFast(OS, AT->getElementType()))
+      return false;
+    OS << ']';
+    return true;
+  }
+  case llvm::Type::FixedVectorTyID: {
+    auto *VT = llvm::cast<llvm::FixedVectorType>(Ty);
+    OS << '<' << VT->getNumElements() << " x ";
+    if (!printTypeFast(OS, VT->getElementType()))
+      return false;
+    OS << '>';
+    return true;
+  }
+  case llvm::Type::StructTyID: {
+    auto *ST = llvm::cast<llvm::StructType>(Ty);
+    if (!ST->isLiteral()) {
+      OS << '%';
+      printLlvmIdent(OS, ST->getName());
+      return true;
+    }
+    OS << (ST->isPacked() ? "<{ " : "{ ");
+    for (unsigned I = 0, E = ST->getNumElements(); I < E; ++I) {
+      if (I)
+        OS << ", ";
+      if (!printTypeFast(OS, ST->getElementType(I)))
+        return false;
+    }
+    OS << (ST->isPacked() ? " }>" : " }");
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+static bool printTypedValFast(llvm::raw_ostream &OS, const llvm::Value *V,
+                              llvm::ModuleSlotTracker &MST);
+
+static bool printValFast(llvm::raw_ostream &OS, const llvm::Value *V,
+                         llvm::ModuleSlotTracker &MST) {
+  if (llvm::isa<llvm::Instruction>(V) || llvm::isa<llvm::Argument>(V) ||
+      llvm::isa<llvm::BasicBlock>(V)) {
+    if (V->hasName()) {
+      OS << '%';
+      printLlvmIdent(OS, V->getName());
+      return true;
+    }
+    int Slot = MST.getLocalSlot(V);
+    if (Slot >= 0) {
+      OS << '%' << Slot;
+      return true;
+    }
+    return false;
+  }
+  if (auto *GV = llvm::dyn_cast<llvm::GlobalValue>(V)) {
+    OS << '@';
+    printLlvmIdent(OS, GV->getName());
+    return true;
+  }
+  if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    if (CI->getBitWidth() == 1)
+      OS << (CI->isZero() ? "false" : "true");
+    else
+      CI->getValue().print(OS, /*isSigned=*/true);
+    return true;
+  }
+  if (llvm::isa<llvm::ConstantPointerNull>(V)) {
+    OS << "null";
+    return true;
+  }
+  if (llvm::isa<llvm::PoisonValue>(V)) {
+    OS << "poison";
+    return true;
+  }
+  if (llvm::isa<llvm::UndefValue>(V)) {
+    OS << "undef";
+    return true;
+  }
+  if (llvm::isa<llvm::ConstantAggregateZero>(V)) {
+    OS << "zeroinitializer";
+    return true;
+  }
+  if (llvm::isa<llvm::ConstantTokenNone>(V)) {
+    OS << "none";
+    return true;
+  }
+  if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(V)) {
+    CFP->printAsOperand(OS, /*PrintType=*/false);
+    return true;
+  }
+  if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    unsigned Op = CE->getOpcode();
+    if (CE->isCast()) {
+      OS << CE->getOpcodeName() << " (";
+      if (!printTypedValFast(OS, CE->getOperand(0), MST))
+        return false;
+      OS << " to ";
+      if (!printTypeFast(OS, CE->getType()))
+        return false;
+      OS << ')';
+      return true;
+    }
+    if (auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(CE)) {
+      OS << "getelementptr ";
+      if (GEP->isInBounds())
+        OS << "inbounds ";
+      OS << '(';
+      if (!printTypeFast(OS, GEP->getSourceElementType()))
+        return false;
+      OS << ", ";
+      if (!printTypedValFast(OS, GEP->getPointerOperand(), MST))
+        return false;
+      for (const llvm::Value *Idx : GEP->indices()) {
+        OS << ", ";
+        if (!printTypedValFast(OS, Idx, MST))
+          return false;
+      }
+      OS << ')';
+      return true;
+    }
+    if (CE->getNumOperands() == 2 &&
+        llvm::Instruction::isBinaryOp(CE->getOpcode())) {
+      OS << CE->getOpcodeName() << " (";
+      if (!printTypedValFast(OS, CE->getOperand(0), MST))
+        return false;
+      OS << ", ";
+      if (!printTypedValFast(OS, CE->getOperand(1), MST))
+        return false;
+      OS << ')';
+      return true;
+    }
+    (void)Op;
+    return false;
+  }
+  return false;
+}
+
+static bool printTypedValFast(llvm::raw_ostream &OS, const llvm::Value *V,
+                              llvm::ModuleSlotTracker &MST) {
+  if (!printTypeFast(OS, V->getType()))
+    return false;
+  OS << ' ';
+  return printValFast(OS, V, MST);
+}
+
+static bool printInsnFast(llvm::raw_ostream &OS, const llvm::Instruction &I,
+                          llvm::ModuleSlotTracker &MST,
+                          llvm::StringRef PrecomputedRes = {},
+                          int PrecomputedSlot = -2) {
+  if (!I.getType()->isVoidTy()) {
+    if (PrecomputedSlot >= 0) {
+      OS << PrecomputedRes;
+    } else if (!PrecomputedRes.empty()) {
+      OS << '%';
+      printLlvmIdent(OS, PrecomputedRes);
+    } else if (!printValFast(OS, &I, MST)) {
+      return false;
+    }
+    OS << " = ";
+  }
+  if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+    OS << BO->getOpcodeName() << ' ';
+    if (auto *OBO = llvm::dyn_cast<llvm::OverflowingBinaryOperator>(BO)) {
+      if (OBO->hasNoUnsignedWrap())
+        OS << "nuw ";
+      if (OBO->hasNoSignedWrap())
+        OS << "nsw ";
+    }
+    if (auto *PEO = llvm::dyn_cast<llvm::PossiblyExactOperator>(BO)) {
+      if (PEO->isExact())
+        OS << "exact ";
+    }
+    if (auto *PNN = llvm::dyn_cast<llvm::PossiblyDisjointInst>(BO)) {
+      if (PNN->isDisjoint())
+        OS << "disjoint ";
+    }
+    if (!printTypedValFast(OS, BO->getOperand(0), MST))
+      return false;
+    OS << ", ";
+    return printValFast(OS, BO->getOperand(1), MST);
+  }
+  if (auto *UO = llvm::dyn_cast<llvm::UnaryOperator>(&I)) {
+    OS << UO->getOpcodeName() << ' ';
+    return printTypedValFast(OS, UO->getOperand(0), MST);
+  }
+  if (auto *CI = llvm::dyn_cast<llvm::CastInst>(&I)) {
+    OS << CI->getOpcodeName() << ' ';
+    if (auto *NN = llvm::dyn_cast<llvm::PossiblyNonNegInst>(CI))
+      if (NN->hasNonNeg())
+        OS << "nneg ";
+    if (auto *TI = llvm::dyn_cast<llvm::TruncInst>(CI)) {
+      if (TI->hasNoUnsignedWrap())
+        OS << "nuw ";
+      if (TI->hasNoSignedWrap())
+        OS << "nsw ";
+    }
+    if (!printTypedValFast(OS, CI->getOperand(0), MST))
+      return false;
+    OS << " to ";
+    return printTypeFast(OS, CI->getType());
+  }
+  if (auto *Cmp = llvm::dyn_cast<llvm::CmpInst>(&I)) {
+    OS << Cmp->getOpcodeName() << ' '
+       << llvm::CmpInst::getPredicateName(Cmp->getPredicate()) << ' ';
+    if (!printTypedValFast(OS, Cmp->getOperand(0), MST))
+      return false;
+    OS << ", ";
+    return printValFast(OS, Cmp->getOperand(1), MST);
+  }
+  if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+    OS << "load ";
+    if (LI->isAtomic())
+      OS << "atomic ";
+    if (LI->isVolatile())
+      OS << "volatile ";
+    if (!printTypeFast(OS, LI->getType()))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, LI->getPointerOperand(), MST))
+      return false;
+    if (LI->isAtomic())
+      OS << ' ' << llvm::toIRString(LI->getOrdering());
+    return true;
+  }
+  if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+    OS << "store ";
+    if (SI->isAtomic())
+      OS << "atomic ";
+    if (SI->isVolatile())
+      OS << "volatile ";
+    if (!printTypedValFast(OS, SI->getValueOperand(), MST))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, SI->getPointerOperand(), MST))
+      return false;
+    if (SI->isAtomic())
+      OS << ' ' << llvm::toIRString(SI->getOrdering());
+    return true;
+  }
+  if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+    OS << "getelementptr ";
+    if (GEP->isInBounds())
+      OS << "inbounds ";
+    if (!printTypeFast(OS, GEP->getSourceElementType()))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, GEP->getPointerOperand(), MST))
+      return false;
+    for (const llvm::Value *Idx : GEP->indices()) {
+      OS << ", ";
+      if (!printTypedValFast(OS, Idx, MST))
+        return false;
+    }
+    return true;
+  }
+  if (auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+    OS << "alloca ";
+    if (!printTypeFast(OS, AI->getAllocatedType()))
+      return false;
+    if (AI->isArrayAllocation()) {
+      OS << ", ";
+      if (!printTypedValFast(OS, AI->getArraySize(), MST))
+        return false;
+    }
+    OS << ", align " << AI->getAlign().value();
+    return true;
+  }
+  if (auto *Sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+    OS << "select ";
+    if (!printTypedValFast(OS, Sel->getCondition(), MST))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, Sel->getTrueValue(), MST))
+      return false;
+    OS << ", ";
+    return printTypedValFast(OS, Sel->getFalseValue(), MST);
+  }
+  if (auto *PN = llvm::dyn_cast<llvm::PHINode>(&I)) {
+    OS << "phi ";
+    if (!printTypeFast(OS, PN->getType()))
+      return false;
+    for (unsigned K = 0, E = PN->getNumIncomingValues(); K < E; ++K) {
+      OS << (K ? ", [ " : " [ ");
+      if (!printValFast(OS, PN->getIncomingValue(K), MST))
+        return false;
+      OS << ", ";
+      if (!printValFast(OS, PN->getIncomingBlock(K), MST))
+        return false;
+      OS << " ]";
+    }
+    return true;
+  }
+  if (auto *BI = llvm::dyn_cast<llvm::BranchInst>(&I)) {
+    if (BI->isUnconditional()) {
+      OS << "br label ";
+      return printValFast(OS, BI->getSuccessor(0), MST);
+    }
+    OS << "br ";
+    if (!printTypedValFast(OS, BI->getCondition(), MST))
+      return false;
+    OS << ", label ";
+    if (!printValFast(OS, BI->getSuccessor(0), MST))
+      return false;
+    OS << ", label ";
+    return printValFast(OS, BI->getSuccessor(1), MST);
+  }
+  if (auto *RI = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+    if (!RI->getReturnValue()) {
+      OS << "ret void";
+      return true;
+    }
+    OS << "ret ";
+    return printTypedValFast(OS, RI->getReturnValue(), MST);
+  }
+  if (auto *SW = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+    OS << "switch ";
+    if (!printTypedValFast(OS, SW->getCondition(), MST))
+      return false;
+    OS << ", label ";
+    if (!printValFast(OS, SW->getDefaultDest(), MST))
+      return false;
+    OS << " [";
+    for (const auto &Case : SW->cases()) {
+      OS << ' ';
+      if (!printTypedValFast(OS, Case.getCaseValue(), MST))
+        return false;
+      OS << ", label ";
+      if (!printValFast(OS, Case.getCaseSuccessor(), MST))
+        return false;
+    }
+    OS << " ]";
+    return true;
+  }
+  if (llvm::isa<llvm::UnreachableInst>(&I)) {
+    OS << "unreachable";
+    return true;
+  }
+  if (auto *FI = llvm::dyn_cast<llvm::FreezeInst>(&I)) {
+    OS << "freeze ";
+    return printTypedValFast(OS, FI->getOperand(0), MST);
+  }
+  if (auto *EV = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
+    OS << "extractvalue ";
+    if (!printTypedValFast(OS, EV->getAggregateOperand(), MST))
+      return false;
+    for (unsigned Idx : EV->indices())
+      OS << ", " << Idx;
+    return true;
+  }
+  if (auto *IV = llvm::dyn_cast<llvm::InsertValueInst>(&I)) {
+    OS << "insertvalue ";
+    if (!printTypedValFast(OS, IV->getAggregateOperand(), MST))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, IV->getInsertedValueOperand(), MST))
+      return false;
+    for (unsigned Idx : IV->indices())
+      OS << ", " << Idx;
+    return true;
+  }
+  if (auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+    OS << "atomicrmw ";
+    if (RMW->isVolatile())
+      OS << "volatile ";
+    OS << llvm::AtomicRMWInst::getOperationName(RMW->getOperation()) << ' ';
+    if (!printTypedValFast(OS, RMW->getPointerOperand(), MST))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, RMW->getValOperand(), MST))
+      return false;
+    OS << ' ' << llvm::toIRString(RMW->getOrdering());
+    return true;
+  }
+  if (auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+    OS << "cmpxchg ";
+    if (CX->isWeak())
+      OS << "weak ";
+    if (CX->isVolatile())
+      OS << "volatile ";
+    if (!printTypedValFast(OS, CX->getPointerOperand(), MST))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, CX->getCompareOperand(), MST))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, CX->getNewValOperand(), MST))
+      return false;
+    OS << ' ' << llvm::toIRString(CX->getSuccessOrdering()) << ' '
+       << llvm::toIRString(CX->getFailureOrdering());
+    return true;
+  }
+  if (auto *FI = llvm::dyn_cast<llvm::FenceInst>(&I)) {
+    OS << "fence " << llvm::toIRString(FI->getOrdering());
+    return true;
+  }
+  if (auto *EE = llvm::dyn_cast<llvm::ExtractElementInst>(&I)) {
+    OS << "extractelement ";
+    if (!printTypedValFast(OS, EE->getVectorOperand(), MST))
+      return false;
+    OS << ", ";
+    return printTypedValFast(OS, EE->getIndexOperand(), MST);
+  }
+  if (auto *IE = llvm::dyn_cast<llvm::InsertElementInst>(&I)) {
+    OS << "insertelement ";
+    if (!printTypedValFast(OS, IE->getOperand(0), MST))
+      return false;
+    OS << ", ";
+    if (!printTypedValFast(OS, IE->getOperand(1), MST))
+      return false;
+    OS << ", ";
+    return printTypedValFast(OS, IE->getOperand(2), MST);
+  }
+  if (auto *CPI = llvm::dyn_cast<llvm::FuncletPadInst>(&I)) {
+    OS << CPI->getOpcodeName() << " within ";
+    if (!printValFast(OS, CPI->getParentPad(), MST))
+      return false;
+    OS << " [";
+    for (unsigned K = 0, E = CPI->arg_size(); K < E; ++K) {
+      if (K)
+        OS << ", ";
+      if (!printTypedValFast(OS, CPI->getArgOperand(K), MST))
+        return false;
+    }
+    OS << ']';
+    return true;
+  }
+  if (auto *CRI = llvm::dyn_cast<llvm::CleanupReturnInst>(&I)) {
+    OS << "cleanupret from ";
+    if (!printValFast(OS, CRI->getCleanupPad(), MST))
+      return false;
+    if (const llvm::BasicBlock *Unw = CRI->getUnwindDest()) {
+      OS << " unwind label ";
+      return printValFast(OS, Unw, MST);
+    }
+    OS << " unwind to caller";
+    return true;
+  }
+  if (auto *CRI = llvm::dyn_cast<llvm::CatchReturnInst>(&I)) {
+    OS << "catchret from ";
+    if (!printValFast(OS, CRI->getCatchPad(), MST))
+      return false;
+    OS << " to label ";
+    return printValFast(OS, CRI->getSuccessor(), MST);
+  }
+  if (auto *CSI = llvm::dyn_cast<llvm::CatchSwitchInst>(&I)) {
+    OS << "catchswitch within ";
+    if (!printValFast(OS, CSI->getParentPad(), MST))
+      return false;
+    OS << " [";
+    unsigned K = 0;
+    for (const llvm::BasicBlock *H : CSI->handlers()) {
+      if (K++)
+        OS << ", ";
+      OS << "label ";
+      if (!printValFast(OS, H, MST))
+        return false;
+    }
+    OS << ']';
+    if (const llvm::BasicBlock *Unw = CSI->getUnwindDest()) {
+      OS << " unwind label ";
+      return printValFast(OS, Unw, MST);
+    }
+    OS << " unwind to caller";
+    return true;
+  }
+  if (auto *RI = llvm::dyn_cast<llvm::ResumeInst>(&I)) {
+    OS << "resume ";
+    return printTypedValFast(OS, RI->getValue(), MST);
+  }
+  if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+    if (CB->isInlineAsm() || llvm::isa<llvm::CallBrInst>(CB))
+      return false;
+    const llvm::FunctionType *FT = CB->getFunctionType();
+    const bool IsInvoke = llvm::isa<llvm::InvokeInst>(CB);
+    OS << (IsInvoke ? "invoke " : "call ");
+    if (!printTypeFast(OS, FT->getReturnType()))
+      return false;
+    OS << ' ';
+    if (!printValFast(OS, CB->getCalledOperand(), MST))
+      return false;
+    OS << '(';
+    for (unsigned K = 0, E = CB->arg_size(); K < E; ++K) {
+      if (K)
+        OS << ", ";
+      if (!printTypedValFast(OS, CB->getArgOperand(K), MST))
+        return false;
+    }
+    OS << ')';
+    if (IsInvoke) {
+      auto *II = llvm::cast<llvm::InvokeInst>(CB);
+      OS << " to label ";
+      if (!printValFast(OS, II->getNormalDest(), MST))
+        return false;
+      OS << " unwind label ";
+      if (!printValFast(OS, II->getUnwindDest(), MST))
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+static uint8_t binOpcodeTag(unsigned Op) {
+  switch (Op) {
+  case llvm::Instruction::Add:            return 0;
+  case llvm::Instruction::Sub:            return 1;
+  case llvm::Instruction::Mul:            return 2;
+  case llvm::Instruction::UDiv:           return 3;
+  case llvm::Instruction::SDiv:           return 4;
+  case llvm::Instruction::URem:           return 5;
+  case llvm::Instruction::SRem:           return 6;
+  case llvm::Instruction::Shl:            return 7;
+  case llvm::Instruction::LShr:           return 8;
+  case llvm::Instruction::AShr:           return 9;
+  case llvm::Instruction::And:            return 10;
+  case llvm::Instruction::Or:             return 11;
+  case llvm::Instruction::Xor:            return 12;
+  case llvm::Instruction::FAdd:           return 13;
+  case llvm::Instruction::FSub:           return 14;
+  case llvm::Instruction::FMul:           return 15;
+  case llvm::Instruction::FDiv:           return 16;
+  case llvm::Instruction::FRem:           return 17;
+  case llvm::Instruction::FNeg:           return 18;
+  case llvm::Instruction::Alloca:         return 19;
+  case llvm::Instruction::Load:           return 20;
+  case llvm::Instruction::Store:          return 21;
+  case llvm::Instruction::GetElementPtr:  return 22;
+  case llvm::Instruction::Trunc:          return 23;
+  case llvm::Instruction::ZExt:           return 24;
+  case llvm::Instruction::SExt:           return 25;
+  case llvm::Instruction::FPTrunc:        return 26;
+  case llvm::Instruction::FPExt:          return 27;
+  case llvm::Instruction::FPToUI:         return 28;
+  case llvm::Instruction::FPToSI:         return 29;
+  case llvm::Instruction::UIToFP:         return 30;
+  case llvm::Instruction::SIToFP:         return 31;
+  case llvm::Instruction::PtrToInt:       return 32;
+  case llvm::Instruction::IntToPtr:       return 33;
+  case llvm::Instruction::BitCast:        return 34;
+  case llvm::Instruction::AddrSpaceCast:  return 35;
+  case llvm::Instruction::ICmp:           return 36;
+  case llvm::Instruction::FCmp:           return 37;
+  case llvm::Instruction::PHI:            return 38;
+  case llvm::Instruction::Select:         return 39;
+  case llvm::Instruction::Freeze:         return 40;
+  case llvm::Instruction::Call:           return 41;
+  case llvm::Instruction::Invoke:         return 42;
+  case llvm::Instruction::Ret:            return 43;
+  case llvm::Instruction::Br:             return 44;
+  case llvm::Instruction::Switch:         return 45;
+  case llvm::Instruction::Unreachable:    return 46;
+  case llvm::Instruction::ExtractValue:   return 47;
+  case llvm::Instruction::InsertValue:    return 48;
+  case llvm::Instruction::ExtractElement: return 49;
+  case llvm::Instruction::InsertElement:  return 50;
+  case llvm::Instruction::ShuffleVector:  return 51;
+  case llvm::Instruction::AtomicRMW:      return 52;
+  case llvm::Instruction::AtomicCmpXchg:  return 53;
+  case llvm::Instruction::Fence:          return 54;
+  case llvm::Instruction::CleanupPad:     return 55;
+  case llvm::Instruction::CleanupRet:     return 56;
+  case llvm::Instruction::CatchPad:       return 57;
+  case llvm::Instruction::CatchRet:       return 58;
+  case llvm::Instruction::CatchSwitch:    return 59;
+  case llvm::Instruction::Resume:         return 60;
+  default:                                return 255;
+  }
+}
+
+static std::optional<uint64_t> metadataVaValue(const llvm::MDNode *N) {
+  if (!N || N->getNumOperands() == 0)
+    return std::nullopt;
+  auto *CAM = llvm::dyn_cast<llvm::ConstantAsMetadata>(N->getOperand(0));
+  auto *CI = CAM ? llvm::dyn_cast<llvm::ConstantInt>(CAM->getValue()) : nullptr;
+  if (!CI)
+    return std::nullopt;
+  return CI->getZExtValue();
+}
+
+struct BinWriter {
+  llvm::raw_ostream &OS;
+  std::vector<uint8_t> Buf;
+  static constexpr size_t FlushThreshold = 1u << 20;
+
+  explicit BinWriter(llvm::raw_ostream &OS) : OS(OS) {
+    Buf.reserve(FlushThreshold + 65536);
+  }
+  void flush() {
+    if (!Buf.empty()) {
+      OS.write(reinterpret_cast<const char *>(Buf.data()), Buf.size());
+      Buf.clear();
+    }
+  }
+  void maybeFlush() {
+    if (Buf.size() >= FlushThreshold)
+      flush();
+  }
+  void u8(uint8_t V) { Buf.push_back(V); }
+  void u16(uint16_t V) {
+    uint8_t B[2] = {uint8_t(V & 0xff), uint8_t(V >> 8)};
+    Buf.insert(Buf.end(), B, B + 2);
+  }
+  void u32(uint32_t V) {
+    const uint8_t *P = reinterpret_cast<const uint8_t *>(&V);
+    Buf.insert(Buf.end(), P, P + 4);
+  }
+  void u64(uint64_t V) {
+    const uint8_t *P = reinterpret_cast<const uint8_t *>(&V);
+    Buf.insert(Buf.end(), P, P + 8);
+  }
+  void i64(int64_t V) { u64(static_cast<uint64_t>(V)); }
+  void raw(const void *Data, size_t Len) {
+    const uint8_t *P = static_cast<const uint8_t *>(Data);
+    Buf.insert(Buf.end(), P, P + Len);
+  }
+  void str(llvm::StringRef S) {
+    u32(static_cast<uint32_t>(S.size()));
+    if (!S.empty())
+      raw(S.data(), S.size());
+  }
+  void type(llvm::Type *T) {
+    if (T->isVoidTy()) { u8(0); return; }
+    if (T->isIntegerTy()) { u8(1); u32(T->getIntegerBitWidth()); return; }
+    if (T->isHalfTy()) { u8(2); return; }
+    if (T->isBFloatTy()) { u8(3); return; }
+    if (T->isFloatTy()) { u8(4); return; }
+    if (T->isDoubleTy()) { u8(5); return; }
+    if (T->isX86_FP80Ty()) { u8(6); return; }
+    if (T->isFP128Ty()) { u8(7); return; }
+    if (T->isPointerTy()) { u8(8); u32(T->getPointerAddressSpace()); return; }
+    if (auto *AT = llvm::dyn_cast<llvm::ArrayType>(T)) {
+      u8(9);
+      u64(AT->getNumElements());
+      type(AT->getElementType());
+      return;
+    }
+    if (auto *VT = llvm::dyn_cast<llvm::VectorType>(T)) {
+      u8(10);
+      u32(static_cast<uint32_t>(VT->getElementCount().getKnownMinValue()));
+      type(VT->getElementType());
+      return;
+    }
+    if (auto *ST = llvm::dyn_cast<llvm::StructType>(T)) {
+      u8(11);
+      if (ST->hasName()) {
+        u8(1);
+        str(ST->getName());
+      } else {
+        u8(0);
+      }
+      u32(ST->getNumElements());
+      for (llvm::Type *Elt : ST->elements())
+        type(Elt);
+      return;
+    }
+    if (auto *FT = llvm::dyn_cast<llvm::FunctionType>(T)) {
+      u8(12);
+      u8(FT->isVarArg() ? 1 : 0);
+      type(FT->getReturnType());
+      u32(FT->getNumParams());
+      for (llvm::Type *P : FT->params())
+        type(P);
+      return;
+    }
+    if (T->isLabelTy()) { u8(13); return; }
+    u8(14);
+    std::string S;
+    llvm::raw_string_ostream SS(S);
+    T->print(SS);
+    str(SS.str());
+  }
+  void diScopeRef(const llvm::Metadata *M) {
+    if (auto *DT = llvm::dyn_cast_or_null<llvm::DIType>(M))
+      diType(DT);
+    else
+      u8(0);
+  }
+  void diType(const llvm::DIType *T) {
+    if (!T) { u8(0); return; }
+    if (auto *B = llvm::dyn_cast<llvm::DIBasicType>(T)) {
+      u8(1);
+      str(B->getName());
+      u64(B->getSizeInBits());
+      u32(B->getEncoding());
+      return;
+    }
+    if (auto *D = llvm::dyn_cast<llvm::DIDerivedType>(T)) {
+      if (D->getTag() == llvm::dwarf::DW_TAG_pointer_type) {
+        u8(2);
+        diScopeRef(D->getBaseType());
+        return;
+      }
+      if (D->getTag() == llvm::dwarf::DW_TAG_typedef) {
+        u8(3);
+        str(D->getName());
+        diScopeRef(D->getBaseType());
+        return;
+      }
+      u8(4);
+      u32(D->getTag());
+      str(D->getName());
+      diScopeRef(D->getBaseType());
+      return;
+    }
+    if (auto *SRT = llvm::dyn_cast<llvm::DISubroutineType>(T)) {
+      u8(7);
+      auto Arr = SRT->getTypeArray();
+      u32(static_cast<uint32_t>(Arr.size()));
+      for (llvm::DIType *Elt : Arr)
+        diType(Elt);
+      return;
+    }
+    if (auto *C = llvm::dyn_cast<llvm::DICompositeType>(T)) {
+      if (C->getTag() == llvm::dwarf::DW_TAG_array_type) {
+        int64_t Count = -1;
+        if (llvm::DINodeArray Elems = C->getElements())
+          for (llvm::DINode *N : Elems)
+            if (auto *SR = llvm::dyn_cast<llvm::DISubrange>(N))
+              if (auto *CI = llvm::dyn_cast_if_present<llvm::ConstantInt *>(
+                      SR->getCount()))
+                Count = CI->getSExtValue();
+        u8(5);
+        if (Count >= 0) {
+          u8(1);
+          i64(Count);
+        } else {
+          u8(0);
+        }
+        diScopeRef(C->getBaseType());
+        return;
+      }
+      u8(6);
+      u32(C->getTag());
+      str(C->getName());
+      u64(C->getSizeInBits());
+      SmallVector<const llvm::DIDerivedType *, 8> Members;
+      if (llvm::DINodeArray Elems = C->getElements())
+        for (llvm::DINode *N : Elems)
+          if (auto *M = llvm::dyn_cast<llvm::DIDerivedType>(N);
+              M && M->getTag() == llvm::dwarf::DW_TAG_member)
+            Members.push_back(M);
+      u32(static_cast<uint32_t>(Members.size()));
+      for (const llvm::DIDerivedType *M : Members) {
+        str(M->getName());
+        u64(M->getOffsetInBits());
+        diScopeRef(M->getBaseType());
+      }
+      return;
+    }
+    u8(0);
+  }
+  void valueName(const llvm::Value *V, llvm::ModuleSlotTracker &MST) {
+    if (!V || V->getType()->isVoidTy()) {
+      str("-");
+      return;
+    }
+    if (V->hasName()) {
+      str(V->getName());
+      return;
+    }
+    if (llvm::isa<llvm::Instruction>(V) || llvm::isa<llvm::Argument>(V)) {
+      if (int Slot = MST.getLocalSlot(V); Slot >= 0) {
+        char Tmp[24];
+        Tmp[0] = '%';
+        char *P = Tmp + 1;
+        unsigned U = static_cast<unsigned>(Slot);
+        char Rev[16];
+        unsigned N = 0;
+        do {
+          Rev[N++] = static_cast<char>('0' + (U % 10));
+          U /= 10;
+        } while (U);
+        while (N)
+          *P++ = Rev[--N];
+        str(llvm::StringRef(Tmp, static_cast<size_t>(P - Tmp)));
+        return;
+      }
+    }
+    std::string S;
+    llvm::raw_string_ostream SS(S);
+    V->printAsOperand(SS, false, MST);
+    str(SS.str());
+  }
+};
+
+static void dumpModuleForRustcBin(llvm::Module &M, llvm::raw_ostream &OS,
+                                  const ImageBlobWords *BlobWords = nullptr) {
+  llvm::ModuleSlotTracker MST(&M, /*ShouldInitializeAllMetadata=*/false);
+  BinWriter W(OS);
+  W.raw("RVBIN1\0\0", 8);
+
+  llvm::StringRef Lang;
+  if (auto *LangFlag =
+          llvm::dyn_cast_or_null<llvm::MDNode>(M.getModuleFlag("revenant.lang")))
+    if (auto *S = llvm::dyn_cast<llvm::MDString>(LangFlag->getOperand(0)))
+      Lang = S->getString();
+  W.str(Lang);
+
+  const llvm::DataLayout &DL = M.getDataLayout();
+  auto SymbolOf = [&DL](const llvm::Constant *C, llvm::StringRef &Name,
+                        int64_t &Offset) {
+    if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(C);
+        CE && CE->getOpcode() == llvm::Instruction::PtrToInt)
+      C = CE->getOperand(0);
+    llvm::APInt Off(64, 0);
+    const llvm::Value *Base = C->stripAndAccumulateConstantOffsets(
+        DL, Off, /*AllowNonInbounds=*/true);
+    auto *G = llvm::dyn_cast<llvm::GlobalValue>(Base);
+    if (!G)
+      return false;
+    Name = G->getName();
+    Offset = Off.getSExtValue();
+    return true;
+  };
+
+  uint32_t NumGlobals = 0;
+  for (const llvm::GlobalVariable &G : M.globals()) {
+    (void)G;
+    ++NumGlobals;
+  }
+  W.u32(NumGlobals);
+  for (const llvm::GlobalVariable &G : M.globals()) {
+    W.str(G.getName());
+    W.type(G.getValueType());
+    auto *AT = llvm::dyn_cast<llvm::ArrayType>(G.getValueType());
+    const bool Words =
+        G.hasInitializer() && AT && AT->getElementType()->isIntegerTy(64);
+    const bool HasInit = G.hasInitializer() && !Words;
+    uint8_t GFlags = (G.isConstant() ? 1u : 0u) |
+                     (G.isDeclaration() ? 2u : 0u) |
+                     (G.isThreadLocal() ? 4u : 0u) |
+                     (HasInit ? 8u : 0u) |
+                     (Words ? 16u : 0u);
+    W.u8(GFlags);
+    if (HasInit) {
+      std::string S;
+      llvm::raw_string_ostream SS(S);
+      if (!printTypedValFast(SS, G.getInitializer(), MST)) {
+        S.clear();
+        G.getInitializer()->print(SS, /*IsForDebug=*/true);
+      }
+      W.str(SS.str());
+    }
+    if (Words) {
+      if (BlobWords && G.getName() == ImageArrayName) {
+        // Count non-zero words + relocs first.
+        uint32_t Count = 0;
+        size_t RIdx = 0;
+        const size_t NRelocs = BlobWords->Relocs.size();
+        const size_t NWords = BlobWords->Raw.size();
+        for (size_t K = 0; K < NWords; ++K) {
+          if (RIdx < NRelocs && BlobWords->Relocs[RIdx].Index == K) {
+            ++RIdx;
+            ++Count;
+          } else if (BlobWords->Raw[K] != 0) {
+            ++Count;
+          }
+        }
+        W.u32(Count);
+        RIdx = 0;
+        for (size_t K = 0; K < NWords; ++K) {
+          if (RIdx < NRelocs && BlobWords->Relocs[RIdx].Index == K) {
+            const auto &Rel = BlobWords->Relocs[RIdx++];
+            W.u64(K);
+            W.u8(1);
+            W.str(Rel.Symbol);
+            W.i64(Rel.Offset);
+          } else if (uint64_t Val = BlobWords->Raw[K]; Val != 0) {
+            W.u64(K);
+            W.u8(0);
+            W.u64(Val);
+          }
+          W.maybeFlush();
+        }
+      } else {
+        const llvm::Constant *Init = G.getInitializer();
+        uint64_t N = AT->getNumElements();
+        struct TmpWord {
+          uint64_t Idx;
+          bool IsPtr;
+          uint64_t Val;
+          llvm::StringRef Sym;
+          int64_t Off;
+        };
+        std::vector<TmpWord> NonZero;
+        for (uint64_t K = 0; K != N; ++K) {
+          const llvm::Constant *E = Init->getAggregateElement(K);
+          if (!E || E->isNullValue())
+            continue;
+          if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(E)) {
+            NonZero.push_back({K, false, CI->getZExtValue(), {}, 0});
+          } else {
+            llvm::StringRef Name;
+            int64_t Offset = 0;
+            if (SymbolOf(E, Name, Offset))
+              NonZero.push_back({K, true, 0, Name, Offset});
+            else
+              NonZero.push_back({K, false, 0, {}, 0});
+          }
+        }
+        W.u32(static_cast<uint32_t>(NonZero.size()));
+        for (const TmpWord &TW : NonZero) {
+          W.u64(TW.Idx);
+          if (TW.IsPtr) {
+            W.u8(1);
+            W.str(TW.Sym);
+            W.i64(TW.Off);
+          } else {
+            W.u8(0);
+            W.u64(TW.Val);
+          }
+        }
+      }
+    }
+    W.maybeFlush();
+  }
+
+  struct AliasRec {
+    llvm::StringRef Name, Target;
+    int64_t Off;
+  };
+  std::vector<AliasRec> Aliases;
+  for (const llvm::GlobalAlias &A : M.aliases()) {
+    llvm::StringRef Name;
+    int64_t Offset = 0;
+    if (SymbolOf(A.getAliasee(), Name, Offset))
+      Aliases.push_back({A.getName(), Name, Offset});
+  }
+  W.u32(static_cast<uint32_t>(Aliases.size()));
+  for (const AliasRec &AR : Aliases) {
+    W.str(AR.Name);
+    W.str(AR.Target);
+    W.i64(AR.Off);
+  }
+
+  uint32_t NumFuncs = static_cast<uint32_t>(M.size());
+  W.u32(NumFuncs);
+  std::string InsnBuf;
+  InsnBuf.reserve(256);
+  llvm::raw_string_ostream InsnSS(InsnBuf);
+  const unsigned VaMDKind = M.getContext().getMDKindID("revenant.va");
+  const unsigned RegMDKind = M.getContext().getMDKindID("revenant.region");
+  uint64_t FallbackCount = 0;
+  struct DbgItem {
+    const llvm::Value *Addr;
+    llvm::StringRef Name;
+    const llvm::DIType *Ty;
+  };
+  SmallVector<const llvm::AllocaInst *, 16> Locals;
+  SmallVector<DbgItem, 8> Dbgs;
+
+  for (const llvm::Function &F : M) {
+    W.str(F.getName());
+    W.type(F.getReturnType());
+    std::optional<uint64_t> FnVa = metadataVaValue(F.getMetadata(VaMDKind));
+    llvm::DISubprogram *SP = F.getSubprogram();
+    uint8_t FFlags = (F.isDeclaration() ? 1u : 0u) |
+                     (F.isVarArg() ? 2u : 0u) |
+                     (FnVa.has_value() ? 4u : 0u) |
+                     (SP ? 8u : 0u);
+    W.u8(FFlags);
+    if (FnVa)
+      W.u64(*FnVa);
+    if (SP) {
+      W.str(SP->getName());
+      W.diScopeRef(SP->getType());
+    }
+    W.u32(static_cast<uint32_t>(F.arg_size()));
+    for (const llvm::Argument &A : F.args()) {
+      W.type(A.getType());
+      W.str(A.getName());
+    }
+    if (!F.isDeclaration()) {
+      MST.incorporateFunction(F);
+      Locals.clear();
+      Dbgs.clear();
+      W.u32(static_cast<uint32_t>(F.size()));
+      for (const llvm::BasicBlock &BB : F) {
+        W.str(BB.getName());
+        size_t InsnCountOff = W.Buf.size();
+        W.u32(0);
+        uint32_t InsnCount = 0;
+        for (const llvm::Instruction &I : BB) {
+          ++InsnCount;
+          uint8_t OpTag = binOpcodeTag(I.getOpcode());
+          W.u8(OpTag);
+          if (OpTag == 255)
+            W.str(I.getOpcodeName());
+          const bool HasRes = !I.getType()->isVoidTy();
+          std::optional<uint64_t> IVa;
+          llvm::MDNode *RegMD = nullptr;
+          const llvm::MDString *RegKind = nullptr;
+          if (I.hasMetadataOtherThanDebugLoc()) {
+            IVa = metadataVaValue(I.getMetadata(VaMDKind));
+            RegMD = I.getMetadata(RegMDKind);
+            if (RegMD && RegMD->getNumOperands() > 0)
+              RegKind = llvm::dyn_cast<llvm::MDString>(RegMD->getOperand(0));
+          }
+          uint8_t IFlags = (HasRes ? 1u : 0u) |
+                           (IVa.has_value() ? 2u : 0u) |
+                           (RegKind ? 4u : 0u);
+          W.u8(IFlags);
+          llvm::StringRef ResName;
+          int ResSlot = -2;
+          char SlotBuf[24];
+          if (HasRes) {
+            if (I.hasName()) {
+              ResName = I.getName();
+              W.str(ResName);
+            } else if (int Slot = MST.getLocalSlot(&I); Slot >= 0) {
+              ResSlot = Slot;
+              SlotBuf[0] = '%';
+              char *P = SlotBuf + 1;
+              unsigned U = static_cast<unsigned>(Slot);
+              char Rev[16];
+              unsigned N = 0;
+              do {
+                Rev[N++] = static_cast<char>('0' + (U % 10));
+                U /= 10;
+              } while (U);
+              while (N)
+                *P++ = Rev[--N];
+              ResName =
+                  llvm::StringRef(SlotBuf, static_cast<size_t>(P - SlotBuf));
+              W.str(ResName);
+            } else {
+              W.valueName(&I, MST);
+            }
+          }
+          if (IVa)
+            W.u64(*IVa);
+          if (RegKind) {
+            W.str(RegKind->getString());
+            unsigned NIdx = RegMD->getNumOperands() > 1
+                                ? RegMD->getNumOperands() - 1
+                                : 1u;
+            W.u16(static_cast<uint16_t>(NIdx));
+            if (RegMD->getNumOperands() <= 1) {
+              W.i64(0);
+            } else {
+              for (unsigned J = 1; J < RegMD->getNumOperands(); ++J) {
+                auto *CAM =
+                    llvm::dyn_cast<llvm::ConstantAsMetadata>(RegMD->getOperand(J));
+                auto *CI = CAM ? llvm::dyn_cast<llvm::ConstantInt>(CAM->getValue())
+                               : nullptr;
+                W.i64(CI ? CI->getSExtValue() : 0);
+              }
+            }
+          }
+          InsnBuf.clear();
+          if (!printInsnFast(InsnSS, I, MST, ResName, ResSlot)) {
+            ++FallbackCount;
+            InsnBuf.clear();
+            I.print(InsnSS, MST);
+            if (FallbackCount <= 3 && std::getenv("REVENANT_TIMING_DETAIL"))
+              llvm::errs() << "[fallback] " << InsnBuf << "\n";
+          }
+          W.str(InsnBuf);
+
+          if (auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I))
+            if (AI->hasName())
+              Locals.push_back(AI);
+          auto NoteDbg = [&](const llvm::Value *Addr,
+                             const llvm::DILocalVariable *Var,
+                             const llvm::DIExpression *Expr) {
+            if (!Var || (Expr && Expr->getNumElements() > 0))
+              return;
+            Dbgs.push_back({Addr, Var->getName(), Var->getType()});
+          };
+          if (auto *DVI = llvm::dyn_cast<llvm::DbgVariableIntrinsic>(&I))
+            NoteDbg(DVI->getVariableLocationOp(0), DVI->getVariable(),
+                    DVI->getExpression());
+          if (I.hasDbgRecords()) {
+            for (llvm::DbgVariableRecord &DVR :
+                 llvm::filterDbgVars(I.getDbgRecordRange()))
+              if (DVR.getNumVariableLocationOps() > 0)
+                NoteDbg(DVR.getVariableLocationOp(0), DVR.getVariable(),
+                        DVR.getExpression());
+          }
+        }
+        std::memcpy(W.Buf.data() + InsnCountOff, &InsnCount, sizeof(InsnCount));
+        W.maybeFlush();
+      }
+      W.u32(static_cast<uint32_t>(Locals.size()));
+      for (const llvm::AllocaInst *AI : Locals) {
+        W.str(AI->getName());
+        W.type(AI->getAllocatedType());
+      }
+      W.u32(static_cast<uint32_t>(Dbgs.size()));
+      for (const DbgItem &DI : Dbgs) {
+        W.valueName(DI.Addr, MST);
+        W.str(DI.Name);
+        W.diType(DI.Ty);
+      }
+    }
+    W.maybeFlush();
+  }
+  W.flush();
+  if (FallbackCount && std::getenv("REVENANT_TIMING_DETAIL"))
+    llvm::errs() << "[detail] dumpModuleForRustcBin fallbacks=" << FallbackCount
+                 << "\n";
+}
+
+/// The `fn`, `param`, `block`, `insn`, `local` and `dbg` records of `F`,
+/// the module's `FnIdx`-th function. The rustc fork cuts each instruction's
+/// text at its first top-level `!`, so the metadata numbering, which is
+/// local to each worker's slot tracker, never reaches the source.
+static void dumpFunctionForRustc(const llvm::Function &F, unsigned FnIdx,
+                                 llvm::raw_ostream &OS,
+                                 llvm::ModuleSlotTracker &MST,
+                                 llvm::InstructionPrinter &Printer,
+                                 std::string &Text) {
+  SmallPtrSet<const llvm::Constant *, 16> FPSeen;
+  SmallVector<std::pair<std::string, std::string>, 4> FPRewrites;
+  OS << "fn\x1f";
+  dumpEsc(OS, F.getName());
+  OS << "\x1f";
+  dumpTypeSexp(OS, F.getReturnType());
+  OS << "\x1f" << dumpMetadataVa(F.getMetadata("revenant.va")) << "\x1f"
+     << (F.isDeclaration() ? "extern" : "def") << "\x1f"
+     << (F.isVarArg() ? "1" : "0") << "\x1f";
+  llvm::DISubprogram *SP = F.getSubprogram();
+  if (SP)
+    dumpEsc(OS, SP->getName());
+  OS << "\x1f";
+  if (SP)
+    dumpDIScopeRef(OS, SP->getType());
+  else
+    OS << "(none)";
+  // A shard's function carries its place in the serial module.
+  if (F.hasFnAttribute("revenant.order"))
+    OS << "\x1f" << F.getFnAttribute("revenant.order").getValueAsString();
+  OS << "\n";
+
+  unsigned ArgIdx = 0;
+  for (const llvm::Argument &A : F.args()) {
+    OS << "param\x1f" << FnIdx << "\x1f" << ArgIdx++ << "\x1f";
+    dumpTypeSexp(OS, A.getType());
+    OS << "\x1f";
+    dumpEsc(OS, A.getName());
+    OS << "\n";
+  }
+  if (F.isDeclaration())
+    return;
+
+  MST.incorporateFunction(F);
+  unsigned BIdx = 0;
+  for (const llvm::BasicBlock &BB : F) {
+    OS << "block\x1f" << FnIdx << "\x1f" << BIdx << "\x1f";
+    dumpEsc(OS, BB.getName());
+    OS << "\n";
+    for (const llvm::Instruction &I : BB) {
+      OS << "insn\x1f" << FnIdx << "\x1f" << BIdx << "\x1f";
+      dumpEsc(OS, I.getOpcodeName());
+      OS << "\x1f";
+      std::string Res = dumpValueName(&I, MST);
+      dumpEsc(OS, Res == "-" ? "" : Res);
+      OS << "\x1f" << dumpMetadataVa(I.getMetadata("revenant.va")) << "\x1f";
+      dumpEsc(OS, dumpRegionOf(I));
+      OS << "\x1f";
+      Text.clear();
+      Printer.print(I, Text);
+      FPSeen.clear();
+      FPRewrites.clear();
+      for (const llvm::Use &Op : I.operands())
+        if (auto *C = llvm::dyn_cast<llvm::Constant>(Op.get()))
+          collectRustcFPRewrites(C, FPSeen, FPRewrites);
+      applyRustcFPRewrites(Text, FPRewrites);
+      dumpEsc(OS, Text);
+      OS << "\n";
+    }
+    BIdx++;
+  }
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I))
+        if (AI->hasName()) {
+          OS << "local\x1f" << FnIdx << "\x1f";
+          dumpEsc(OS, AI->getName());
+          OS << "\x1f";
+          dumpTypeSexp(OS, AI->getAllocatedType());
+          OS << "\n";
+        }
+
+      auto EmitDbg = [&](const llvm::Value *Addr,
+                         const llvm::DILocalVariable *Var,
+                         const llvm::DIExpression *Expr) {
+        if (!Var)
+          return;
+        if (Expr && Expr->getNumElements() > 0)
+          return;
+        OS << "dbg\x1f" << FnIdx << "\x1f";
+        dumpEsc(OS, dumpValueName(Addr, MST));
+        OS << "\x1f";
+        dumpEsc(OS, Var->getName());
+        OS << "\x1f";
+        dumpDITypeSexp(OS, Var->getType());
+        OS << "\n";
+      };
+
+      if (auto *DVI = llvm::dyn_cast<llvm::DbgVariableIntrinsic>(&I))
+        EmitDbg(DVI->getVariableLocationOp(0), DVI->getVariable(),
+                DVI->getExpression());
+      for (llvm::DbgVariableRecord &DVR :
+           llvm::filterDbgVars(I.getDbgRecordRange()))
+        if (DVR.getNumVariableLocationOps() > 0)
+          EmitDbg(DVR.getVariableLocationOp(0), DVR.getVariable(),
+                  DVR.getExpression());
+    }
+  }
+}
+
+/// Every function's records, in module order. Workers take runs of
+/// consecutive functions, each with its own slot tracker and printer (the
+/// module is only read), and stay a bounded number of runs ahead of the
+/// writer so the text in flight stays small.
+static void dumpFunctionsForRustc(const llvm::Module &M,
+                                  llvm::raw_ostream &OS) {
+  std::vector<const llvm::Function *> Fns;
+  Fns.reserve(M.size());
+  for (const llvm::Function &F : M)
+    Fns.push_back(&F);
+  constexpr size_t RunSize = 64;
+  const size_t NumRuns = (Fns.size() + RunSize - 1) / RunSize;
+  if (NumRuns == 0)
+    return;
+  const unsigned Threads = static_cast<unsigned>(std::min<size_t>(
+      std::max(1u, std::thread::hardware_concurrency()), NumRuns));
+  const size_t Window = size_t(Threads) * 8;
+  std::vector<std::string> Runs(NumRuns);
+  std::vector<char> Ready(NumRuns, 0);
+  size_t Written = 0;
+  std::mutex Lock;
+  std::condition_variable Changed;
+  std::atomic<size_t> Next{0};
+  auto Work = [&] {
+    llvm::ModuleSlotTracker MST(&M, /*ShouldInitializeAllMetadata=*/false);
+    llvm::InstructionPrinter Printer(MST);
+    std::string Text;
+    for (;;) {
+      size_t Run = Next.fetch_add(1, std::memory_order_relaxed);
+      if (Run >= NumRuns)
+        return;
+      {
+        std::unique_lock<std::mutex> G(Lock);
+        Changed.wait(G, [&] { return Run < Written + Window; });
+      }
+      std::string Buf;
+      {
+        llvm::raw_string_ostream S(Buf);
+        for (size_t K = Run * RunSize, E = std::min(Fns.size(), K + RunSize);
+             K < E; ++K)
+          dumpFunctionForRustc(*Fns[K], static_cast<unsigned>(K), S, MST,
+                               Printer, Text);
+      }
+      {
+        std::lock_guard<std::mutex> G(Lock);
+        Runs[Run] = std::move(Buf);
+        Ready[Run] = 1;
+      }
+      Changed.notify_all();
+    }
+  };
+  std::vector<std::thread> Workers;
+  Workers.reserve(Threads);
+  for (unsigned T = 0; T < Threads; ++T)
+    Workers.emplace_back(Work);
+  for (size_t Run = 0; Run < NumRuns; ++Run) {
+    std::string Buf;
+    {
+      std::unique_lock<std::mutex> G(Lock);
+      Changed.wait(G, [&] { return Ready[Run] != 0; });
+      Buf = std::move(Runs[Run]);
+    }
+    OS << Buf;
+    {
+      std::lock_guard<std::mutex> G(Lock);
+      Written = Run + 1;
+    }
+    Changed.notify_all();
+  }
+  for (std::thread &W : Workers)
+    W.join();
+}
+
+/// `GlobalKeys`, for a shard of a sharded run: each global's place in the
+/// whole module's global list, written after the global's record.
+static void dumpModuleForRustc(
+    llvm::Module &M, llvm::raw_ostream &OS,
+    const ImageBlobWords *BlobWords = nullptr,
+    const StringMap<SmallVector<uint64_t, 2>> *GlobalKeys = nullptr) {
+  if (const char *Bin = std::getenv("REVENANT_BIN_DUMP");
+      Bin && StringRef(Bin) == "1") {
+    dumpModuleForRustcBin(M, OS, BlobWords);
+    return;
+  }
+  // The records RevenantWrapper.cpp writes for this module, with literals
+  // spelled as the fork's newer LLVM prints them.
+  llvm::ModuleSlotTracker MST(&M, /*ShouldInitializeAllMetadata=*/false);
+  SmallPtrSet<const llvm::Constant *, 16> FPSeen;
+  SmallVector<std::pair<std::string, std::string>, 4> FPRewrites;
+  std::string Text;
+
+  llvm::StringRef Lang;
+  if (auto *LangFlag =
+          llvm::dyn_cast_or_null<llvm::MDNode>(M.getModuleFlag("revenant.lang")))
+    if (auto *S = llvm::dyn_cast<llvm::MDString>(LangFlag->getOperand(0)))
+      Lang = S->getString();
+  OS << "module\x1f";
+  dumpEsc(OS, Lang);
+  OS << "\n";
+
+  const llvm::DataLayout &DL = M.getDataLayout();
+  auto SymbolOf = [&DL](const llvm::Constant *C, llvm::StringRef &Name,
+                        int64_t &Offset) {
+    if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(C);
+        CE && CE->getOpcode() == llvm::Instruction::PtrToInt)
+      C = CE->getOperand(0);
+    llvm::APInt Off(64, 0);
+    const llvm::Value *Base = C->stripAndAccumulateConstantOffsets(
+        DL, Off, /*AllowNonInbounds=*/true);
+    auto *G = llvm::dyn_cast<llvm::GlobalValue>(Base);
+    if (!G)
+      return false;
+    Name = G->getName();
+    Offset = Off.getSExtValue();
+    return true;
+  };
+  for (const llvm::GlobalVariable &G : M.globals()) {
+    OS << "global\x1f";
+    dumpEsc(OS, G.getName());
+    OS << "\x1f";
+    dumpTypeSexp(OS, G.getValueType());
+    OS << "\x1f" << (G.isConstant() ? "const" : "var") << "\x1f"
+       << (G.isDeclaration() ? "extern" : "def") << "\x1f";
+    auto *AT = llvm::dyn_cast<llvm::ArrayType>(G.getValueType());
+    const bool Words =
+        G.hasInitializer() && AT && AT->getElementType()->isIntegerTy(64);
+    if (G.hasInitializer() && !Words) {
+      Text.clear();
+      llvm::raw_string_ostream SS(Text);
+      G.getInitializer()->print(SS, MST, true);
+      FPSeen.clear();
+      FPRewrites.clear();
+      collectRustcFPRewrites(G.getInitializer(), FPSeen, FPRewrites);
+      applyRustcFPRewrites(Text, FPRewrites);
+      dumpEsc(OS, Text);
+    }
+    OS << "\x1f" << (G.isThreadLocal() ? "tls" : "-");
+    if (GlobalKeys)
+      if (auto It = GlobalKeys->find(G.getName()); It != GlobalKeys->end())
+        for (size_t K = 0; K < It->second.size(); ++K)
+          OS << (K ? "." : "\x1f") << format_hex_no_prefix(It->second[K], 1);
+    OS << "\n";
+    if (!Words)
+      continue;
+    if (BlobWords && G.getName() == ImageArrayName) {
+      size_t RIdx = 0;
+      const size_t NRelocs = BlobWords->Relocs.size();
+      const size_t NWords = BlobWords->Raw.size();
+      for (size_t K = 0; K < NWords; ++K) {
+        if (RIdx < NRelocs && BlobWords->Relocs[RIdx].Index == K) {
+          const auto &Rel = BlobWords->Relocs[RIdx++];
+          OS << "word\x1f";
+          dumpEsc(OS, G.getName());
+          OS << "\x1f" << K << "\x1fp\x1f";
+          dumpEsc(OS, Rel.Symbol);
+          OS << "\x1f" << Rel.Offset << "\n";
+          continue;
+        }
+        uint64_t Val = BlobWords->Raw[K];
+        if (Val == 0)
+          continue;
+        OS << "word\x1f";
+        dumpEsc(OS, G.getName());
+        OS << "\x1f" << K << "\x1fi\x1f" << Val << "\n";
+      }
+      continue;
+    }
+    const llvm::Constant *Init = G.getInitializer();
+    for (uint64_t K = 0, N = AT->getNumElements(); K != N; ++K) {
+      const llvm::Constant *E = Init->getAggregateElement(K);
+      if (!E || E->isNullValue())
+        continue;
+      OS << "word\x1f";
+      dumpEsc(OS, G.getName());
+      OS << "\x1f" << K << "\x1f";
+      if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(E)) {
+        OS << "i\x1f" << CI->getZExtValue() << "\n";
+        continue;
+      }
+      llvm::StringRef Name;
+      int64_t Offset = 0;
+      if (SymbolOf(E, Name, Offset)) {
+        OS << "p\x1f";
+        dumpEsc(OS, Name);
+        OS << "\x1f" << Offset << "\n";
+      } else {
+        OS << "i\x1f" << "0\n";
+      }
+    }
+  }
+  for (const llvm::GlobalAlias &A : M.aliases()) {
+    llvm::StringRef Name;
+    int64_t Offset = 0;
+    if (!SymbolOf(A.getAliasee(), Name, Offset))
+      continue;
+    OS << "alias\x1f";
+    dumpEsc(OS, A.getName());
+    OS << "\x1f";
+    dumpEsc(OS, Name);
+    OS << "\x1f" << Offset << "\n";
+  }
+
+  dumpFunctionsForRustc(M, OS);
+  OS << "end\n";
+}
+
+/// Spawn the rustc fork over a single `.rvdump` file or a directory of
+/// shard `.rvdump` files (`-Zrevenant-decompile=<path>`). Caller removes
+/// `InputPath` afterwards.
+Expected<EmitResult> emitRustcSourceFromPath(StringRef InputPath) {
   const char *Env = getenv("REVENANT_RUSTC");
   std::string Rustc =
       Env && *Env ? Env
@@ -1109,21 +2994,19 @@ Expected<EmitResult> emitRustcSource(StringRef LlText) {
   if (!sys::fs::exists(Rustc))
     return createStringError(
         "rustc fork not built (set REVENANT_RUSTC to a stage-1 rustc)");
-  SmallString<64> LlPath;
-  if (auto EC = sys::fs::createTemporaryFile("revenant", "ll", LlPath))
-    return createStringError(EC, "create temp .ll");
-  if (Error E = writeText(LlPath, LlText))
-    return E;
   SmallString<64> OutPath, ErrPath;
   if (auto EC = sys::fs::createTemporaryFile("revenant", "rs", OutPath))
     return createStringError(EC, "create temp .rs");
-  if (auto EC = sys::fs::createTemporaryFile("revenant", "err", ErrPath))
+  if (auto EC = sys::fs::createTemporaryFile("revenant", "err", ErrPath)) {
+    sys::fs::remove(OutPath);
     return createStringError(EC, "create temp .err");
-  // The fork prints the generated crate on stdout and never reads its input
-  // file, but rustc insists on one: `-` names stdin, which is the null device.
-  std::string Flag = ("-Zrevenant-decompile=" + LlPath).str();
-  SmallVector<StringRef, 4> Argv = {Rustc, Flag, "-"};
-  std::optional<StringRef> Redirects[] = {StringRef(""), StringRef(OutPath),
+  }
+  // The fork writes the generated crate to `-o` (buffered; stdout is line
+  // buffered) and never reads its input file, but rustc insists on one: `-`
+  // names stdin, which is the null device.
+  std::string Flag = ("-Zrevenant-decompile=" + InputPath).str();
+  SmallVector<StringRef, 6> Argv = {Rustc, Flag, "-o", OutPath, "-"};
+  std::optional<StringRef> Redirects[] = {StringRef(""), StringRef(""),
                                           StringRef(ErrPath)};
   // A large crate (OpenDevin's 280 MB module) takes the fork tens of
   // minutes; 20 minutes stays under the semantic harness's own cap, which
@@ -1135,7 +3018,6 @@ Expected<EmitResult> emitRustcSource(StringRef LlText) {
     Src = (*Buf)->getBuffer().str();
   if (auto Buf = MemoryBuffer::getFile(ErrPath); Buf && *Buf)
     Stderr = (*Buf)->getBuffer().str();
-  sys::fs::remove(LlPath);
   sys::fs::remove(OutPath);
   sys::fs::remove(ErrPath);
   if (Rc != 0 || Src.empty())
@@ -1143,6 +3025,47 @@ Expected<EmitResult> emitRustcSource(StringRef LlText) {
                              "): " + Stderr);
   EmitResult Er;
   Er.Text = std::move(Src);
+  return Er;
+}
+
+/// ir-final Module -> Rust through the rustc fork driver flag
+/// (`-Z revenant-decompile=<file.rvdump>`). Writing `.rvdump` directly from
+/// the in-memory LLVM module skips bitcode serialization and LLVM re-parsing
+/// inside `rustc`, and releasing `M` and `CtxOwner` before spawning `rustc`
+/// avoids holding both copies in memory simultaneously.
+Expected<EmitResult> emitRustcSource(std::unique_ptr<llvm::Module> &M,
+                                     std::unique_ptr<llvm::LLVMContext> &CtxOwner) {
+  SmallString<64> DumpPath;
+  int DumpFd = -1;
+  if (auto EC = sys::fs::createTemporaryFile("revenant", "rvdump", DumpFd,
+                                             DumpPath))
+    return createStringError(EC, "create temp .rvdump");
+  auto DumpStart = StageClock::now();
+  {
+    raw_fd_ostream OS(DumpFd, /*shouldClose=*/true);
+    OS.SetBufferSize(1u << 20);
+    dumpModuleForRustc(*M, OS);
+    OS.flush();
+    if (OS.has_error()) {
+      std::error_code EC = OS.error();
+      OS.clear_error();
+      sys::fs::remove(DumpPath);
+      return createStringError(EC, "write temp .rvdump");
+    }
+  }
+  reportArtifactTiming("rustc-dump",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           StageClock::now() - DumpStart)
+                           .count());
+  // Free the module and its context before spawning rustc.
+  ShardReaper::get().submit(std::move(M), std::move(CtxOwner));
+  auto RustcStart = StageClock::now();
+  Expected<EmitResult> Er = emitRustcSourceFromPath(DumpPath);
+  reportArtifactTiming("rustc-run",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           StageClock::now() - RustcStart)
+                           .count());
+  sys::fs::remove(DumpPath);
   return Er;
 }
 
@@ -1352,11 +3275,13 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     // after `lea rax, [vtable]`) names functions the data image will point
     // at, so their bodies come along (an empty virtual method no
     // instruction calls directly).
-    std::set<Va> PointerSlots;
-    if (pe().Img)
-      PointerSlots.insert(pe().Img->PointerSlots.begin(),
-                          pe().Img->PointerSlots.end());
-    std::set<Va> TablesSeen;
+    DenseSet<uint64_t> PointerSlots;
+    if (pe().Img) {
+      PointerSlots.reserve(pe().Img->PointerSlots.size());
+      for (Va Slot : pe().Img->PointerSlots)
+        PointerSlots.insert(Slot.Value);
+    }
+    DenseSet<uint64_t> TablesSeen;
     // A function named by a relocated slot in writable data is program
     // state the recompiled code may call through: a Rust `Lazy` keeps its
     // initializer in a `Cell<Option<fn()>>` inside the static, at an offset
@@ -1364,77 +3289,163 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     // and the call lands mid-instruction in the recompiled image. Startup
     // and library code stays with the runtime (the CRT's `.CRT$XI` tables
     // are read-only anyway).
-    for (Va Slot : PointerSlots) {
-      const Section *S = pe().Img->sectionOf(Slot);
-      if (!S || !S->Flags.Write || S->Flags.Execute)
-        continue;
-      auto V = pe().Img->readU64(Slot);
-      if (!V || EarlyClassification->Startup.count(Va(*V)) ||
-          EarlyClassification->LibraryStarts.count(Va(*V)) ||
-          !Prog.Functions.count(Va(*V)) || linksByName(Va(*V)) ||
-          !Seen.insert(Va(*V)).second)
-        continue;
-      Todo.push_back(Va(*V));
-      Work.push_back(Va(*V));
-    }
-    while (!Work.empty()) {
-      Va At = Work.back();
-      Work.pop_back();
-      auto FOrErr = materialize(At);
-      if (!FOrErr) {
-        consumeError(FOrErr.takeError());
-        continue;
+    if (pe().Img) {
+      for (Va Slot : pe().Img->PointerSlots) {
+        const Section *S = pe().Img->sectionOf(Slot);
+        if (!S || !S->Flags.Write || S->Flags.Execute)
+          continue;
+        auto V = pe().Img->readU64(Slot);
+        if (!V || EarlyClassification->Startup.count(Va(*V)) ||
+            EarlyClassification->LibraryStarts.count(Va(*V)) ||
+            !Prog.Functions.count(Va(*V)) || linksByName(Va(*V)) ||
+            !Seen.insert(Va(*V)).second)
+          continue;
+        Todo.push_back(Va(*V));
+        Work.push_back(Va(*V));
       }
-      auto visit = [&](Va T) {
-        if (!Prog.Functions.count(T) || linksByName(T) || !Seen.insert(T).second)
-          return;
-        Todo.push_back(T);
-        Work.push_back(T);
-      };
-      auto visitTable = [&](Va T) {
-        if (!PointerSlots.count(T) || !TablesSeen.insert(T).second)
-          return;
-        // The table ends at the first slot that names no function (the next
-        // vtable's RTTI locator, a data pointer).
-        for (Va Slot = T; PointerSlots.count(Slot); Slot = Slot.wrappingAdd(8)) {
-          auto V = pe().Img->readU64(Slot);
-          if (!V || !Prog.Functions.count(Va(*V)))
-            break;
-          visit(Va(*V));
-        }
-      };
-      for (const revenant::Instr &I : FOrErr->Instrs) {
-        if (I.HasTarget)
-          visit(I.Target);
+    }
+    auto visit = [&](Va T) {
+      if (!Prog.Functions.count(T) || linksByName(T) || !Seen.insert(T).second)
+        return;
+      Todo.push_back(T);
+      Work.push_back(T);
+    };
+    auto visitTable = [&](Va T) {
+      if (!PointerSlots.count(T.Value) || !TablesSeen.insert(T.Value).second)
+        return;
+      // The table ends at the first slot that names no function (the next
+      // vtable's RTTI locator, a data pointer).
+      for (Va Slot = T; PointerSlots.count(Slot.Value);
+           Slot = Slot.wrappingAdd(8)) {
+        auto V = pe().Img->readU64(Slot);
+        if (!V || !Prog.Functions.count(Va(*V)))
+          break;
+        visit(Va(*V));
+      }
+    };
+    // Each function's references, in the order the walk visits them. The
+    // decode is the walk's whole cost and depends on the function alone:
+    // decode every function in parallel, then walk serially over the lists.
+    // A reference that `visit`/`visitTable` would drop whatever the walk's
+    // state (no such function, linked by name, no pointer slot) is left out.
+    enum class Ref : uint8_t { Visit, Table, Thrown };
+    using RefList = std::vector<std::pair<Ref, uint64_t>>;
+    auto keeps = [&](uint64_t T) {
+      return Prog.Functions.count(Va(T)) && !linksByName(Va(T));
+    };
+    auto refsOf = [&](const revenant::Function &Fn, RefList &Out) {
+      for (const revenant::Instr &I : Fn.Instrs) {
+        if (I.HasTarget && keeps(I.Target.Value))
+          Out.push_back({Ref::Visit, I.Target.Value});
         if (I.HasMemTarget) {
-          visit(I.MemTarget);
-          visitTable(I.MemTarget);
+          if (keeps(I.MemTarget.Value))
+            Out.push_back({Ref::Visit, I.MemTarget.Value});
+          if (PointerSlots.count(I.MemTarget.Value))
+            Out.push_back({Ref::Table, I.MemTarget.Value});
           // A thrown object's ThrowInfo names its destructor and copy
           // constructors by RVA only.
           if (!Prog.Functions.count(I.MemTarget) && pe().Img)
-            for (const RvaField &F : decodeThrowInfo(*pe().Img,
-                                                      I.MemTarget.Value))
-              if (F.Code) {
-                // The patch names the function, so the module needs it even
-                // when it links by symbol (no body scan then).
-                Va T(F.Target);
-                if (Prog.Functions.count(T) && linksByName(T) &&
-                    Seen.insert(T).second)
-                  Todo.push_back(T);
-                visit(T);
-              }
+            for (const RvaField &F :
+                 decodeThrowInfo(*pe().Img, I.MemTarget.Value))
+              if (F.Code)
+                Out.push_back({Ref::Thrown, F.Target});
         }
         for (unsigned K = 0; K < I.Inst.getNumOperands(); ++K)
-          if (I.Inst.getOperand(K).isImm() && I.Inst.getOperand(K).getImm() > 0)
-            visit(Va(static_cast<uint64_t>(I.Inst.getOperand(K).getImm())));
+          if (I.Inst.getOperand(K).isImm() && I.Inst.getOperand(K).getImm() > 0 &&
+              keeps(static_cast<uint64_t>(I.Inst.getOperand(K).getImm())))
+            Out.push_back(
+                {Ref::Visit, static_cast<uint64_t>(I.Inst.getOperand(K).getImm())});
       }
       // A block that runs into another function's range tail-calls it with
       // no branch instruction (ring's perlasm prologue saves rdi/rsi, then
       // `.pdata` opens the body at `$L$SEH_begin`).
-      for (const BasicBlock &B : FOrErr->Blocks)
+      for (const BasicBlock &B : Fn.Blocks)
         for (const Edge &E : B.Edges)
-          if (E.Kind == EdgeKind::TailCall)
-            visit(E.To);
+          if (E.Kind == EdgeKind::TailCall && keeps(E.To.Value))
+            Out.push_back({Ref::Visit, E.To.Value});
+    };
+    std::vector<const FuncRecord *> Records;
+    Records.reserve(Prog.Functions.size());
+    for (const auto &KV : Prog.Functions)
+      Records.push_back(&KV.second);
+    std::vector<RefList> Refs(Records.size());
+    std::vector<uint8_t> Decoded(Records.size(), 0);
+    if (pe().Img && Records.size() >= 256) {
+      const unsigned Threads = std::min<unsigned>(
+          std::max(1u, std::thread::hardware_concurrency()), 20u);
+      std::atomic<size_t> Next{0};
+      std::vector<std::thread> Workers;
+      for (unsigned W = 0; W < Threads; ++W)
+        Workers.emplace_back([&] {
+          auto ThreadDis = Disasm::create(*pe().Img);
+          if (!ThreadDis) {
+            consumeError(ThreadDis.takeError());
+            return;
+          }
+          for (;;) {
+            size_t Lo = Next.fetch_add(64, std::memory_order_relaxed);
+            if (Lo >= Records.size())
+              return;
+            for (size_t K = Lo, E = std::min(Records.size(), Lo + 64); K < E;
+                 ++K) {
+              refsOf(revenant::materialize(Prog, *Records[K], *ThreadDis),
+                     Refs[K]);
+              Decoded[K] = 1;
+            }
+          }
+        });
+      for (std::thread &W : Workers)
+        W.join();
+    }
+    auto refsAt = [&](Va At) -> const RefList * {
+      auto It = Prog.Functions.find(At);
+      if (It == Prog.Functions.end())
+        return nullptr;
+      size_t K = std::distance(
+          Records.begin(),
+          llvm::partition_point(Records, [&](const FuncRecord *R) {
+            return R->Start < At;
+          }));
+      if (K == Records.size() || Records[K] != &It->second)
+        return nullptr;
+      if (!Decoded[K]) {
+        auto FOrErr = materialize(At);
+        if (!FOrErr) {
+          consumeError(FOrErr.takeError());
+          return nullptr;
+        }
+        refsOf(*FOrErr, Refs[K]);
+        Decoded[K] = 1;
+      }
+      return &Refs[K];
+    };
+    while (!Work.empty()) {
+      Va At = Work.back();
+      Work.pop_back();
+      const RefList *AtRefs = refsAt(At);
+      if (!AtRefs)
+        continue;
+      for (auto [Kind, Target] : *AtRefs) {
+        Va T(Target);
+        switch (Kind) {
+        case Ref::Visit:
+          visit(T);
+          break;
+        case Ref::Table:
+          visitTable(T);
+          break;
+        case Ref::Thrown:
+          // The patch names the function, so the module needs it even
+          // when it links by symbol (no body scan then).
+          if (Prog.Functions.count(T) && linksByName(T) &&
+              Seen.insert(T).second)
+            Todo.push_back(T);
+          visit(T);
+          break;
+        }
+      }
+      // EH funclets (catch handlers, unwind cleanups) are reached through
+      // the function's EH table, not through an instruction.
       for (auto [It, End] = EHOf.equal_range(At); It != End; ++It) {
         for (const EHHandler &H : It->second->Handlers)
           visit(H.Address);
@@ -1469,36 +3480,146 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
   // rustc binaries: every direct call target, so the pair forwarding below
   // keeps to functions only a pointer reaches.
   DenseSet<uint64_t> DirectCallees;
-  for (Va T : Todo) {
-    auto FOrErr = materialize(T);
-    if (!FOrErr) {
-      std::string Note =
-          formatv("0x{0:x}: {1}", T.Value, toString(FOrErr.takeError())).str();
-      record(R.Stages, "asm", "failed", Note);
-      errs() << "[failed] asm: " << Note << "\n";
-      continue;
+  const unsigned AsmThreads =
+      (!WantAsmText && Todo.size() >= 256)
+          ? std::min<unsigned>(
+                std::max(1u, std::thread::hardware_concurrency()), 20u)
+          : 1u;
+  const bool FuseAsmWithSigs =
+      AsmThreads > 1 && Pe && Pe->Img && !Sigs && Opts.Emit != EmitKind::Asm;
+  if (FuseAsmWithSigs) {
+    // Reuse FnCache's single parallel decode pass inside analyzeSignatures
+    // instead of decoding all instructions twice (once for asm scanners and
+    // again for signature recovery + call clobbers).
+    Ready.reserve(Todo.size());
+    for (Va T : Todo) {
+      auto It = Prog.Functions.find(T);
+      if (It == Prog.Functions.end()) {
+        std::string Note = formatv("0x{0:x}: unknown function", T.Value).str();
+        record(R.Stages, "asm", "failed", Note);
+        errs() << "[failed] asm: " << Note << "\n";
+        continue;
+      }
+      Ready.push_back(T);
+      InstrCount += It->second.InstrRvas.size();
     }
-    if (WantAsmText) {
-      auto DisasmStart = StageClock::now();
-      AsmText += formatAsm(*FOrErr);
-      AsmDisasmMicros += std::chrono::duration_cast<std::chrono::microseconds>(
-                             StageClock::now() - DisasmStart)
-                             .count();
+  } else if (AsmThreads > 1 && Pe && Pe->Img) {
+    struct AsmPart {
+      std::vector<Va> Ready;
+      std::vector<std::string> FailedNotes;
+      size_t InstrCount = 0;
+      std::vector<std::pair<uint64_t, StackSlots>> SlotEvidence;
+      DenseSet<uint64_t> PairReturns;
+      DenseSet<uint64_t> IndirectPairSites;
+      SmallVector<std::pair<uint64_t, uint64_t>, 64> RdxFlows;
+      SmallVector<std::pair<uint64_t, uint64_t>, 64> IndirectRdxFlows;
+      DenseSet<uint64_t> DirectCallees;
+      std::string DisasmErr;
+    };
+    std::vector<AsmPart> Parts(AsmThreads);
+    std::vector<std::thread> Workers;
+    Workers.reserve(AsmThreads);
+    const size_t Chunk = (Todo.size() + AsmThreads - 1) / AsmThreads;
+    for (unsigned W = 0; W < AsmThreads; ++W) {
+      size_t Lo = W * Chunk;
+      size_t Hi = std::min(Todo.size(), Lo + Chunk);
+      if (Lo >= Hi)
+        break;
+      Workers.emplace_back([&, W, Lo, Hi] {
+        AsmPart &Part = Parts[W];
+        auto ThreadDis = Disasm::create(*Pe->Img);
+        if (!ThreadDis) {
+          Part.DisasmErr = toString(ThreadDis.takeError());
+          return;
+        }
+        StackSlotScanner LocalSlotScanner;
+        PairReturnScanner LocalPairScanner;
+        LocalPairScanner.setImports(Prog.Externs.get());
+        Part.Ready.reserve(Hi - Lo);
+        if (RustcBinary)
+          Part.SlotEvidence.reserve(Hi - Lo);
+        for (size_t I = Lo; I < Hi; ++I) {
+          Va T = Todo[I];
+          auto It = Prog.Functions.find(T);
+          if (It == Prog.Functions.end()) {
+            Part.FailedNotes.push_back(
+                formatv("0x{0:x}: unknown function", T.Value).str());
+            continue;
+          }
+          revenant::Function Fn =
+              revenant::materialize(Prog, It->second, *ThreadDis);
+          if (RustcBinary) {
+            Part.SlotEvidence.emplace_back(
+                T.Value, LocalSlotScanner.scan(Fn.Instrs));
+            LocalPairScanner.scan(Fn, Part.PairReturns,
+                                  /*ReturnsPair=*/false, &Part.RdxFlows,
+                                  &Part.IndirectPairSites,
+                                  &Part.IndirectRdxFlows);
+            for (const revenant::Instr &Ins : Fn.Instrs)
+              if (Ins.Flow == FlowKind::Call && Ins.HasTarget)
+                Part.DirectCallees.insert(Ins.Target.Value);
+          }
+          Part.Ready.push_back(T);
+          Part.InstrCount += Fn.Instrs.size();
+        }
+      });
     }
-    if (RustcBinary) {
-      SlotEvidence[T.Value] = SlotScanner.scan(FOrErr->Instrs);
-      PairScanner.scan(*FOrErr, PairReturns, /*ReturnsPair=*/false, &RdxFlows,
-                       &IndirectPairSites, &IndirectRdxFlows);
-      for (const revenant::Instr &I : FOrErr->Instrs)
-        if (I.Flow == FlowKind::Call && I.HasTarget)
-          DirectCallees.insert(I.Target.Value);
+    for (std::thread &W : Workers)
+      W.join();
+    for (const AsmPart &Part : Parts)
+      if (!Part.DisasmErr.empty())
+        return createStringError(Part.DisasmErr);
+    Ready.reserve(Todo.size());
+    for (AsmPart &Part : Parts) {
+      for (const std::string &Note : Part.FailedNotes) {
+        record(R.Stages, "asm", "failed", Note);
+        errs() << "[failed] asm: " << Note << "\n";
+      }
+      Ready.insert(Ready.end(), Part.Ready.begin(), Part.Ready.end());
+      InstrCount += Part.InstrCount;
+      for (auto &[VA, Ev] : Part.SlotEvidence)
+        SlotEvidence[VA] = Ev;
+      PairReturns.insert(Part.PairReturns.begin(), Part.PairReturns.end());
+      IndirectPairSites.insert(Part.IndirectPairSites.begin(),
+                               Part.IndirectPairSites.end());
+      RdxFlows.append(Part.RdxFlows.begin(), Part.RdxFlows.end());
+      IndirectRdxFlows.append(Part.IndirectRdxFlows.begin(),
+                              Part.IndirectRdxFlows.end());
+      DirectCallees.insert(Part.DirectCallees.begin(),
+                           Part.DirectCallees.end());
     }
-    Ready.push_back(T);
-    InstrCount += FOrErr->Instrs.size();
-    if (Opts.Emit == EmitKind::Asm)
-      for (const revenant::Instr &I : FOrErr->Instrs)
-        R.LineVas.push_back(
-            {static_cast<uint32_t>(R.LineVas.size() + 1), {I.Addr}});
+  } else {
+    for (Va T : Todo) {
+      auto FOrErr = materialize(T);
+      if (!FOrErr) {
+        std::string Note =
+            formatv("0x{0:x}: {1}", T.Value, toString(FOrErr.takeError())).str();
+        record(R.Stages, "asm", "failed", Note);
+        errs() << "[failed] asm: " << Note << "\n";
+        continue;
+      }
+      if (WantAsmText) {
+        auto DisasmStart = StageClock::now();
+        AsmText += formatAsm(*FOrErr);
+        AsmDisasmMicros += std::chrono::duration_cast<std::chrono::microseconds>(
+                               StageClock::now() - DisasmStart)
+                               .count();
+      }
+      if (RustcBinary) {
+        SlotEvidence[T.Value] = SlotScanner.scan(FOrErr->Instrs);
+        PairScanner.scan(*FOrErr, PairReturns, /*ReturnsPair=*/false, &RdxFlows,
+                         &IndirectPairSites, &IndirectRdxFlows);
+        for (const revenant::Instr &I : FOrErr->Instrs)
+          if (I.Flow == FlowKind::Call && I.HasTarget)
+            DirectCallees.insert(I.Target.Value);
+      }
+      Ready.push_back(T);
+      InstrCount += FOrErr->Instrs.size();
+      if (Opts.Emit == EmitKind::Asm)
+        for (const revenant::Instr &I : FOrErr->Instrs)
+          R.LineVas.push_back(
+              {static_cast<uint32_t>(R.LineVas.size() + 1), {I.Addr}});
+    }
   }
   Todo = std::move(Ready);
   // Which lifted functions the pair fixpoint below may scan.
@@ -1527,8 +3648,84 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     // ---- signatures ------------------------------------------------------
     // Interprocedural over the whole program, so it runs once per session.
     if (!Sigs) {
+      const std::vector<LibraryMatch> *CachedMatches =
+          (!Opts.LibraryDBPath.empty() &&
+           CachedLibDBPath == Opts.LibraryDBPath)
+              ? &CachedLibMatches
+              : nullptr;
+      DenseMap<uint64_t, uint32_t> PrecomputedClobbers;
+      MaterializedFnCallback OnMaterialized;
+      if (FuseAsmWithSigs) {
+        OnMaterialized = [&](const std::vector<revenant::Function> &,
+                             const DenseMap<uint64_t, const revenant::Function *>
+                                 &ByVa) {
+          if (RustcBinary) {
+            struct ScanPart {
+              std::vector<std::pair<uint64_t, StackSlots>> SlotEvidence;
+              DenseSet<uint64_t> PairReturns;
+              DenseSet<uint64_t> IndirectPairSites;
+              SmallVector<std::pair<uint64_t, uint64_t>, 64> RdxFlows;
+              SmallVector<std::pair<uint64_t, uint64_t>, 64> IndirectRdxFlows;
+              DenseSet<uint64_t> DirectCallees;
+            };
+            std::vector<ScanPart> Parts(AsmThreads);
+            std::atomic<size_t> Next{0};
+            auto Worker = [&](unsigned W) {
+              ScanPart &Part = Parts[W];
+              StackSlotScanner LocalSlotScanner;
+              PairReturnScanner LocalPairScanner;
+              LocalPairScanner.setImports(Prog.Externs.get());
+              for (;;) {
+                size_t Lo = Next.fetch_add(128, std::memory_order_relaxed);
+                if (Lo >= Todo.size())
+                  break;
+                size_t Hi = std::min(Todo.size(), Lo + 128);
+                for (size_t I = Lo; I < Hi; ++I) {
+                  Va T = Todo[I];
+                  const revenant::Function *Fn = ByVa.lookup(T.Value);
+                  if (!Fn)
+                    continue;
+                  Part.SlotEvidence.emplace_back(
+                      T.Value, LocalSlotScanner.scan(Fn->Instrs));
+                  LocalPairScanner.scan(*Fn, Part.PairReturns,
+                                        /*ReturnsPair=*/false, &Part.RdxFlows,
+                                        &Part.IndirectPairSites,
+                                        &Part.IndirectRdxFlows);
+                  for (const revenant::Instr &Ins : Fn->Instrs)
+                    if (Ins.Flow == FlowKind::Call && Ins.HasTarget)
+                      Part.DirectCallees.insert(Ins.Target.Value);
+                }
+              }
+            };
+            std::vector<std::thread> Workers;
+            Workers.reserve(AsmThreads - 1);
+            for (unsigned W = 1; W < AsmThreads; ++W)
+              Workers.emplace_back(Worker, W);
+            Worker(0);
+            for (std::thread &W : Workers)
+              W.join();
+            for (ScanPart &Part : Parts) {
+              for (auto &[VA, Ev] : Part.SlotEvidence)
+                SlotEvidence[VA] = Ev;
+              PairReturns.insert(Part.PairReturns.begin(),
+                                 Part.PairReturns.end());
+              IndirectPairSites.insert(Part.IndirectPairSites.begin(),
+                                       Part.IndirectPairSites.end());
+              RdxFlows.append(Part.RdxFlows.begin(), Part.RdxFlows.end());
+              IndirectRdxFlows.append(Part.IndirectRdxFlows.begin(),
+                                      Part.IndirectRdxFlows.end());
+              DirectCallees.insert(Part.DirectCallees.begin(),
+                                   Part.DirectCallees.end());
+            }
+          }
+          lift::Signatures ClobberHolder;
+          lift::computeCallClobbers(Prog, *Dis, ClobberHolder, &ByVa);
+          PrecomputedClobbers = std::move(ClobberHolder.CallClobbers);
+        };
+      }
       auto Recovered =
-          recoverSignatures(Prog, *Dis, Opts.LibraryDBPath);
+          recoverSignatures(Prog, *Dis, Opts.LibraryDBPath, CachedMatches,
+                            OnMaterialized, &PrecomputedClobbers);
       if (!Recovered)
         return Recovered.takeError();
       Sigs = std::move(*Recovered);
@@ -1572,28 +3769,90 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         for (Va Slot : pe().Img->PointerSlots)
           if (auto Target = pe().Img->readU64(Slot))
             AddressTaken.insert(*Target);
-        for (Va T : Todo) {
-          if (!AddressTaken.count(T.Value) || PairReturns.count(T.Value))
-            continue;
-          auto FOrErr = materialize(T);
-          if (!FOrErr) {
-            consumeError(FOrErr.takeError());
-            continue;
+        std::vector<Va> Candidates;
+        Candidates.reserve(AddressTaken.size());
+        for (Va T : Todo)
+          if (AddressTaken.count(T.Value) && !PairReturns.count(T.Value))
+            Candidates.push_back(T);
+        struct AddrTakenRes {
+          bool SetsRdx = false;
+          SmallVector<uint64_t, 2> Callees;
+        };
+        std::vector<AddrTakenRes> Results(Candidates.size());
+        const unsigned PairThreads =
+            Candidates.size() >= 256
+                ? std::min<unsigned>(
+                      std::max(1u, std::thread::hardware_concurrency()), 16u)
+                : 1u;
+        if (PairThreads > 1) {
+          std::vector<std::thread> Workers;
+          Workers.reserve(PairThreads);
+          const size_t Chunk =
+              (Candidates.size() + PairThreads - 1) / PairThreads;
+          for (unsigned W = 0; W < PairThreads; ++W) {
+            size_t Lo = W * Chunk;
+            size_t Hi = std::min(Candidates.size(), Lo + Chunk);
+            if (Lo >= Hi)
+              break;
+            Workers.emplace_back([&, Lo, Hi] {
+              auto LocalDis = Disasm::create(*pe().Img);
+              if (!LocalDis) {
+                consumeError(LocalDis.takeError());
+                return;
+              }
+              PairReturnScanner LocalScanner;
+              LocalScanner.setImports(Prog.Externs.get());
+              for (size_t I = Lo; I < Hi; ++I) {
+                Va T = Candidates[I];
+                auto It = Prog.Functions.find(T);
+                if (It == Prog.Functions.end())
+                  continue;
+                revenant::Function Fn =
+                    revenant::materialize(Prog, It->second, *LocalDis);
+                if (LocalScanner.setsRdxAtReturns(Fn)) {
+                  Results[I].SetsRdx = true;
+                  continue;
+                }
+                // A direct caller already says whether rdx is read; a C
+                // export (`sqlite3_bind_text64` ends in `call bindText;
+                // ret`) returns int.
+                if (DirectCallees.count(T.Value) ||
+                    !LocalScanner.forwardsAtReturns(Fn, Results[I].Callees))
+                  Results[I].Callees.clear();
+              }
+            });
           }
-          if (PairScanner.setsRdxAtReturns(*FOrErr)) {
+          for (std::thread &W : Workers)
+            W.join();
+        } else {
+          for (size_t I = 0; I < Candidates.size(); ++I) {
+            Va T = Candidates[I];
+            auto FOrErr = materialize(T);
+            if (!FOrErr) {
+              consumeError(FOrErr.takeError());
+              continue;
+            }
+            if (PairScanner.setsRdxAtReturns(*FOrErr)) {
+              Results[I].SetsRdx = true;
+              continue;
+            }
+            if (DirectCallees.count(T.Value) ||
+                !PairScanner.forwardsAtReturns(*FOrErr, Results[I].Callees))
+              Results[I].Callees.clear();
+          }
+        }
+        for (size_t I = 0; I < Candidates.size(); ++I) {
+          Va T = Candidates[I];
+          if (Results[I].SetsRdx) {
             PairReturns.insert(T.Value);
             RdxSetters.insert(T.Value);
             continue;
           }
-          // A direct caller already says whether rdx is read; a C export
-          // (`sqlite3_bind_text64` ends in `call bindText; ret`) returns int.
-          SmallVector<uint64_t, 2> Callees;
-          if (DirectCallees.count(T.Value) ||
-              !PairScanner.forwardsAtReturns(*FOrErr, Callees))
+          if (Results[I].Callees.empty())
             continue;
-          for (uint64_t Callee : Callees)
+          for (uint64_t Callee : Results[I].Callees)
             ForwardedBy[Callee].push_back(T.Value);
-          Forwards[T.Value] = std::move(Callees);
+          Forwards[T.Value] = std::move(Results[I].Callees);
         }
       }
       SmallVector<uint64_t, 32> Work(PairReturns.begin(), PairReturns.end());
@@ -1655,10 +3914,11 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
       for (uint64_t VA : IndirectPairSites)
         Paired->IndirectPairCalls.insert(Va(VA));
     }
-    if (Paired)
+    if (Paired) {
+      if (Paired->CallClobbers.empty())
+        lift::computeCallClobbers(Prog, *Dis, *Paired);
       Sigs = std::move(Paired);
-    // Once per session: which volatile registers each call may change.
-    if (Sigs->CallClobbers.empty()) {
+    } else if (Sigs->CallClobbers.empty()) {
       auto Clobbers = std::make_shared<lift::Signatures>(*Sigs);
       lift::computeCallClobbers(Prog, *Dis, *Clobbers);
       Sigs = std::move(Clobbers);
@@ -1717,7 +3977,8 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
                .str());
 
     // ---- lift -> ir-raw ----------------------------------------------------
-    LLVMContext Ctx;
+    auto CtxOwner = std::make_unique<LLVMContext>();
+    LLVMContext &Ctx = *CtxOwner;
     auto M = moduleFor(Ctx, Out, Compiler.Producer);
     // Decode the image's EH metadata once, then associate each lifted function
     // with its table entry. The EH vector owns these entries through the loop.
@@ -1791,20 +4052,17 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     // the recovered one only while that funclet itself is lifted, so calls
     // between funclets bind to their recovered signatures.
     auto liftFunclet = [&](Module &Mod, const Disasm &D,
-                           lift::Signatures &SigMap,
-                           uint64_t Address) -> Expected<llvm::Function *> {
+                           const lift::Signatures *SigMap, uint64_t Address,
+                           bool Verify = true,
+                           bool EmitInsnVA = true,
+                           bool EmitCallVA = true,
+                           bool DirectSSA = false) -> Expected<llvm::Function *> {
       Va At(Address);
-      std::optional<lift::Signature> Recovered;
-      if (auto It = SigMap.Funcs.find(At); It != SigMap.Funcs.end())
-        Recovered = std::move(It->second);
-      SigMap.Funcs[At] = FuncletSig;
-      auto L = lift::liftFunction(Mod, Prog, Prog.Functions.at(At), D, &SigMap,
+      auto L = lift::liftFunction(Mod, Prog, Prog.Functions.at(At), D, SigMap,
                                   /*TM=*/nullptr,
-                                  /*RunPasses=*/false, /*EH=*/nullptr);
-      if (Recovered)
-        SigMap.Funcs[At] = std::move(*Recovered);
-      else
-        SigMap.Funcs.erase(At);
+                                  /*RunPasses=*/false, /*EH=*/nullptr, Verify,
+                                  EmitInsnVA, EmitCallVA, DirectSSA,
+                                  &FuncletSig);
       if (!L) {
         std::string Message = toString(L.takeError());
         return createStringError(
@@ -1841,17 +4099,28 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         return std::nullopt;
       return *BaseVA + Offset.getSExtValue();
     };
+    // O(1) index of primary (non-chained) .pdata entries by Begin VA.
+    DenseMap<uint64_t, const RuntimeFunction *> PdataByBegin;
+    {
+      const PeFile &PE = pe();
+      PdataByBegin.reserve(PE.Pdata.size());
+      for (const RuntimeFunction &RF : PE.Pdata)
+        if (!RF.ChainedTo && RF.Begin.Value != ~0ULL && RF.Begin.Value != ~1ULL)
+          PdataByBegin.try_emplace(RF.Begin.Value, &RF);
+    }
     // Bytes between a function's entry stack pointer and its establisher
     // frame, from the x64 UNWIND_INFO of its .pdata entry: with a frame
     // register, the allocations done before the frame register is set;
     // otherwise every prologue allocation. 0 when the entry is unknown.
-    auto establisherBelowEntry = [this](Va Function) -> uint64_t {
+    auto establisherBelowEntry = [this, &PdataByBegin](Va Function) -> uint64_t {
       const PeFile &PE = pe();
       if (!PE.Img)
         return 0;
-      for (const RuntimeFunction &RF : PE.Pdata) {
-        if (RF.Begin != Function || RF.ChainedTo)
-          continue;
+      const RuntimeFunction *RFPtr = PdataByBegin.lookup(Function.Value);
+      if (!RFPtr)
+        return 0;
+      const RuntimeFunction &RF = *RFPtr;
+      {
         auto Head = PE.Img->read(RF.Unwind, 4);
         if (!Head)
           return 0;
@@ -1928,8 +4197,21 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
           Rax = AI;
           break;
         }
-      if (!Rax)
-        return std::nullopt;
+      if (!Rax) {
+        // DirectSSA funclets return the continuation VA directly without an
+        // entry-block `rax` alloca.
+        std::optional<uint64_t> Result;
+        for (const llvm::BasicBlock &BB : F) {
+          auto *Ret = dyn_cast_or_null<llvm::ReturnInst>(BB.getTerminator());
+          if (!Ret || !Ret->getReturnValue())
+            continue;
+          auto VA = codeAddress(Ret->getReturnValue());
+          if (!VA || (Result && *Result != *VA))
+            return std::nullopt;
+          Result = VA;
+        }
+        return Result;
+      }
       // The value rax holds at the return: the last store to it in each
       // returning block. Earlier stores are scratch (fmt's catch loads a
       // string's address into rax before the call that formats it).
@@ -1956,11 +4238,15 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
                               DenseMap<uint64_t, llvm::Function *> &Funclets,
                               bool EraseUnused,
                               function_ref<void(llvm::Function &)> AfterParent =
-                                  nullptr) -> Error {
+                                  nullptr,
+                              llvm::Function *OnlyParent = nullptr) -> Error {
       if (!Funclets.empty()) {
         SmallVector<llvm::Function *, 32> Parents;
-        for (llvm::Function &F : Mod)
-          Parents.push_back(&F);
+        if (OnlyParent)
+          Parents.push_back(OnlyParent);
+        else
+          for (llvm::Function &F : Mod)
+            Parents.push_back(&F);
         for (llvm::Function *ParentPtr : Parents) {
           llvm::Function &Parent = *ParentPtr;
           if (Parent.isDeclaration())
@@ -2255,6 +4541,19 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
       bool Wanted = (!PC || StringRef(PC) != "0") && Threads > 1 &&
                     Todo.size() >= 256 && WantsClean && !structDIEnabled();
       if (Wanted) {
+        // Rust source runs sharded unless REVENANT_SHARDED_SOURCE=0.
+        const char *SS = std::getenv("REVENANT_SHARDED_SOURCE");
+        const bool WillShardedSource =
+            !(SS && StringRef(SS) == "0") && Out == Lang::Rust &&
+            Opts.Emit == EmitKind::Source && Opts.ArtifactBase.empty() &&
+            Opts.SymbolMapPath.empty() && !structDIEnabled();
+        // REVENANT_SHARD_FACTOR shards per thread in sharded-source mode: a
+        // worker streams its shards through the source stage one at a time.
+        unsigned ShardFactor = 1;
+        if (const char *V = std::getenv("REVENANT_SHARD_FACTOR"))
+          ShardFactor = std::max(1, std::atoi(V));
+        const unsigned NumShards =
+            WillShardedSource ? Threads * ShardFactor : Threads;
         // The elements are views into this text: it has to outlive them.
         const std::string CleanPipelineText = cleanPipeline(false);
         auto Elements = pipelineElements(CleanPipelineText);
@@ -2272,9 +4571,9 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         // of a plain lift and clean (fmt-cl-o2gl: one parent, 11k inlined
         // instructions, 7 s).
         constexpr size_t InlinedWeight = 5;
-        std::vector<std::vector<size_t>> Shards(Threads);
-        std::vector<size_t> Loads(Threads, 0);
-        std::vector<DenseSet<uint64_t>> ShardFunclets(Threads);
+        std::vector<std::vector<size_t>> Shards(NumShards);
+        std::vector<size_t> Loads(NumShards, 0);
+        std::vector<DenseSet<uint64_t>> ShardFunclets(NumShards);
         auto sizeOf = [&](uint64_t Address) {
           return Prog.Functions.at(Va(Address)).InstrRvas.size();
         };
@@ -2309,7 +4608,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
           };
           size_t Best = 0;
           size_t BestLoad = Loads[0] + liftCost(0);
-          for (size_t S = 1; S < Threads; ++S) {
+          for (size_t S = 1; S < NumShards; ++S) {
             size_t Load = Loads[S] + liftCost(S);
             if (Load < BestLoad) {
               Best = S;
@@ -2330,11 +4629,11 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         DenseMap<uint64_t, unsigned> FuncletHome;
         for (uint64_t Address : FuncletOrder) {
           unsigned Home = 0;
-          while (Home < Threads && !ShardFunclets[Home].contains(Address))
+          while (Home < NumShards && !ShardFunclets[Home].contains(Address))
             ++Home;
-          if (Home == Threads) {
+          if (Home == NumShards) {
             Home = 0;
-            for (unsigned S = 1; S < Threads; ++S)
+            for (unsigned S = 1; S < NumShards; ++S)
               if (Loads[S] < Loads[Home])
                 Home = S;
             ShardFunclets[Home].insert(Address);
@@ -2381,6 +4680,11 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         if (Compiler.Producer == revenant::Compiler::Rustc)
           for (FunctionEH &EH : EHFunctions)
             EH.Model = EHModel::Rust;
+        // Function order keys must not follow RAUW: a holder that takes a
+        // function's uses keeps its own place.
+        struct OrderMapConfig : ValueMapConfig<const llvm::Function *> {
+          enum { FollowRAUW = false };
+        };
         struct ShardState {
           std::unique_ptr<LLVMContext> Ctx;
           std::unique_ptr<Module> Mod;
@@ -2432,17 +4736,142 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
           size_t KindSeen = 0;
           std::string Bitcode;
           std::string Err;
+          // Wave 1 time spent claiming foreign functions, lifting, and
+          // recording what each lift created.
+          int64_t ClaimMicros = 0, LiftMicros = 0, NoteMicros = 0;
+          int64_t FuncletMicros = 0, InlineMicros = 0;
+          // Fused source wave: storage passes, per-function source lowering,
+          // library and entry rewrites, image model, dump, teardown.
+          int64_t SourceParts[6] = {};
+          // Sharded source: each function's place in the serial module's
+          // function list, compared lexicographically. Serial appends a
+          // function when the step that makes it runs, right after the one
+          // it was working on.
+          ValueMap<const llvm::Function *, SmallVector<uint64_t, 8>,
+                   OrderMapConfig>
+              Order;
+          // `Order` by name as of the last whole-module step.
+          StringMap<SmallVector<uint64_t, 8>> OrderByName;
+          // Each global variable's place in the serial module's global list:
+          // (0, serial lift position) or (step that created it, sequence).
+          StringMap<SmallVector<uint64_t, 2>> GlobalKey;
         };
         // Shared with MergeShards, which outlives this block.
-        auto StateOwner = std::make_shared<std::vector<ShardState>>(Threads);
+        auto StateOwner = std::make_shared<std::vector<ShardState>>(NumShards);
         std::vector<ShardState> &State = *StateOwner;
-        auto runWave = [&](auto &&Body) {
+        // Persistent per-shard worker pool: pins each shard S to one OS thread
+        // across all lift/clean/LiftABI/ir-final/source waves so every
+        // LLVMContext allocation and free stays thread-local (zero cross-thread
+        // heap traffic, zero orphaned thread caches). When NumShards > Threads,
+        // shards stripe across Threads workers (`W = I % NumWorkers`) so each
+        // worker processes its shards sequentially in the fused source wave.
+        struct ShardPool {
+          std::vector<std::vector<unsigned>> WorkerShards;
           std::vector<std::thread> Workers;
-          for (unsigned S = 0; S < State.size(); ++S)
-            if (!Shards[S].empty() || !ShardFunclets[S].empty())
-              Workers.emplace_back([&, S] { Body(S); });
-          for (std::thread &W : Workers)
-            W.join();
+          std::mutex Mu;
+          std::condition_variable CvStart, CvDone;
+          const std::function<void(unsigned)> *Task = nullptr;
+          unsigned Epoch = 0;
+          unsigned Pending = 0;
+          bool Stop = false;
+
+          ShardPool(const std::vector<std::vector<size_t>> &Shards,
+                    const std::vector<DenseSet<uint64_t>> &ShardFunclets,
+                    unsigned MaxWorkers) {
+            std::vector<unsigned> ActiveShards;
+            for (unsigned S = 0; S < Shards.size(); ++S)
+              if (!Shards[S].empty() || !ShardFunclets[S].empty())
+                ActiveShards.push_back(S);
+            if (ActiveShards.empty())
+              return;
+            const unsigned NumW = std::min<unsigned>(
+                static_cast<unsigned>(ActiveShards.size()),
+                std::max(1u, MaxWorkers));
+            WorkerShards.resize(NumW);
+            for (size_t I = 0; I < ActiveShards.size(); ++I)
+              WorkerShards[I % NumW].push_back(ActiveShards[I]);
+            Workers.reserve(NumW);
+            for (unsigned W = 0; W < NumW; ++W) {
+              Workers.emplace_back([this, W] {
+                unsigned SeenEpoch = 0;
+                for (;;) {
+                  const std::function<void(unsigned)> *Fn = nullptr;
+                  {
+                    std::unique_lock<std::mutex> Lk(Mu);
+                    CvStart.wait(Lk, [&] { return Stop || Epoch != SeenEpoch; });
+                    if (Stop)
+                      return;
+                    SeenEpoch = Epoch;
+                    Fn = Task;
+                  }
+                  for (unsigned S : WorkerShards[W])
+                    (*Fn)(S);
+                  {
+                    std::lock_guard<std::mutex> Lk(Mu);
+                    if (--Pending == 0)
+                      CvDone.notify_one();
+                  }
+                }
+              });
+            }
+          }
+          void run(const std::function<void(unsigned)> &Body) {
+            if (Workers.empty())
+              return;
+            {
+              std::lock_guard<std::mutex> Lk(Mu);
+              Task = &Body;
+              Pending = static_cast<unsigned>(Workers.size());
+              ++Epoch;
+            }
+            CvStart.notify_all();
+            std::unique_lock<std::mutex> Lk(Mu);
+            CvDone.wait(Lk, [&] { return Pending == 0; });
+          }
+          void shutdown() {
+            if (Workers.empty())
+              return;
+            {
+              std::lock_guard<std::mutex> Lk(Mu);
+              Stop = true;
+            }
+            CvStart.notify_all();
+            for (std::thread &W : Workers)
+              W.join();
+            Workers.clear();
+          }
+          ~ShardPool() { shutdown(); }
+        };
+        ShardPool Pool(Shards, ShardFunclets, Threads);
+        unsigned WaveNo = 0;
+        auto runWave = [&](auto &&Body) {
+          std::function<void(unsigned)> Fn(std::forward<decltype(Body)>(Body));
+          auto WaveStart = StageClock::now();
+          std::vector<int64_t> ShardMicros(State.size(), 0);
+          std::function<void(unsigned)> Timed = [&](unsigned S) {
+            auto Start = StageClock::now();
+            Fn(S);
+            ShardMicros[S] = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 StageClock::now() - Start)
+                                 .count();
+          };
+          Pool.run(artifactTimingEnabled() ? Timed : Fn);
+          unsigned No = WaveNo++;
+          reportArtifactTiming(
+              ("wave-" + Twine(No)).str(),
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  StageClock::now() - WaveStart)
+                  .count());
+          if (artifactTimingEnabled()) {
+            int64_t Max = 0, Sum = 0;
+            for (int64_t M : ShardMicros) {
+              Max = std::max(Max, M);
+              Sum += M;
+            }
+            reportArtifactTiming(("wave-" + Twine(No) + ".shard-max").str(), Max);
+            reportArtifactTiming(("wave-" + Twine(No) + ".shard-avg").str(),
+                                 Sum / std::max<size_t>(1, State.size()));
+          }
         };
         auto kindCount = [](ShardState &St) {
           SmallVector<StringRef, 64> Kinds;
@@ -2508,7 +4937,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               if (I++ >= St.FnSeen)
                 St.FnKeys.push_back(
                     {WeakVH(&F), Phase, Slot, St.FnSeq++, By.str(), ""});
-            St.FnSeen = St.Mod->size();
+            St.FnSeen = I;
           }
           SmallVector<StringRef, 64> Kinds;
           St.Ctx->getMDKindNames(Kinds);
@@ -2614,6 +5043,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
           // renamed to `.decl`) makes calls bind exactly as in serial.
           size_t Claimed = 0;
           auto claimForeignBefore = [&](size_t Limit) {
+            auto ClaimStart = StageClock::now();
             for (; Claimed < Limit; ++Claimed) {
               if (ShardOf[Claimed] == S ||
                   FuncletAddresses.contains(Todo[Claimed].Value))
@@ -2624,12 +5054,15 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
             }
             // Mirrors of definitions owned elsewhere: not creations here.
             markFunctionsSeen(St);
+            St.ClaimMicros += std::chrono::duration_cast<std::chrono::microseconds>(
+                                  StageClock::now() - ClaimStart)
+                                  .count();
           };
           // Serial lifts every funclet first, in FuncletOrder. Lift the ones
           // this shard's parents inline and claim the rest. A funclet lift
           // gets slot 0 and a sequence that starts at its order index, so
           // the minimum over shards is the serial creation order.
-          std::optional<lift::Signatures> FuncletSigs;
+          auto FuncletStart = StageClock::now();
           for (size_t K = 0; K < FuncletOrder.size(); ++K) {
             uint64_t Address = FuncletOrder[K];
             if (!ShardFunclets[S].contains(Address)) {
@@ -2640,11 +5073,9 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               markFunctionsSeen(St);
               continue;
             }
-            if (!FuncletSigs)
-              FuncletSigs.emplace(*Sigs);
             llvm::GlobalVariable *GTail = globalTail(*St.Mod);
             WeakVH GTailHandle(GTail);
-            auto F = liftFunclet(*St.Mod, *ThreadDis, *FuncletSigs, Address);
+            auto F = liftFunclet(*St.Mod, *ThreadDis, Sigs.get(), Address);
             if (!F) {
               St.Err = toString(F.takeError());
               return;
@@ -2660,6 +5091,9 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
             if (!St.Err.empty())
               return;
           }
+          St.FuncletMicros = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 StageClock::now() - FuncletStart)
+                                 .count();
           for (size_t Idx : Shards[S]) {
             Va T = Todo[Idx];
             claimForeignBefore(Idx);
@@ -2681,18 +5115,23 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
                                         *ThreadDis, Sigs.get(),
                                         /*TM=*/nullptr,
                                         /*RunPasses=*/false, EH);
-            uint64_t FailedLiftMicros = 0;
-            if (!L)
-              FailedLiftMicros =
-                  std::chrono::duration_cast<std::chrono::microseconds>(
-                      StageClock::now() - LiftStart)
-                      .count();
+            uint64_t FailedLiftMicros =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    StageClock::now() - LiftStart)
+                    .count();
+            St.LiftMicros += FailedLiftMicros;
+            if (L)
+              FailedLiftMicros = 0;
             if (GTail && !GTailHandle) {
               St.Err = "a global was erased while lifting";
               return;
             }
             St.Created.emplace_back(Idx, globalsAfter(*St.Mod, GTail));
+            auto NoteStart = StageClock::now();
             noteNewFunctions(St, 0, Idx + 1, "");
+            St.NoteMicros += std::chrono::duration_cast<std::chrono::microseconds>(
+                                 StageClock::now() - NoteStart)
+                                 .count();
             if (!St.Err.empty())
               return;
             if (!L) {
@@ -2719,21 +5158,51 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
           // proof: one walk here instead of one per function.
           if (St.Err.empty() && St.FnSeen != St.Mod->size())
             St.Err = "function bookkeeping drifted while lifting";
-          St.AppendOnly = false;
           if (!St.Funclets.empty()) {
             // Serial inlines parent by parent in module (= Todo) order.
             // Funclets are erased only once no shard uses them; decided
-            // after the wave.
+            // after the wave. Inlining only appends functions (intrinsic
+            // declarations), so the tail bookkeeping still holds.
             auto AfterParent = [&](llvm::Function &Parent) {
               auto VA = ir::getFunctionVA(Parent);
               noteNewFunctions(
                   St, 0, Todo.size() + 1 + (VA ? TodoSlot.lookup(*VA) : 0), "");
             };
+            auto InlineStart = StageClock::now();
             if (Error E = inlineFunclets(*St.Mod, St.Funclets,
                                          /*EraseUnused=*/false, AfterParent))
               St.Err = toString(std::move(E));
+            St.InlineMicros = std::chrono::duration_cast<std::chrono::microseconds>(
+                                  StageClock::now() - InlineStart)
+                                  .count();
           }
+          St.AppendOnly = false;
         });
+        if (artifactTimingEnabled()) {
+          auto spread = [&](const char *What, int64_t ShardState::*Field) {
+            int64_t Max = 0, Sum = 0;
+            for (ShardState &St : State) {
+              Max = std::max(Max, St.*Field);
+              Sum += St.*Field;
+            }
+            reportArtifactTiming((Twine("lift.") + What + ".max").str(), Max);
+            reportArtifactTiming((Twine("lift.") + What + ".avg").str(),
+                                 Sum / std::max<size_t>(1, State.size()));
+          };
+          spread("claim", &ShardState::ClaimMicros);
+          spread("lift", &ShardState::LiftMicros);
+          spread("note", &ShardState::NoteMicros);
+          spread("funclet-lift", &ShardState::FuncletMicros);
+          spread("funclet-inline", &ShardState::InlineMicros);
+        }
+        TypedPersonalityDecls.clear();
+        if (WillShardedSource) {
+          TodoSlot.clear();
+          SlotEvidence.clear();
+          PairReturns.clear();
+          IndirectPairSites.clear();
+          DirectCallees.clear();
+        }
         std::string Why;
         for (ShardState &St : State)
           if (!St.Err.empty() && Why.empty())
@@ -2755,34 +5224,54 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
         // use survives once, from its home shard; the other copies become
         // declarations that the merge folds onto it.
         if (Why.empty() && !FuncletAddresses.empty()) {
+          std::vector<std::string> FuncletNames(FuncletOrder.size());
+          for (size_t K = 0; K < FuncletOrder.size(); ++K)
+            FuncletNames[K] =
+                lift::definitionName(Prog.Functions.at(Va(FuncletOrder[K])));
+          std::vector<DenseSet<uint64_t>> ShardTaken(State.size());
+          std::vector<std::vector<uint8_t>> ShardUsed(
+              State.size(), std::vector<uint8_t>(FuncletOrder.size(), 0));
+          runWave([&](unsigned S) {
+            if (!State[S].Mod)
+              return;
+            addressTakenFunctions(*State[S].Mod, ShardTaken[S]);
+            for (size_t K = 0; K < FuncletOrder.size(); ++K)
+              if (llvm::Function *F = State[S].Mod->getFunction(FuncletNames[K]))
+                if (!F->use_empty())
+                  ShardUsed[S][K] = 1;
+          });
           DenseSet<uint64_t> Taken;
-          for (ShardState &St : State)
-            if (St.Mod)
-              addressTakenFunctions(*St.Mod, Taken);
-          for (uint64_t Address : FuncletOrder) {
-            std::string Name =
-                lift::definitionName(Prog.Functions.at(Va(Address)));
-            bool Used = Taken.contains(Address);
-            for (ShardState &St : State)
-              if (St.Mod)
-                if (llvm::Function *F = St.Mod->getFunction(Name))
-                  Used |= !F->use_empty();
-            unsigned Home = FuncletHome.lookup(Address);
+          for (const auto &TSet : ShardTaken)
+            Taken.insert(TSet.begin(), TSet.end());
+          std::vector<uint8_t> Used(FuncletOrder.size(), 0);
+          for (size_t K = 0; K < FuncletOrder.size(); ++K) {
+            if (Taken.contains(FuncletOrder[K])) {
+              Used[K] = 1;
+              continue;
+            }
             for (unsigned S = 0; S < State.size(); ++S)
-              if (State[S].Mod)
-                if (llvm::Function *F = State[S].Mod->getFunction(Name)) {
-                  if (!Used)
-                    F->eraseFromParent();
-                  else if (S != Home && !F->isDeclaration())
-                    F->deleteBody();
-                }
+              if (ShardUsed[S][K]) {
+                Used[K] = 1;
+                break;
+              }
           }
-          for (ShardState &St : State)
-            if (St.Mod)
-              St.FnSeen = St.Mod->size();
+          runWave([&](unsigned S) {
+            if (!State[S].Mod)
+              return;
+            for (size_t K = 0; K < FuncletOrder.size(); ++K)
+              if (llvm::Function *F = State[S].Mod->getFunction(FuncletNames[K])) {
+                if (!Used[K])
+                  F->eraseFromParent();
+                else if (S != FuncletHome.lookup(FuncletOrder[K]) &&
+                         !F->isDeclaration())
+                  F->deleteBody();
+              }
+            State[S].FnSeen = State[S].Mod->size();
+          });
         }
         // Copy definition attributes onto cross-shard declarations. Serial:
         // contexts are per shard, attributes are rebuilt in the target one.
+        StringMap<unsigned> OwnerShard;
         if (Why.empty()) {
           // Attribute source: the shard that owns the function, defined or
           // not (a lift that failed late leaves an attributed declaration).
@@ -2795,8 +5284,10 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               continue;
             std::string Name =
                 lift::definitionName(Prog.Functions.at(Todo[Idx]));
-            if (llvm::Function *F = State[Owner].Mod->getFunction(Name))
+            if (llvm::Function *F = State[Owner].Mod->getFunction(Name)) {
               DefByName[Name] = F;
+              OwnerShard[Name] = Owner;
+            }
           }
           auto copyAttrs = [&](const AttributeSet &From, LLVMContext &C,
                                bool &Ok) {
@@ -2864,15 +5355,29 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               }
               D.setAttributes(To);
             }
-            std::vector<llvm::Function *> All;
+            // One key lookup per function, not two per comparison.
+            std::vector<std::pair<std::pair<uint64_t, uint64_t>,
+                                  llvm::Function *>>
+                All;
+            All.reserve(St.Mod->size());
             for (llvm::Function &F : *St.Mod)
-              All.push_back(&F);
-            llvm::stable_sort(All, [&](llvm::Function *A, llvm::Function *B) {
-              return keyOf(A) < keyOf(B);
+              All.push_back({keyOf(&F), &F});
+            llvm::stable_sort(All, [](const auto &A, const auto &B) {
+              return A.first < B.first;
             });
             auto &List = St.Mod->getFunctionList();
             for (size_t I = All.size(); I-- > 0;)
-              List.splice(List.begin(), List, All[I]->getIterator());
+              List.splice(List.begin(), List, All[I].second->getIterator());
+            // Refresh the tail handle after reordering so Wave 2's
+            // noteNewFunctions only scans functions appended past it.
+            if (!St.Mod->empty()) {
+              St.FnTail = &List.back();
+              St.HaveFnTail = true;
+            } else {
+              St.FnTail = WeakVH();
+              St.HaveFnTail = false;
+            }
+            St.FnSeen = All.size();
           });
           for (const std::string &W : ShardWhy)
             if (!W.empty() && Why.empty())
@@ -2941,13 +5446,17 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
                 Taken.insert(F.getName());
           uint32_t Counter = 0;
           GlobalOrder.reserve(Seq.size());
+          DenseMap<uint64_t, std::string> BaseNameByVa;
+          BaseNameByVa.reserve(Seq.size() / 4 + 64);
           for (size_t I = 0; I < Seq.size() && Why.empty(); ++I) {
             auto VA = ir::getGlobalVA(*Seq[I]);
             if (!VA) {
               Why = "global without VA";
               break;
             }
-            std::string Base = lift::globalNameFor(Prog, Va(*VA));
+            std::string &Base = BaseNameByVa[*VA];
+            if (Base.empty())
+              Base = lift::globalNameFor(Prog, Va(*VA));
             std::string Name = Base;
             while (!Taken.insert(Name).second)
               Name = Base + "." + std::to_string(++Counter);
@@ -2997,6 +5506,13 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               St.Err = toString(std::move(E));
               return;
             }
+            for (auto &R : St.FnKeys)
+              if (R.F)
+                R.Name = R.F->getName().str();
+            // The sharded source path keeps the shard modules; only the
+            // merge needs the counters, use positions and bitcode.
+            if (WillShardedSource)
+              return;
             for (llvm::Function &F : *St.Mod)
               if (!F.isDeclaration())
                 St.Counters.emplace_back(
@@ -3025,9 +5541,6 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               }
             }
             raw_string_ostream BC(St.Bitcode);
-            for (auto &R : St.FnKeys)
-              if (R.F)
-                R.Name = R.F->getName().str();
             // Use-list order drives pass iteration over users; keep it.
             WriteBitcodeToFile(*St.Mod, BC,
                                /*ShouldPreserveUseListOrder=*/true);
@@ -3037,6 +5550,1122 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
           for (unsigned S = 0; S < State.size(); ++S)
             if (!State[S].Err.empty() && Why.empty())
               Why = "clean shard: " + State[S].Err.substr(0, 400);
+        }
+        // Unmerged sharded Rust source pipeline: keep each shard in its own
+        // LLVMContext through ir-clean, ir-final, source, buildImageModel and
+        // `.rvdump` serialization, avoiding MergeShards and single-threaded
+        // whole-program LLVM passes.
+        bool ShardedSource = WillShardedSource && Why.empty();
+        if (ShardedSource) {
+          auto checkShardErrors = [&](StringRef StageName) -> Error {
+            for (unsigned S = 0; S < State.size(); ++S)
+              if (!State[S].Err.empty())
+                return createStringError(StageName + " shard " + Twine(S) +
+                                         ": " + State[S].Err);
+            return Error::success();
+          };
+          // Each shard is the serial module's part in the order the merge
+          // restores: functions by their serial creation key, uses of a
+          // global value by the serial rank of the using function (stable,
+          // so a function's own uses keep their order), globals in serial
+          // creation order, and the module name counter serial leaves after
+          // lift. Passes iterate all of these.
+          {
+            using CKey = std::tuple<uint64_t, uint64_t, uint64_t>;
+            StringMap<CKey> KeyOf;
+            auto minInto = [&](StringRef Name, CKey K) {
+              auto [It, New] = KeyOf.try_emplace(Name, K);
+              if (!New)
+                It->second = std::min(It->second, K);
+            };
+            for (ShardState &St : State)
+              for (const auto &R : St.FnKeys)
+                if (R.Phase == 0 && !R.Name.empty())
+                  minInto(R.Name, {0, R.Slot, R.Seq});
+            DenseMap<uint64_t, size_t> TodoRank;
+            for (size_t I = 0; I < Todo.size(); ++I)
+              TodoRank[Todo[I].Value] = I;
+            auto rankOf = [&](const llvm::Function &F) -> size_t {
+              auto VA = ir::getFunctionVA(F);
+              auto It = VA ? TodoRank.find(*VA) : TodoRank.end();
+              return It != TodoRank.end() ? It->second : Todo.size();
+            };
+            // The personality declaration takes the slot of the first
+            // function that uses it; unused anywhere, serial never made it.
+            for (const std::string &Name : PersonalityNames) {
+              bool Defined = false, HasDecl = false, HasDotDecl = false;
+              for (ShardState &St : State)
+                if (llvm::Function *F = St.Mod->getFunction(Name))
+                  (F->isDeclaration() ? HasDecl : Defined) = true;
+              for (ShardState &St : State)
+                HasDotDecl |= St.Mod->getFunction(Name + ".decl") != nullptr;
+              std::string DeclName = HasDotDecl ? Name + ".decl" : Name;
+              if (!HasDotDecl && (Defined || !HasDecl))
+                continue;
+              size_t First = SIZE_MAX;
+              bool Used = false;
+              for (ShardState &St : State) {
+                llvm::Function *Decl = St.Mod->getFunction(DeclName);
+                if (!Decl)
+                  continue;
+                Used |= !Decl->use_empty();
+                for (llvm::Function &F : *St.Mod)
+                  if (F.hasPersonalityFn() &&
+                      F.getPersonalityFn()->stripPointerCasts() == Decl)
+                    if (size_t Slot = rankOf(F); Slot < Todo.size())
+                      First = std::min(First, Slot);
+              }
+              if (First != SIZE_MAX) {
+                KeyOf[DeclName] = {0, First + 1, UINT64_MAX};
+                continue;
+              }
+              if (!Used)
+                for (ShardState &St : State)
+                  if (llvm::Function *Decl = St.Mod->getFunction(DeclName))
+                    Decl->eraseFromParent();
+            }
+            std::vector<std::pair<CKey, StringRef>> LiftOrder;
+            for (auto &E : KeyOf)
+              LiftOrder.push_back({E.second, E.first()});
+            llvm::sort(LiftOrder);
+            StringMap<uint64_t> RankByName;
+            for (size_t I = 0; I < LiftOrder.size(); ++I)
+              RankByName[LiftOrder[I].second] = I;
+            for (ShardState &St : State)
+              for (const auto &R : St.FnKeys)
+                if (R.Phase != 0 && !R.Name.empty()) {
+                  auto It = RankByName.find(R.By);
+                  if (It == RankByName.end())
+                    return createStringError("cleanup creation by unranked " +
+                                             R.By);
+                  minInto(R.Name, {R.Phase, It->second, R.Seq});
+                }
+            StringMap<size_t> GlobalPos;
+            for (size_t I = 0; I < GlobalOrder.size(); ++I)
+              GlobalPos[GlobalOrder[I]] = I;
+            runWave([&](unsigned S) {
+              ShardState &St = State[S];
+              constexpr CKey Last{UINT64_MAX, UINT64_MAX, UINT64_MAX};
+              auto keyOf = [&](const llvm::Function *F) {
+                auto It = KeyOf.find(F->getName());
+                return It == KeyOf.end() ? Last : It->second;
+              };
+              std::vector<std::pair<CKey, llvm::Function *>> Keyed;
+              DenseMap<const llvm::Function *, size_t> Rank;
+              Keyed.reserve(St.Mod->size());
+              for (llvm::Function &F : *St.Mod) {
+                Keyed.push_back({keyOf(&F), &F});
+                Rank[&F] = rankOf(F);
+              }
+              llvm::stable_sort(Keyed, [](const auto &A, const auto &B) {
+                return A.first < B.first;
+              });
+              auto &List = St.Mod->getFunctionList();
+              for (size_t I = Keyed.size(); I-- > 0;)
+                List.splice(List.begin(), List, Keyed[I].second->getIterator());
+              uint64_t Seq = 0;
+              for (auto &[Key, F] : Keyed) {
+                auto [Phase, Slot, Inner] = Key;
+                St.Order[F] = {0, Phase, Slot, Inner, Seq++};
+                St.OrderByName[F->getName()] = St.Order[F];
+              }
+              auto key = [&](const Use &U) {
+                auto *I = dyn_cast<Instruction>(U.getUser());
+                return I ? std::make_pair(0, ~Rank.lookup(I->getFunction()))
+                         : std::make_pair(1, size_t(0));
+              };
+              for (GlobalValue &GV : St.Mod->global_values())
+                if (!GV.use_empty() && !GV.hasOneUse())
+                  GV.sortUseList([&](const Use &L, const Use &R) {
+                    return key(L) < key(R);
+                  });
+              auto posOf = [&](const llvm::GlobalVariable *G) {
+                auto It = GlobalPos.find(G->getName());
+                return It == GlobalPos.end() ? SIZE_MAX : It->second;
+              };
+              std::vector<std::pair<size_t, llvm::GlobalVariable *>> Globals;
+              for (llvm::GlobalVariable &G : St.Mod->globals())
+                Globals.push_back({posOf(&G), &G});
+              llvm::stable_sort(Globals, [](const auto &A, const auto &B) {
+                return A.first < B.first;
+              });
+              uint64_t GSeq = 0;
+              for (auto &[Pos, G] : Globals) {
+                St.Mod->removeGlobalVariable(G);
+                St.Mod->insertGlobalVariable(G);
+                St.GlobalKey[G->getName()] = {0, Pos != SIZE_MAX ? Pos : GSeq};
+                GSeq += Pos == SIZE_MAX;
+              }
+              lastUnique(St.Mod->getValueSymbolTable()) = SerialGlobalCounter;
+            });
+          }
+          // Functions a step adds to a shard, keyed after the function the
+          // step was working on (`Creator`, null for a whole-module step,
+          // which sorts after every per-function creation of that step).
+          auto noteCreated = [](ShardState &St, uint64_t Step, uint64_t Pass,
+                                const llvm::Function *Creator,
+                                llvm::Module::iterator From) {
+            SmallVector<uint64_t, 8> Base{Step, Pass};
+            if (Creator) {
+              auto It = St.Order.find(Creator);
+              if (It != St.Order.end())
+                Base.append(It->second.begin(), It->second.end());
+            } else {
+              Base.push_back(UINT64_MAX);
+            }
+            uint64_t Seq = 0;
+            for (auto It = From; It != St.Mod->end(); ++It)
+              if (!St.Order.count(&*It)) {
+                SmallVector<uint64_t, 8> K = Base;
+                K.push_back(Seq++);
+                St.Order[&*It] = std::move(K);
+              }
+          };
+          // A whole-module step. A function it rebuilt under the same name
+          // (a new signature, `takeName`) either takes the old one's place
+          // (`KeepPlace`: lift-abi inserts the new function there) or is
+          // appended, in the order of the functions it replaces; `Group`
+          // splits the appended ones into runs the step appends one after
+          // another. Anything else new sorts after the step's per-function
+          // creations.
+          auto noteModuleStep =
+              [&](ShardState &St, uint64_t Step, bool KeepPlace = false,
+                  function_ref<uint64_t(const llvm::Function &)> Group =
+                      nullptr) {
+            uint64_t Seq = 0;
+            for (llvm::Function &F : *St.Mod) {
+              if (St.Order.count(&F))
+                continue;
+              auto It = St.OrderByName.find(F.getName());
+              if (It == St.OrderByName.end())
+                continue;
+              if (KeepPlace) {
+                St.Order[&F] = It->second;
+                continue;
+              }
+              SmallVector<uint64_t, 8> K{Step, 0, Group ? Group(F) : 0};
+              K.append(It->second.begin(), It->second.end());
+              K.push_back(Seq++);
+              St.Order[&F] = std::move(K);
+            }
+            noteCreated(St, Step, 1, nullptr, St.Mod->begin());
+            St.OrderByName.clear();
+            for (llvm::Function &F : *St.Mod)
+              St.OrderByName[F.getName()] = St.Order[&F];
+            // Globals only append; a new one sorts after everything older.
+            uint64_t GSeq = 0;
+            for (llvm::GlobalVariable &G : St.Mod->globals())
+              if (!St.GlobalKey.count(G.getName()))
+                St.GlobalKey[G.getName()] = {Step, GSeq++};
+          };
+          // A per-function step: new functions go after the function whose
+          // run appended them. Functions only append, so the scan starts
+          // past the last one seen.
+          auto creationTracker = [&](ShardState &St, uint64_t Step) {
+            auto &List = St.Mod->getFunctionList();
+            return [&St, &List, Step, &noteCreated,
+                    Last = WeakVH(List.empty() ? nullptr : &List.back())](
+                       size_t Pass, llvm::Function &Creator) mutable {
+              Value *Seen = Last;
+              if (List.empty() || &List.back() == Seen)
+                return;
+              llvm::Module::iterator From =
+                  Seen ? std::next(cast<llvm::Function>(Seen)->getIterator())
+                       : List.begin();
+              noteCreated(St, Step, Pass, &Creator, From);
+              Last = &List.back();
+            };
+          };
+          if (Error E = checkShardErrors("lift"))
+            return E;
+          size_t OpaqueSites = 0;
+          for (size_t Idx = 0; Idx < Todo.size(); ++Idx) {
+            if (CleanSlots[Idx].Failed) {
+              R.Stages.push_back(
+                  {"lift", "failed", CleanSlots[Idx].Note, "", 0});
+              errs() << "[failed] lift: " << CleanSlots[Idx].Note << "\n";
+            }
+            OpaqueSites += CleanSlots[Idx].Opaque;
+          }
+          record(R.Stages, "lift", "ok",
+                 formatv("revenant::lift::liftFunction, {0} opaque sites",
+                         OpaqueSites)
+                     .str());
+
+          std::vector<llvm::Module *> LiveShards;
+          std::vector<unsigned> ShardToLive(State.size(), ~0u);
+          unsigned FirstLive = ~0u;
+          for (unsigned S = 0; S < State.size(); ++S) {
+            if (State[S].Mod) {
+              if (FirstLive == ~0u)
+                FirstLive = S;
+              ShardToLive[S] = static_cast<unsigned>(LiveShards.size());
+              LiveShards.push_back(State[S].Mod.get());
+            }
+          }
+          auto runLiftABIPool = [&](llvm::function_ref<void(size_t)> Body) {
+            runWave([&](unsigned S) {
+              unsigned L = ShardToLive[S];
+              if (L != ~0u)
+                Body(L);
+            });
+          };
+
+          const bool Detail = std::getenv("REVENANT_TIMING_DETAIL") != nullptr;
+          auto DetailStart = std::chrono::steady_clock::now();
+          auto DetailMark = [&](const char *Label) {
+            if (!Detail)
+              return;
+            auto Now = std::chrono::steady_clock::now();
+            double Ms =
+                std::chrono::duration<double, std::milli>(Now - DetailStart)
+                    .count();
+            llvm::errs() << "[detail] " << Label << ": "
+                         << formatv("{0:F1} ms", Ms) << "\n";
+            DetailStart = Now;
+          };
+
+          // Release lift-only tables before ir-clean to keep peak RAM low.
+          Sigs.reset();
+          std::vector<CleanSlot>().swap(CleanSlots);
+          std::vector<unsigned>().swap(ShardOf);
+          std::vector<std::string>().swap(GlobalOrder);
+          SharedGlobals.clear();
+          FuncletHome.clear();
+          FuncletAddresses.clear();
+          OwnerFunclets.clear();
+          FuncletAliases.clear();
+          UnwindStarts.clear();
+          TodoSet.clear();
+          PdataByBegin.clear();
+          PersonalityOwner.clear();
+          std::vector<std::string>().swap(PersonalityNames);
+          std::vector<std::vector<size_t>>().swap(Shards);
+          std::vector<DenseSet<uint64_t>>().swap(ShardFunclets);
+          std::vector<FunctionEH>().swap(EHFunctions);
+          for (ShardState &St : State) {
+            decltype(St.Created)().swap(St.Created);
+            decltype(St.FuncletCreated)().swap(St.FuncletCreated);
+            St.Funclets.clear();
+            decltype(St.FnKeys)().swap(St.FnKeys);
+            decltype(St.KindKeys)().swap(St.KindKeys);
+          }
+
+          // ---- ir-clean (sharded) ------------------------------------------
+          DetailStart = std::chrono::steady_clock::now();
+          runLiftABISharded(LiveShards, nullptr, runLiftABIPool);
+          runWave([&](unsigned S) { noteModuleStep(State[S], 1, true); });
+          DetailMark("ir-clean.LiftABI-1");
+          const std::string CleanMid =
+              formatv("function(instcombine<no-verify-fixpoint>,early-cse,"
+                      "revenant-lift-normalize,{0},dce)",
+                      IdiomsPipeline)
+                  .str();
+          runWave([&](unsigned S) {
+            ShardState &St = State[S];
+            std::vector<StageReport> LocalReports;
+            auto Track = creationTracker(St, 2);
+            if (Error E = runFunctionPipeline(
+                    "ir-clean", *St.Mod, CleanMid, LocalReports,
+                    CxxFlavor::Auto, nullptr, /*Guarded=*/false, Track, {},
+                    nullptr, /*Verify=*/false))
+              St.Err = toString(std::move(E));
+          });
+          if (Error E = checkShardErrors("ir-clean"))
+            return E;
+          DetailMark("ir-clean.CleanMid");
+          const std::string RefinePipeline =
+              formatv("function(instcombine<no-verify-fixpoint>,early-cse,{0},"
+                      "dce)",
+                      IdiomsPipeline)
+                  .str();
+          runLiftABISharded(
+              LiveShards,
+              [&](llvm::Module &Mod, ArrayRef<llvm::Function *> Touched) {
+                std::vector<StageReport> LocalReports;
+                if (Error E = runFunctionPipeline(
+                        "ir-clean", Mod, RefinePipeline, LocalReports,
+                        CxxFlavor::Auto, nullptr, /*Guarded=*/false, nullptr,
+                        Touched, nullptr, /*Verify=*/false))
+                  consumeError(std::move(E));
+              },
+              runLiftABIPool);
+          runWave([&](unsigned S) { noteModuleStep(State[S], 3, true); });
+          DetailMark("ir-clean.LiftABI-2");
+          runWave([&](unsigned S) {
+            ShardState &St = State[S];
+            std::vector<StageReport> LocalReports;
+            auto Track = creationTracker(St, 4);
+            if (Error E = runFunctionPipeline(
+                    "ir-clean", *St.Mod, "function(revenant-o0-slots)",
+                    LocalReports, CxxFlavor::Auto, nullptr, /*Guarded=*/false,
+                    Track, {}, nullptr, /*Verify=*/false))
+              St.Err = toString(std::move(E));
+          });
+          if (Error E = checkShardErrors("ir-clean"))
+            return E;
+          DetailMark("ir-clean.o0-slots");
+          record(R.Stages, "ir-clean", "ok", "cleanup + idioms");
+
+          // ---- ir-final (sharded) ------------------------------------------
+          const std::string DeoptHead =
+              formatv("function({0},revenant-rustblocks,revenant-gscookie)",
+                      UnoptPipeline)
+                  .str();
+          const CxxFlavor Flavor = uncxxFlavor(Compiler.Producer);
+          runWave([&](unsigned S) {
+            ShardState &St = State[S];
+            std::vector<StageReport> LocalReports;
+            auto Track = creationTracker(St, 5);
+            if (Error E = runFunctionPipeline(
+                    "ir-final", *St.Mod, DeoptHead, LocalReports, Flavor,
+                    nullptr, /*Guarded=*/false, Track, {}, nullptr,
+                    /*Verify=*/false)) {
+              St.Err = toString(std::move(E));
+              return;
+            }
+          });
+          if (Error E = checkShardErrors("ir-final"))
+            return E;
+          DetailMark("ir-final.DeoptHead");
+          runWave([&](unsigned S) {
+            ShardState &St = State[S];
+            if (Error E = runModulePass(*St.Mod, "revenant-unhotcold",
+                                        /*Verify=*/false))
+              St.Err = toString(std::move(E));
+            noteModuleStep(St, 6);
+          });
+          if (Error E = checkShardErrors("ir-final"))
+            return E;
+          DetailMark("ir-final.unhotcold");
+          runWave([&](unsigned S) {
+            ShardState &St = State[S];
+            std::vector<StageReport> LocalReports;
+            auto Track = creationTracker(St, 7);
+            if (Error E = runFunctionPipeline(
+                    "ir-final", *St.Mod, "function(revenant-types)",
+                    LocalReports, CxxFlavor::Auto, nullptr, /*Guarded=*/false,
+                    Track, {}, nullptr, /*Verify=*/false))
+              St.Err = toString(std::move(E));
+          });
+          if (Error E = checkShardErrors("ir-final"))
+            return E;
+          DetailMark("ir-final.types");
+          record(R.Stages, "ir-final", "ok",
+                 "Uncxx (C++ only) + unopt + types");
+
+          // ---- source (sharded) --------------------------------------------
+          const bool HasTls = pe().Tls && pe().Img;
+          std::vector<uint8_t> TlsTemplate;
+          if (HasTls) {
+            const PeFile::TlsDirectory &T = *pe().Tls;
+            if (uint64_t Raw = T.RawEnd.Value - T.RawStart.Value;
+                Raw && Raw < (1u << 24))
+              if (auto Bytes = pe().Img->read(T.RawStart, Raw))
+                TlsTemplate.assign(Bytes->begin(), Bytes->end());
+            TlsTemplate.resize(
+                TlsTemplate.size() + std::min<uint32_t>(T.ZeroFill, 1u << 24),
+                0);
+          }
+          runWave([&](unsigned S) {
+            ShardState &St = State[S];
+            if (HasTls)
+              emulateImageTls(*St.Mod, TlsTemplate, /*Words=*/true);
+            noteModuleStep(St, 8);
+            for (llvm::Function &F : *St.Mod) {
+              llvm::Function *Last = &St.Mod->getFunctionList().back();
+              mergeEscapedFrameSlots(F);
+              expandOverflowIntrinsics(F);
+              expandMemSetPatterns(F);
+              lowerX86Intrinsics(F);
+              if (&St.Mod->getFunctionList().back() != Last)
+                noteCreated(St, 9, 0, &F, std::next(Last->getIterator()));
+            }
+          });
+          DetailMark("source.pre-tls");
+          StringSet<> PairDefNames;
+          for (llvm::Module *Mod : LiveShards)
+            for (llvm::Function &F : *Mod) {
+              if (F.isDeclaration() || F.isIntrinsic())
+                continue;
+              auto *ST = dyn_cast<llvm::StructType>(F.getReturnType());
+              if (ST && !ST->isOpaque() && ST->getNumElements() == 2 &&
+                  ST->getElementType(0)->isIntegerTy() &&
+                  ST->getElementType(0)->getIntegerBitWidth() <= 64 &&
+                  ST->getElementType(1)->isIntegerTy() &&
+                  ST->getElementType(1)->getIntegerBitWidth() <= 64)
+                PairDefNames.insert(F.getName());
+            }
+          const std::string SourceStorage = sourceStoragePipeline(Opts.Patterns);
+          const std::string SourceStorageScalar =
+              formatv("function(dce,revenant-ssaout,revenant-structure{0})",
+                      Opts.Patterns ? ",revenant-patterns" : "")
+                  .str();
+          auto hasVectorTypes = [](const llvm::Function &F) {
+            if (F.getReturnType()->isVectorTy())
+              return true;
+            for (const llvm::Argument &A : F.args())
+              if (A.getType()->isVectorTy())
+                return true;
+            for (const llvm::BasicBlock &BB : F)
+              for (const llvm::Instruction &I : BB) {
+                if (I.getType()->isVectorTy())
+                  return true;
+                if (auto *AI = dyn_cast<AllocaInst>(&I);
+                    AI && AI->getAllocatedType()->isVectorTy())
+                  return true;
+                for (const llvm::Value *Op : I.operands())
+                  if (Op->getType()->isVectorTy())
+                    return true;
+              }
+            return false;
+          };
+
+          // Global view of definitions, sub_0x stubs, library actions, entry
+          // name, and post-Wave-3 VA -> name table computed BEFORE streaming
+          // SsaOut + Wave 3 + buildImageModel + dump + Context-free per shard.
+          // Each worker thread therefore frees its finished shard's LLVMContext
+          // before expanding the next shard in SsaOutPass.
+          StringSet<> DefinedNames;
+          StringMap<unsigned> SubTrapOwner;
+          for (unsigned S = 0; S < State.size(); ++S) {
+            if (!State[S].Mod)
+              continue;
+            for (llvm::Function &F : *State[S].Mod)
+              if (!F.isDeclaration() && !F.isIntrinsic())
+                DefinedNames.insert(F.getName());
+          }
+          for (unsigned S = 0; S < State.size(); ++S) {
+            if (!State[S].Mod)
+              continue;
+            for (llvm::Function &F : *State[S].Mod)
+              if (F.isDeclaration() && !F.isIntrinsic() &&
+                  F.getName().starts_with("sub_0x") &&
+                  !DefinedNames.contains(F.getName()))
+                SubTrapOwner.try_emplace(F.getName(), S);
+          }
+
+          // Plan library renames and attributes once against the global symbol
+          // set, then apply identically across every shard.
+          struct LibAction {
+            std::string OrigName;
+            bool RemoveLib = false;
+            bool RemoveUser = false;
+            std::string SetLibAttr;
+            std::string ExportName;
+            std::string LinkName;
+            std::string LinkLib;
+            // Empty = no rename; otherwise rename or merge onto `RenameTo`.
+            std::string RenameTo;
+            bool MergeIntoExisting = false;
+            bool ReplaceDeclHolder = false;
+          };
+          std::vector<LibAction> LibActions;
+          StringSet<> PostWave3FnNames;
+          {
+            StringMap<llvm::Function *> GlobalFn;
+            StringSet<> GlobalNames;
+            StringSet<> GlobalDefs;
+            for (llvm::Module *Mod : LiveShards) {
+              for (llvm::GlobalVariable &GV : Mod->globals())
+                if (!GV.getName().empty())
+                  GlobalNames.insert(GV.getName());
+              for (llvm::Function &F : *Mod) {
+                if (F.getName().empty())
+                  continue;
+                GlobalNames.insert(F.getName());
+                if (!F.isDeclaration()) {
+                  GlobalFn[F.getName()] = &F;
+                  GlobalDefs.insert(F.getName());
+                } else {
+                  GlobalFn.try_emplace(F.getName(), &F);
+                }
+              }
+            }
+            const std::map<Va, std::string> Linkable = linkableLibraryNames(
+                Classification, Prog.Functions,
+                Compiler.Producer == revenant::Compiler::MinGwGcc);
+            StringMap<unsigned> NameUses;
+            for (const auto &[Start, Name] : Classification.LibraryNames)
+              ++NameUses[Name];
+            for (const auto &[Start, Name] : Classification.LibraryNames) {
+              std::string OrigName =
+                  lift::definitionName(Prog.Functions.at(Start));
+              llvm::Function *F = GlobalFn.lookup(OrigName);
+              if (!F)
+                continue;
+              LibAction Act;
+              Act.OrigName = OrigName;
+              bool IsDef = !F->isDeclaration();
+              bool IsUser = F->hasFnAttribute("revenant.user");
+              StringRef Archive;
+              if (auto It = Classification.LibraryArchives.find(Start);
+                  It != Classification.LibraryArchives.end() &&
+                  StringRef(It->second).ends_with_insensitive(".lib"))
+                Archive = sys::path::filename(It->second);
+              if (is_contained(Targets, Start) && IsDef &&
+                  !isRuntimeArchive(Archive)) {
+                Act.RemoveLib = true;
+                auto Sym = Classification.LibrarySymbols.find(Start);
+                if (Sym != Classification.LibrarySymbols.end() &&
+                    StringRef(Sym->second).starts_with("?")) {
+                  Act.ExportName = Sym->second;
+                  LibActions.push_back(std::move(Act));
+                  continue;
+                }
+                if (OrigName != Name && NameUses[Name] <= 1 &&
+                    isPlainIdentifier(Name) && !GlobalDefs.contains(Name)) {
+                  Act.RenameTo = Name;
+                  Act.ReplaceDeclHolder = true;
+                  GlobalNames.insert(Name);
+                  GlobalDefs.insert(Name);
+                }
+                LibActions.push_back(std::move(Act));
+                continue;
+              }
+              const bool RuntimeBody =
+                  Linkable.count(Start) && isCrtArchive(Archive) &&
+                  Prog.Functions.at(Start).End - Start > 16;
+              if (IsUser && RuntimeBody) {
+                Act.RemoveUser = true;
+                Act.SetLibAttr = Name;
+                IsUser = false;
+              }
+              if (IsUser) {
+                std::string Own = "sub_" + utohexstr(Start.Value);
+                if (OrigName == Name && !GlobalNames.contains(Own)) {
+                  Act.RenameTo = Own;
+                  GlobalNames.insert(Own);
+                  if (IsDef)
+                    GlobalDefs.insert(Own);
+                }
+                if (Act.RemoveUser || !Act.RenameTo.empty())
+                  LibActions.push_back(std::move(Act));
+                continue;
+              }
+              if (!Linkable.count(Start)) {
+                if (IsDef)
+                  Act.RemoveLib = true;
+                std::string Own = "sub_" + utohexstr(Start.Value);
+                if ((NameUses[Name] > 1 ||
+                     (isRuntimeArchive(Archive) && isPlainIdentifier(Name))) &&
+                    !GlobalNames.contains(Own)) {
+                  Act.RenameTo = Own;
+                  GlobalNames.insert(Own);
+                  if (IsDef)
+                    GlobalDefs.insert(Own);
+                }
+                if (Act.RemoveLib || Act.RemoveUser || !Act.RenameTo.empty())
+                  LibActions.push_back(std::move(Act));
+                continue;
+              }
+              const std::string &Symbol = Linkable.at(Start);
+              if (StringRef(Symbol).starts_with("?")) {
+                Act.LinkName = Symbol;
+                if (!Archive.empty())
+                  Act.LinkLib = Archive.str();
+                LibActions.push_back(std::move(Act));
+                continue;
+              }
+              if (OrigName == Symbol) {
+                if (Act.RemoveUser)
+                  LibActions.push_back(std::move(Act));
+                continue;
+              }
+              Act.RenameTo = Symbol;
+              if (GlobalNames.contains(Symbol)) {
+                Act.MergeIntoExisting = true;
+              } else {
+                GlobalNames.insert(Symbol);
+                if (IsDef)
+                  GlobalDefs.insert(Symbol);
+              }
+              LibActions.push_back(std::move(Act));
+            }
+            for (const auto &Entry : GlobalNames)
+              PostWave3FnNames.insert(Entry.getKey());
+          }
+
+          std::string UserMainOrigName;
+          {
+            std::optional<Va> Start = Classification.HostEntry
+                                          ? Classification.HostEntry
+                                          : Classification.UserEntry;
+            if (Start) {
+              for (llvm::Module *Mod : LiveShards) {
+                for (llvm::Function &F : *Mod)
+                  if (!F.isDeclaration() &&
+                      ir::getFunctionVA(F) == Start->Value) {
+                    UserMainOrigName = F.getName().str();
+                    break;
+                  }
+                if (!UserMainOrigName.empty())
+                  break;
+              }
+            }
+          }
+
+          // Build SharedImageModelData and post-Wave-3 GlobalFnNames once
+          // before the fused per-shard source wave.
+          SharedImageModelData SharedImage = buildSharedImageModelData(Prog);
+          DenseMap<uint64_t, std::string> GlobalFnNames;
+          DenseSet<uint64_t> HostedMainVas;
+          {
+            StringMap<std::string> LibRename;
+            for (const LibAction &Act : LibActions)
+              if (!Act.RenameTo.empty() && !Act.MergeIntoExisting)
+                LibRename[Act.OrigName] = Act.RenameTo;
+            auto finalName = [&](StringRef Name, bool IsDef, uint64_t VA,
+                                 unsigned ArgSize) -> std::string {
+              std::string S = Name.str();
+              if (!IsDef && StringRef(S).ends_with(".decl")) {
+                StringRef Base = StringRef(S).drop_back(5);
+                if (DefinedNames.contains(Base))
+                  S = Base.str();
+              }
+              if (auto It = LibRename.find(S); It != LibRename.end())
+                S = It->second;
+              if (!UserMainOrigName.empty() && S == UserMainOrigName)
+                S = "rv_user_main";
+              if (IsDef && (S == "main" || S == "wmain") && ArgSize > 3) {
+                HostedMainVas.insert(VA);
+                S = "sub_" + utohexstr(VA);
+              }
+              return S;
+            };
+            for (llvm::Module *Mod : LiveShards)
+              for (llvm::Function &F : *Mod)
+                if (!F.isDeclaration())
+                  if (auto VA = ir::getFunctionVA(F))
+                    if (*VA != ~0ULL && *VA != ~1ULL)
+                      GlobalFnNames[*VA] =
+                          finalName(F.getName(), true, *VA, F.arg_size());
+            for (llvm::Module *Mod : LiveShards)
+              for (llvm::Function &F : *Mod)
+                if (F.isDeclaration())
+                  if (auto VA = ir::getFunctionVA(F))
+                    if (*VA != ~0ULL && *VA != ~1ULL)
+                      GlobalFnNames.try_emplace(
+                          *VA,
+                          finalName(F.getName(), false, *VA, F.arg_size()));
+            for (const auto &[Start, Name] : Classification.LibraryNames)
+              if (Start.Value != ~0ULL && Start.Value != ~1ULL &&
+                  PostWave3FnNames.contains(Name))
+                GlobalFnNames.try_emplace(Start.Value, Name);
+            for (llvm::Module *Mod : LiveShards) {
+              for (llvm::Function &F : *Mod) {
+                if (F.isIntrinsic())
+                  continue;
+                auto It = SharedImage.DefNameToVas.find(F.getName());
+                if (It == SharedImage.DefNameToVas.end())
+                  continue;
+                for (uint64_t EntryVa : It->second)
+                  if (EntryVa != ~0ULL && EntryVa != ~1ULL)
+                    GlobalFnNames.try_emplace(
+                        EntryVa,
+                        finalName(F.getName(), !F.isDeclaration(), EntryVa,
+                                  F.arg_size()));
+              }
+            }
+          }
+          PostWave3FnNames.clear();
+
+          // Each defined function's place, for a `.decl` copy that takes the
+          // definition's name: serial has only the definition.
+          StringMap<SmallVector<uint64_t, 8>> DefOrder;
+          for (ShardState &St : State)
+            if (St.Mod)
+              for (llvm::Function &F : *St.Mod)
+                if (!F.isDeclaration())
+                  if (auto It = St.Order.find(&F); It != St.Order.end())
+                    DefOrder[F.getName()] = It->second;
+
+          SmallString<128> DumpDir;
+          if (auto EC = sys::fs::createUniqueDirectory("revenant-rvdumps",
+                                                       DumpDir))
+            return createStringError(EC, "create temp rvdump dir");
+
+          // Fused source wave: each worker streams its assigned shards one by
+          // one through storage+post -> Wave 3 -> buildImageModel -> dump ->
+          // free(Module, LLVMContext), bounding SsaOut RAM expansion to 1/3.
+          runWave([&](unsigned S) {
+            ShardState &St = State[S];
+            llvm::Module &SM = *St.Mod;
+            auto PartStart = StageClock::now();
+            auto mark = [&](int K) {
+              auto Now = StageClock::now();
+              St.SourceParts[K] =
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                      Now - PartStart)
+                      .count();
+              PartStart = Now;
+            };
+            packPairReturns(SM, &PairDefNames);
+            // Serial appends the rebuilt pair functions defined somewhere
+            // first, then the declarations nothing defines.
+            noteModuleStep(St, 10, false, [&](const llvm::Function &F) {
+              return F.isDeclaration() && !PairDefNames.contains(F.getName())
+                         ? 1
+                         : 0;
+            });
+            SmallVector<llvm::Function *, 64> VecFuncs;
+            SmallVector<llvm::Function *, 256> ScalarFuncs;
+            for (llvm::Function &F : SM) {
+              if (F.isDeclaration())
+                continue;
+              if (hasVectorTypes(F))
+                VecFuncs.push_back(&F);
+              else
+                ScalarFuncs.push_back(&F);
+            }
+            std::vector<StageReport> LocalReports;
+            // One tracker for both runs: serial runs one pipeline whose
+            // first two passes the scalar functions skip.
+            auto Track = creationTracker(St, 11);
+            auto TrackScalar = [&](size_t Pass, llvm::Function &F) {
+              Track(Pass + 2, F);
+            };
+            if (!VecFuncs.empty()) {
+              if (Error E = runFunctionPipeline(
+                      "source", SM, SourceStorage, LocalReports,
+                      CxxFlavor::Auto, nullptr, /*Guarded=*/false, Track,
+                      VecFuncs, nullptr, /*Verify=*/false)) {
+                St.Err = toString(std::move(E));
+                return;
+              }
+            }
+            if (!ScalarFuncs.empty()) {
+              if (Error E = runFunctionPipeline(
+                      "source", SM, SourceStorageScalar, LocalReports,
+                      CxxFlavor::Auto, nullptr, /*Guarded=*/false, TrackScalar,
+                      ScalarFuncs, nullptr, /*Verify=*/false)) {
+                St.Err = toString(std::move(E));
+                return;
+              }
+            }
+            mark(0);
+            for (llvm::Function &F : SM) {
+              if (F.isDeclaration())
+                continue;
+              llvm::Function *Last = &SM.getFunctionList().back();
+              expandStringCompares(F);
+              lowerVectorsToIntegers(F);
+              expandConstantExpressions(F);
+              materializeConstantCallees(F);
+              splitWideStores(F);
+              narrowWideReads(F);
+              expandIntrinsicsForSource(F);
+              SmallVector<Instruction *, 8> Facts;
+              for (Instruction &I : instructions(F))
+                if (isAssumeLikeIntrinsic(&I) && I.use_empty())
+                  Facts.push_back(&I);
+              for (Instruction *I : Facts) {
+                SmallVector<Value *, 2> Ops(I->operands());
+                I->eraseFromParent();
+                for (Value *Op : Ops)
+                  RecursivelyDeleteTriviallyDeadInstructions(Op);
+              }
+              if (&SM.getFunctionList().back() != Last)
+                noteCreated(St, 12, 0, &F, std::next(Last->getIterator()));
+            }
+            mark(1);
+            // Collapse `.decl` aliases and trap undefined `sub_0x` stubs.
+            for (llvm::Function &F : make_early_inc_range(SM)) {
+              if (!F.isDeclaration() || F.isIntrinsic())
+                continue;
+              StringRef Name = F.getName();
+              if (Name.ends_with(".decl")) {
+                StringRef Base = Name.drop_back(5);
+                if (DefinedNames.contains(Base)) {
+                  if (llvm::Function *Def = SM.getFunction(Base)) {
+                    F.replaceAllUsesWith(Def);
+                    F.eraseFromParent();
+                  } else {
+                    F.setName(Base);
+                    if (auto It = DefOrder.find(Base); It != DefOrder.end())
+                      St.Order[&F] = It->second;
+                  }
+                }
+                continue;
+              }
+              if (Name.starts_with("sub_0x") &&
+                  !DefinedNames.contains(Name) &&
+                  SubTrapOwner.lookup(Name) == S) {
+                llvm::IRBuilder<> B(
+                    llvm::BasicBlock::Create(SM.getContext(), "entry", &F));
+                B.CreateIntrinsic(llvm::Intrinsic::trap, {});
+                B.CreateUnreachable();
+              }
+            }
+            noteModuleStep(St, 13);
+            // Wave 3: apply library actions, VA restoration, setjmp alignment,
+            // rv_user_main rename, and hosted main wrapper.
+            for (const LibAction &Act : LibActions) {
+              llvm::Function *F = SM.getFunction(Act.OrigName);
+              if (!F)
+                continue;
+              if (Act.RemoveLib)
+                F->removeFnAttr("revenant.lib");
+              if (Act.RemoveUser)
+                F->removeFnAttr("revenant.user");
+              if (!Act.SetLibAttr.empty())
+                F->addFnAttr("revenant.lib", Act.SetLibAttr);
+              if (!Act.ExportName.empty())
+                F->addFnAttr("revenant.export-name", Act.ExportName);
+              if (!Act.LinkName.empty())
+                F->addFnAttr("revenant.link-name", Act.LinkName);
+              if (!Act.LinkLib.empty())
+                F->addFnAttr("revenant.link-lib", Act.LinkLib);
+              if (Act.RenameTo.empty())
+                continue;
+              if (Act.ReplaceDeclHolder) {
+                if (llvm::Function *Holder = SM.getFunction(Act.RenameTo)) {
+                  if (!Holder->isDeclaration())
+                    continue;
+                  Holder->replaceAllUsesWith(F);
+                  Holder->eraseFromParent();
+                }
+                F->setName(Act.RenameTo);
+              } else if (Act.MergeIntoExisting) {
+                llvm::Function *Holder = SM.getFunction(Act.RenameTo);
+                if (!Holder)
+                  Holder = llvm::Function::Create(
+                      F->getFunctionType(), llvm::GlobalValue::ExternalLinkage,
+                      Act.RenameTo, &SM);
+                F->replaceAllUsesWith(Holder);
+              } else {
+                if (llvm::Function *Holder = SM.getFunction(Act.RenameTo))
+                  F->replaceAllUsesWith(Holder);
+                else
+                  F->setName(Act.RenameTo);
+              }
+            }
+            noteModuleStep(St, 14);
+            for (const auto &[Start, Name] : Classification.LibraryNames)
+              if (llvm::Function *F = SM.getFunction(Name);
+                  F && !ir::getFunctionVA(*F))
+                ir::setFunctionVA(*F, Start.Value);
+            for (llvm::Function &F : SM) {
+              StringRef Link = F.hasFnAttribute("revenant.link-name")
+                                   ? F.getFnAttribute("revenant.link-name")
+                                         .getValueAsString()
+                                   : F.getName();
+              if (Link != "__intrinsic_setjmp" &&
+                  Link != "__intrinsic_setjmpex" && Link != "_setjmp" &&
+                  Link != "_setjmpex")
+                continue;
+              F.addFnAttr(llvm::Attribute::ReturnsTwice);
+              SmallVector<CallBase *, 4> Calls;
+              for (llvm::User *U : F.users())
+                if (auto *Call = dyn_cast<CallBase>(U);
+                    Call && Call->getCalledOperand() == &F &&
+                    Call->arg_size() >= 2)
+                  Calls.push_back(Call);
+              for (CallBase *Call : Calls) {
+                llvm::Value *Frame = Call->getArgOperand(1);
+                Call->setArgOperand(
+                    1, llvm::Constant::getNullValue(Frame->getType()));
+                Call->addFnAttr(llvm::Attribute::ReturnsTwice);
+                const DataLayout &DL = SM.getDataLayout();
+                APInt Off(64, 0);
+                llvm::Value *Stripped =
+                    Call->getArgOperand(0)->stripAndAccumulateConstantOffsets(
+                        DL, Off, /*AllowNonInbounds=*/true);
+                auto *Base = dyn_cast<AllocaInst>(Stripped);
+                if (auto *L = dyn_cast<LoadInst>(Stripped))
+                  if (auto *Slot =
+                          dyn_cast<AllocaInst>(L->getPointerOperand())) {
+                    StoreInst *Only = nullptr;
+                    bool Single = true;
+                    for (User *SU : Slot->users())
+                      if (auto *StI = dyn_cast<StoreInst>(SU)) {
+                        Single &= !Only && StI->getPointerOperand() == Slot;
+                        Only = StI;
+                      }
+                    if (Single && Only) {
+                      APInt Inner(64, 0);
+                      Base = dyn_cast<AllocaInst>(
+                          Only->getValueOperand()
+                              ->stripAndAccumulateConstantOffsets(DL, Inner,
+                                                                  true));
+                      Off += Inner;
+                    }
+                  }
+                if (!Base || !Base->isStaticAlloca() ||
+                    (Base->getAlign().value() >= 16 && Off.urem(16) == 0))
+                  continue;
+                uint64_t Pad = (16 - Off.urem(16)) % 16;
+                uint64_t Size = DL.getTypeAllocSize(Base->getAllocatedType());
+                IRBuilder<> AB(Base);
+                auto *Placed = AB.CreateAlloca(
+                    ArrayType::get(AB.getInt8Ty(), Size + Pad), nullptr, "");
+                Placed->setAlignment(Align(16));
+                Placed->takeName(Base);
+                llvm::Value *StartPtr = AB.CreateConstInBoundsGEP1_64(
+                    AB.getInt8Ty(), Placed, Pad);
+                Base->replaceAllUsesWith(StartPtr);
+                Base->eraseFromParent();
+              }
+            }
+            if (!UserMainOrigName.empty()) {
+              if (llvm::Function *F = SM.getFunction(UserMainOrigName)) {
+                if (llvm::Function *Holder = SM.getFunction("rv_user_main")) {
+                  if (Holder != F) {
+                    if (F->isDeclaration()) {
+                      F->replaceAllUsesWith(Holder);
+                      F->eraseFromParent();
+                    } else {
+                      Holder->replaceAllUsesWith(F);
+                      Holder->eraseFromParent();
+                      F->setName("rv_user_main");
+                    }
+                  }
+                } else {
+                  F->setName("rv_user_main");
+                }
+              }
+            }
+            for (StringRef Entry : {"main", "wmain"}) {
+              llvm::Function *Main = SM.getFunction(Entry);
+              if (!Main || Main->isDeclaration() || Main->arg_size() <= 3)
+                continue;
+              std::string Body =
+                  "sub_" + utohexstr(ir::getFunctionVA(*Main).value_or(0));
+              Main->setName(Body);
+              llvm::Type *I32 = llvm::Type::getInt32Ty(SM.getContext());
+              llvm::Type *Ptr = llvm::PointerType::getUnqual(SM.getContext());
+              auto *Hosted = llvm::Function::Create(
+                  llvm::FunctionType::get(I32, {I32, Ptr, Ptr}, false),
+                  llvm::GlobalValue::ExternalLinkage, Entry, SM);
+              Hosted->copyAttributesFrom(Main);
+              llvm::IRBuilder<> B(
+                  llvm::BasicBlock::Create(SM.getContext(), "entry", Hosted));
+              SmallVector<llvm::Value *, 8> Args;
+              for (unsigned K = 0; K < Main->arg_size(); ++K) {
+                llvm::Type *T = Main->getArg(K)->getType();
+                llvm::Value *A =
+                    K < 3 ? static_cast<llvm::Value *>(Hosted->getArg(K))
+                          : llvm::Constant::getNullValue(T);
+                if (A->getType() != T)
+                  A = T->isPointerTy() || A->getType()->isPointerTy()
+                          ? B.CreateBitOrPointerCast(A, T)
+                          : B.CreateZExtOrTrunc(A, T);
+                Args.push_back(A);
+              }
+              llvm::Value *RetV = B.CreateCall(Main, Args);
+              if (RetV->getType()->isVoidTy())
+                B.CreateRet(llvm::ConstantInt::get(I32, 0));
+              else
+                B.CreateRet(RetV->getType() == I32 ? RetV
+                            : RetV->getType()->isIntegerTy()
+                                ? B.CreateZExtOrTrunc(RetV, I32)
+                                : llvm::ConstantInt::get(I32, 0));
+            }
+            noteModuleStep(St, 15);
+            mark(2);
+            // Wave 4: buildImageModel + write per-shard `.rvdump` + free this
+            // shard's LLVM Module & Context immediately.
+            ImageBlobWords BlobWords;
+            const bool EmitBlob = (S == FirstLive);
+            buildImageModel(SM, Prog, /*EmitBlobInit=*/EmitBlob,
+                            &GlobalFnNames, EmitBlob ? &BlobWords : nullptr,
+                            &SharedImage);
+            noteModuleStep(St, 16);
+            mark(3);
+            // The passes are done: a declaration nothing here uses, of a
+            // function another shard defines, only repeats that shard's
+            // definition to rustc, which keeps one copy per name.
+            for (llvm::Function &F : make_early_inc_range(SM))
+              if (F.isDeclaration() && F.use_empty() && !F.isIntrinsic() &&
+                  DefinedNames.contains(F.getName()))
+                F.eraseFromParent();
+            // The dump carries each function's place; rustc lists the
+            // shards' functions in that order.
+            for (llvm::Function &F : SM) {
+              auto It = St.Order.find(&F);
+              if (It == St.Order.end())
+                continue;
+              std::string Key;
+              raw_string_ostream KS(Key);
+              for (size_t K = 0; K < It->second.size(); ++K)
+                KS << (K ? "." : "") << format_hex_no_prefix(It->second[K], 1);
+              F.addFnAttr("revenant.order", Key);
+            }
+            SmallString<160> ShardPath(DumpDir);
+            sys::path::append(ShardPath,
+                              formatv("shard_{0:03}.rvdump", S).str());
+            std::error_code EC;
+            {
+              raw_fd_ostream OS(ShardPath, EC, sys::fs::OF_None);
+              if (EC) {
+                St.Err = "open " + ShardPath.str().str() + ": " + EC.message();
+                return;
+              }
+              OS.SetBufferSize(1u << 20);
+              dumpModuleForRustc(SM, OS, EmitBlob ? &BlobWords : nullptr,
+                                 &St.GlobalKey);
+              OS.flush();
+              if (OS.has_error()) {
+                St.Err = "write " + ShardPath.str().str() + ": " +
+                         OS.error().message();
+                OS.clear_error();
+                return;
+              }
+            }
+            mark(4);
+            // Freed here, in parallel: the reaper's one thread would still
+            // hold most shards while rustc runs, which sets the peak.
+            St.Mod.reset();
+            St.Ctx.reset();
+            mark(5);
+          });
+          if (artifactTimingEnabled()) {
+            static const char *Parts[] = {"storage", "lowering", "rewrites",
+                                          "image",   "dump",     "free"};
+            for (int K = 0; K < 6; ++K) {
+              int64_t Max = 0, Sum = 0;
+              for (ShardState &St : State) {
+                Max = std::max(Max, St.SourceParts[K]);
+                Sum += St.SourceParts[K];
+              }
+              reportArtifactTiming((Twine("source.") + Parts[K] + ".max").str(),
+                                   Max);
+              reportArtifactTiming((Twine("source.") + Parts[K] + ".avg").str(),
+                                   Sum / std::max<size_t>(1, State.size()));
+            }
+          }
+          if (Error E = checkShardErrors("source")) {
+            sys::fs::remove_directories(DumpDir);
+            return E;
+          }
+          DetailMark("source.fused-stream");
+          Pool.shutdown();
+          State.clear();
+          LiveShards.clear();
+          GlobalFnNames.clear();
+          SharedImage.DefNameToVas.clear();
+          SharedImage.RelocValues.clear();
+          DefinedNames.clear();
+          SubTrapOwner.clear();
+          LibActions.clear();
+          PairDefNames.clear();
+          M.reset();
+          CtxOwner.reset();
+#ifdef _WIN32
+          _heapmin();
+#endif
+          {
+            FunctionStageTrace Trace("source", "rustc", "sharded-module");
+            Expected<EmitResult> Em = emitRustcSourceFromPath(DumpDir);
+            sys::fs::remove_directories(DumpDir);
+            if (!Em)
+              return Em.takeError();
+            DetailMark("source.rustc");
+            record(R.Stages, "source", "ok", "rustc fork");
+            R.Text = std::move(Em->Text);
+            R.LineVas = std::move(Em->LineVas);
+          }
+          break;
         }
         // Serial creation rank of every function by name, from lift-phase
         // keys: cleanup visits functions in this order.
@@ -3091,6 +6720,15 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
                PersonalityNames]() -> Expected<std::unique_ptr<Module>> {
             std::vector<ShardState> &State = *StateOwner;
             std::unique_ptr<Module> M = moduleFor(Ctx, Out, Compiler.Producer);
+            auto MarkStart = StageClock::now();
+            auto Mark = [&](const char *What) {
+              auto Now = StageClock::now();
+              reportArtifactTiming(
+                  What, std::chrono::duration_cast<std::chrono::microseconds>(
+                            Now - MarkStart)
+                            .count());
+              MarkStart = Now;
+            };
             auto mergeShard = [&](Module &Src) -> std::string {
               for (llvm::Function &F : make_early_inc_range(Src)) {
                 llvm::Function *Dst = M->getFunction(F.getName());
@@ -3168,6 +6806,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
                 return createStringError("merge: " + Err);
               }
             }
+            Mark("merge.parse-splice");
             for (ShardState &St : State)
               for (auto &[Name, Counter] : St.Counters)
                 if (llvm::Function *F = M->getFunction(Name))
@@ -3177,6 +6816,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
             // F.users() and name what they create in the caller, so restore
             // the order: inside a caller, the worker's (= serial) order;
             // across callers, later-lifted first, since LLVM prepends uses.
+            Mark("merge.counters");
             DenseMap<const Use *, uint32_t> PosOf;
             for (ShardState &St : State) {
               std::vector<std::vector<Instruction *>> InstsOf(St.UseFns.size());
@@ -3208,6 +6848,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               return std::make_tuple(0, ~Rank.lookup(I->getFunction()),
                                      P == PosOf.end() ? UINT32_MAX : P->second);
             };
+            Mark("merge.use-positions");
             for (GlobalValue &GV : M->global_values())
               if (!GV.use_empty() && !GV.hasOneUse())
                 GV.sortUseList([&](const Use &L, const Use &R) {
@@ -3217,6 +6858,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
             // appears when first referenced, an intrinsic when a pass first
             // needs it. Sort by each function's earliest creation key across
             // shards; later stages and the C emitter iterate in this order.
+            Mark("merge.use-sort");
             using CKey = std::tuple<uint64_t, uint64_t, uint64_t>;
             auto minInto = [](DenseMap<const llvm::Function *, CKey> &Map,
                               const llvm::Function *F, CKey K) {
@@ -3298,6 +6940,7 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
             // Globals already carry their serial names. Restore the module
             // name counter serial leaves after lift and the global creation
             // order.
+            Mark("merge.fn-order");
             lastUnique(M->getValueSymbolTable()) = SerialGlobalCounter;
             for (const std::string &Name : GlobalOrder) {
               llvm::GlobalVariable *G = M->getNamedGlobal(Name);
@@ -3306,9 +6949,16 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
               M->removeGlobalVariable(G);
               M->insertGlobalVariable(G);
             }
+            Mark("merge.global-order");
             return std::move(M);
           };
-          if (auto Merged = MergeShards()) {
+          auto MergeStart = StageClock::now();
+          auto Merged = MergeShards();
+          reportArtifactTiming(
+              "merge", std::chrono::duration_cast<std::chrono::microseconds>(
+                           StageClock::now() - MergeStart)
+                           .count());
+          if (Merged) {
             M = std::move(*Merged);
             ParallelClean = true;
           } else {
@@ -3327,9 +6977,8 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     }
     DenseMap<uint64_t, llvm::Function *> Funclets;
     if (!ParallelClean && !FuncletOrder.empty()) {
-      lift::Signatures FuncletSigs = *Sigs;
       for (uint64_t Address : FuncletOrder) {
-        auto F = liftFunclet(*M, *Dis, FuncletSigs, Address);
+        auto F = liftFunclet(*M, *Dis, Sigs.get(), Address);
         if (!F)
           return F.takeError();
         Funclets[Address] = *F;
@@ -3393,8 +7042,9 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
     if (!ParallelClean)
       if (Error E = inlineFunclets(*M, Funclets, /*EraseUnused=*/true))
         return E;
-    if (Error E = verifyStage("lift", *M))
-      return E;
+    if (!ParallelClean || Opts.Emit == EmitKind::IrRaw)
+      if (Error E = verifyStage("lift", *M))
+        return E;
     record(
         R.Stages, "lift", "ok",
         formatv("revenant::lift::liftFunction, {0} opaque sites", OpaqueSites)
@@ -3913,15 +7563,20 @@ Expected<Decompiled> Session::decompileAll(ArrayRef<Va> Targets, Lang Out,
                         ? B.CreateZExtOrTrunc(R, I32)
                         : llvm::ConstantInt::get(I32, 0));
     }
+    auto ImageStart = StageClock::now();
     buildImageModel(*M, Prog);
-    if (!Opts.ArtifactBase.empty() || Out == Lang::Rust)
+    reportArtifactTiming("image-model",
+                         std::chrono::duration_cast<std::chrono::microseconds>(
+                             StageClock::now() - ImageStart)
+                             .count());
+    if (!Opts.ArtifactBase.empty())
       SourceIrText = moduleText(*M);
     {
       FunctionStageTrace Trace("source", Out == Lang::Rust ? "rustc" : "clang",
                                "module");
       Expected<EmitResult> Em =
           Out == Lang::Rust
-              ? emitRustcSource(SourceIrText)
+              ? emitRustcSource(M, CtxOwner)
               : emitClangSource(*M, Out == Lang::Cpp, Opts.UserBodiesOnly);
       if (!Em)
         return Em.takeError();
