@@ -33,6 +33,7 @@ class BasicBlock;
 class DataLayout;
 class DbgMarker;
 class FastMathFlags;
+class MDAttachments;
 class MDNode;
 class Module;
 struct AAMDNodes;
@@ -77,6 +78,13 @@ private:
   /// Relative order of this instruction in its parent basic block. Used for
   /// O(1) local dominance checks between instructions.
   mutable unsigned Order = 0;
+
+  /// Metadata attachments other than !dbg, owned by the instruction; null
+  /// until the first one. Kept here, not in the context-wide map, so a
+  /// lookup touches the instruction instead of a map over every attached
+  /// instruction of the context.
+  MDAttachments *Attachments = nullptr;
+  friend class Value;
 
 public:
   /// Optional marker recording the position for debugging information that

@@ -77,6 +77,9 @@ Instruction::~Instruction() {
   // Explicitly remove DIAssignID metadata to clear up ID -> Instruction(s)
   // mapping in LLVMContext.
   setMetadata(LLVMContext::MD_DIAssignID, nullptr);
+  // The attachments live in this instruction: free them here, not in
+  // ~Value, which runs after this object's members are gone.
+  clearMetadata();
 }
 
 const Module *Instruction::getModule() const {

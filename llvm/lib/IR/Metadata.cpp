@@ -1570,15 +1570,37 @@ MDNode *Value::getMetadata(StringRef Kind) const {
   return getMetadataImpl(KindID);
 }
 
+MDAttachments &Value::metadataStore() const {
+  if (const auto *I = dyn_cast<Instruction>(this))
+    return *I->Attachments;
+  return getContext().pImpl->ValueMetadata.find(this)->second;
+}
+
+MDAttachments &Value::createMetadataStore() {
+  if (auto *I = dyn_cast<Instruction>(this)) {
+    if (!I->Attachments)
+      I->Attachments = new MDAttachments();
+    return *I->Attachments;
+  }
+  return getContext().pImpl->ValueMetadata[this];
+}
+
+void Value::dropMetadataStore() {
+  if (auto *I = dyn_cast<Instruction>(this)) {
+    delete I->Attachments;
+    I->Attachments = nullptr;
+    return;
+  }
+  getContext().pImpl->ValueMetadata.erase(this);
+}
+
 MDNode *Value::getMetadataImpl(unsigned KindID) const {
-  const LLVMContext &Ctx = getContext();
-  const MDAttachments &Attachements = Ctx.pImpl->ValueMetadata.at(this);
-  return Attachements.lookup(KindID);
+  return metadataStore().lookup(KindID);
 }
 
 void Value::getMetadata(unsigned KindID, SmallVectorImpl<MDNode *> &MDs) const {
   if (hasMetadata())
-    getContext().pImpl->ValueMetadata.at(this).get(KindID, MDs);
+    metadataStore().get(KindID, MDs);
 }
 
 void Value::getMetadata(StringRef Kind, SmallVectorImpl<MDNode *> &MDs) const {
@@ -1588,12 +1610,8 @@ void Value::getMetadata(StringRef Kind, SmallVectorImpl<MDNode *> &MDs) const {
 
 void Value::getAllMetadata(
     SmallVectorImpl<std::pair<unsigned, MDNode *>> &MDs) const {
-  if (hasMetadata()) {
-    assert(getContext().pImpl->ValueMetadata.count(this) &&
-           "bit out of sync with hash table");
-    const MDAttachments &Info = getContext().pImpl->ValueMetadata.at(this);
-    Info.getAll(MDs);
-  }
+  if (hasMetadata())
+    metadataStore().getAll(MDs);
 }
 
 void Value::setMetadata(unsigned KindID, MDNode *Node) {
@@ -1601,8 +1619,8 @@ void Value::setMetadata(unsigned KindID, MDNode *Node) {
 
   // Handle the case when we're adding/updating metadata on a value.
   if (Node) {
-    MDAttachments &Info = getContext().pImpl->ValueMetadata[this];
-    assert(!Info.empty() == HasMetadata && "bit out of sync with hash table");
+    MDAttachments &Info = createMetadataStore();
+    assert(!Info.empty() == HasMetadata && "bit out of sync with store");
     if (Info.empty())
       HasMetadata = true;
     Info.set(KindID, Node);
@@ -1610,17 +1628,15 @@ void Value::setMetadata(unsigned KindID, MDNode *Node) {
   }
 
   // Otherwise, we're removing metadata from an instruction.
-  assert((HasMetadata == (getContext().pImpl->ValueMetadata.count(this) > 0)) &&
-         "bit out of sync with hash table");
   if (!HasMetadata)
     return; // Nothing to remove!
-  MDAttachments &Info = getContext().pImpl->ValueMetadata.find(this)->second;
+  MDAttachments &Info = metadataStore();
 
   // Handle removal of an existing value.
   Info.erase(KindID);
   if (!Info.empty())
     return;
-  getContext().pImpl->ValueMetadata.erase(this);
+  dropMetadataStore();
   HasMetadata = false;
 }
 
@@ -1634,7 +1650,7 @@ void Value::addMetadata(unsigned KindID, MDNode &MD) {
   assert(isa<Instruction>(this) || isa<GlobalObject>(this));
   if (!HasMetadata)
     HasMetadata = true;
-  getContext().pImpl->ValueMetadata[this].insert(KindID, MD);
+  createMetadataStore().insert(KindID, MD);
 }
 
 void Value::addMetadata(StringRef Kind, MDNode &MD) {
@@ -1646,7 +1662,7 @@ bool Value::eraseMetadata(unsigned KindID) {
   if (!HasMetadata)
     return false;
 
-  MDAttachments &Store = getContext().pImpl->ValueMetadata.find(this)->second;
+  MDAttachments &Store = metadataStore();
   bool Changed = Store.erase(KindID);
   if (Store.empty())
     clearMetadata();
@@ -1657,9 +1673,8 @@ void Value::eraseMetadataIf(function_ref<bool(unsigned, MDNode *)> Pred) {
   if (!HasMetadata)
     return;
 
-  auto &MetadataStore = getContext().pImpl->ValueMetadata;
-  MDAttachments &Info = MetadataStore.find(this)->second;
-  assert(!Info.empty() && "bit out of sync with hash table");
+  MDAttachments &Info = metadataStore();
+  assert(!Info.empty() && "bit out of sync with store");
   Info.remove_if([Pred](const MDAttachments::Attachment &I) {
     return Pred(I.MDKind, I.Node);
   });
@@ -1671,9 +1686,7 @@ void Value::eraseMetadataIf(function_ref<bool(unsigned, MDNode *)> Pred) {
 void Value::clearMetadata() {
   if (!HasMetadata)
     return;
-  assert(getContext().pImpl->ValueMetadata.count(this) &&
-         "bit out of sync with hash table");
-  getContext().pImpl->ValueMetadata.erase(this);
+  dropMetadataStore();
   HasMetadata = false;
 }
 
@@ -1819,7 +1832,7 @@ AAMDNodes Instruction::getAAMetadata() const {
   // Not using Instruction::hasMetadata() because we're not interested in
   // DebugInfoMetadata.
   if (Value::hasMetadata()) {
-    const MDAttachments &Info = getContext().pImpl->ValueMetadata.at(this);
+    const MDAttachments &Info = *Attachments;
     Result.TBAA = Info.lookup(LLVMContext::MD_tbaa);
     Result.TBAAStruct = Info.lookup(LLVMContext::MD_tbaa_struct);
     Result.Scope = Info.lookup(LLVMContext::MD_alias_scope);

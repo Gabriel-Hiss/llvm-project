@@ -44,6 +44,7 @@ class GlobalVariable;
 class InlineAsm;
 class Instruction;
 class LLVMContext;
+class MDAttachments;
 class MDNode;
 class Module;
 class ModuleSlotTracker;
@@ -641,6 +642,16 @@ protected:
   /// This is an internal function that must only be called after
   /// checking that `hasMetadata()` returns true.
   LLVM_ABI MDNode *getMetadataImpl(unsigned KindID) const;
+
+private:
+  /// The attachments of a value with metadata. An instruction keeps them in
+  /// itself; a global object in the context-wide map. Valid only while
+  /// HasMetadata is set.
+  MDAttachments &metadataStore() const;
+  /// The store of a value about to gain its first attachment.
+  MDAttachments &createMetadataStore();
+  /// Frees the store of a value that lost its last attachment.
+  void dropMetadataStore();
 
 public:
   /// Return true if this value is a swifterror value.
