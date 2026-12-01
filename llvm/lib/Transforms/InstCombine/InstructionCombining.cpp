@@ -3606,151 +3606,255 @@ static bool isRemovableWrite(CallBase &CB, Value *UsedV,
   return Dest && Dest->Ptr == UsedV;
 }
 
+static bool isDerivedFromAlloca(const Value *Ptr, const AllocaInst *AI) {
+  for (unsigned Depth = 0; Depth < 6 && Ptr; ++Depth) {
+    if (Ptr == AI)
+      return true;
+    const auto *I = dyn_cast<Instruction>(Ptr);
+    if (!I || !I->getParent())
+      return false;
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(I))
+      Ptr = GEP->getPointerOperand();
+    else if (isa<BitCastInst, AddrSpaceCastInst>(I))
+      Ptr = I->getOperand(0);
+    else
+      return false;
+  }
+  return false;
+}
+
+bool InstCombinerImpl::hasValidAllocaWitness(const AllocaInst &AI) {
+  auto It = AllocaWitnesses.find(&AI);
+  if (It == AllocaWitnesses.end())
+    return false;
+  const AllocaWitness &W = It->second;
+  Value *V1 = W.W1;
+  Value *P1 = W.P1;
+  if (V1 && P1 && isDerivedFromAlloca(P1, &AI)) {
+    if (auto *P2I = dyn_cast<PtrToIntInst>(V1)) {
+      if (P2I->getParent() && P2I->getOperand(0) == P1)
+        return true;
+    } else if (auto *CB = dyn_cast<CallBase>(V1)) {
+      if (CB->getParent() && !isa<IntrinsicInst>(CB) && !CB->onlyReadsMemory() &&
+          llvm::is_contained(CB->args(), P1) &&
+          !isRemovableWrite(*CB, P1, TLI))
+        return true;
+    } else if (auto *SI = dyn_cast<StoreInst>(V1)) {
+      auto *LI = dyn_cast_or_null<LoadInst>(static_cast<Value *>(W.W2));
+      Value *P2 = W.P2;
+      if (SI->getParent() && LI && LI->getParent() && P2 &&
+          SI->getPointerOperand() == P1 && LI->getPointerOperand() == P2 &&
+          isDerivedFromAlloca(P2, &AI))
+        return true;
+    }
+  }
+  AllocaWitnesses.erase(It);
+  return false;
+}
+
 static std::optional<ModRefInfo>
 isAllocSiteRemovable(Instruction *AI, SmallVectorImpl<WeakTrackingVH> &Users,
-                     const TargetLibraryInfo &TLI, bool KnowInit) {
-  SmallVector<Instruction*, 4> Worklist;
+                     const TargetLibraryInfo &TLI, bool KnowInit,
+                     InstCombinerImpl::AllocaWitness *OutWitness = nullptr) {
+  // Depth-first traversal over raw Instruction* avoids queuing thousands of
+  // GEP users (and registering WeakTrackingVHs in LLVMContext) before seeing
+  // the first conflicting load/store or escaping user.
+  struct Frame {
+    Instruction *PI;
+    Value::user_iterator It;
+    Value::user_iterator End;
+  };
+  SmallVector<Frame, 8> Stack;
+  SmallVector<Instruction *, 64> RawUsers;
   const std::optional<StringRef> Family = getAllocationFamily(AI, &TLI);
-  Worklist.push_back(AI);
+  const auto *AllocaAI = OutWitness ? dyn_cast<AllocaInst>(AI) : nullptr;
+  StoreInst *FirstStore = nullptr;
+  Value *FirstStorePtr = nullptr;
+  LoadInst *FirstLoad = nullptr;
+  Value *FirstLoadPtr = nullptr;
+  Stack.push_back({AI, AI->user_begin(), AI->user_end()});
   ModRefInfo Access = KnowInit ? ModRefInfo::NoModRef : ModRefInfo::Mod;
 
-  do {
-    Instruction *PI = Worklist.pop_back_val();
-    for (User *U : PI->users()) {
-      Instruction *I = cast<Instruction>(U);
-      switch (I->getOpcode()) {
-      default:
-        // Give up the moment we see something we can't handle.
-        return std::nullopt;
-
-      case Instruction::AddrSpaceCast:
-      case Instruction::BitCast:
-      case Instruction::GetElementPtr:
-        Users.emplace_back(I);
-        Worklist.push_back(I);
-        continue;
-
-      case Instruction::ICmp: {
-        ICmpInst *ICI = cast<ICmpInst>(I);
-        // We can fold eq/ne comparisons with null to false/true, respectively.
-        // We also fold comparisons in some conditions provided the alloc has
-        // not escaped (see isNeverEqualToUnescapedAlloc).
-        if (!ICI->isEquality())
-          return std::nullopt;
-        unsigned OtherIndex = (ICI->getOperand(0) == PI) ? 1 : 0;
-        if (!isNeverEqualToUnescapedAlloc(ICI->getOperand(OtherIndex), TLI, AI))
-          return std::nullopt;
-
-        // Do not fold compares to aligned_alloc calls, as they may have to
-        // return null in case the required alignment cannot be satisfied,
-        // unless we can prove that both alignment and size are valid.
-        auto AlignmentAndSizeKnownValid = [](CallBase *CB) {
-          // Check if alignment and size of a call to aligned_alloc is valid,
-          // that is alignment is a power-of-2 and the size is a multiple of the
-          // alignment.
-          const APInt *Alignment;
-          const APInt *Size;
-          return match(CB->getArgOperand(0), m_APInt(Alignment)) &&
-                 match(CB->getArgOperand(1), m_APInt(Size)) &&
-                 Alignment->isPowerOf2() && Size->urem(*Alignment).isZero();
-        };
-        auto *CB = dyn_cast<CallBase>(AI);
-        LibFunc TheLibFunc;
-        if (CB && TLI.getLibFunc(*CB->getCalledFunction(), TheLibFunc) &&
-            TLI.has(TheLibFunc) && TheLibFunc == LibFunc_aligned_alloc &&
-            !AlignmentAndSizeKnownValid(CB))
-          return std::nullopt;
-        Users.emplace_back(I);
-        continue;
-      }
-
-      case Instruction::Call:
-        // Ignore no-op and store intrinsics.
-        if (IntrinsicInst *II = dyn_cast<IntrinsicInst>(I)) {
-          switch (II->getIntrinsicID()) {
-          default:
-            return std::nullopt;
-
-          case Intrinsic::memmove:
-          case Intrinsic::memcpy:
-          case Intrinsic::memset: {
-            MemIntrinsic *MI = cast<MemIntrinsic>(II);
-            if (MI->isVolatile())
-              return std::nullopt;
-            // Note: this could also be ModRef, but we can still interpret that
-            // as just Mod in that case.
-            ModRefInfo NewAccess =
-                MI->getRawDest() == PI ? ModRefInfo::Mod : ModRefInfo::Ref;
-            if ((Access & ~NewAccess) != ModRefInfo::NoModRef)
-              return std::nullopt;
-            Access |= NewAccess;
-            [[fallthrough]];
-          }
-          case Intrinsic::assume:
-          case Intrinsic::invariant_start:
-          case Intrinsic::invariant_end:
-          case Intrinsic::lifetime_start:
-          case Intrinsic::lifetime_end:
-          case Intrinsic::objectsize:
-            Users.emplace_back(I);
-            continue;
-          case Intrinsic::launder_invariant_group:
-          case Intrinsic::strip_invariant_group:
-            Users.emplace_back(I);
-            Worklist.push_back(I);
-            continue;
-          }
-        }
-
-        if (Family && getFreedOperand(cast<CallBase>(I), &TLI) == PI &&
-            getAllocationFamily(I, &TLI) == Family) {
-          Users.emplace_back(I);
-          continue;
-        }
-
-        if (Family && getReallocatedOperand(cast<CallBase>(I)) == PI &&
-            getAllocationFamily(I, &TLI) == Family) {
-          Users.emplace_back(I);
-          Worklist.push_back(I);
-          continue;
-        }
-
-        if (!isRefSet(Access) &&
-            isRemovableWrite(*cast<CallBase>(I), PI, TLI)) {
-          Access |= ModRefInfo::Mod;
-          Users.emplace_back(I);
-          continue;
-        }
-
-        return std::nullopt;
-
-      case Instruction::Store: {
-        StoreInst *SI = cast<StoreInst>(I);
-        if (SI->isVolatile() || SI->getPointerOperand() != PI)
-          return std::nullopt;
-        if (isRefSet(Access))
-          return std::nullopt;
-        Access |= ModRefInfo::Mod;
-        Users.emplace_back(I);
-        continue;
-      }
-
-      case Instruction::Load: {
-        LoadInst *LI = cast<LoadInst>(I);
-        if (LI->isVolatile() || LI->getPointerOperand() != PI)
-          return std::nullopt;
-        if (isModSet(Access))
-          return std::nullopt;
-        Access |= ModRefInfo::Ref;
-        Users.emplace_back(I);
-        continue;
-      }
-      }
-      llvm_unreachable("missing a return?");
+  while (!Stack.empty()) {
+    Frame &Top = Stack.back();
+    if (Top.It == Top.End) {
+      Stack.pop_back();
+      continue;
     }
-  } while (!Worklist.empty());
+    Instruction *PI = Top.PI;
+    Instruction *I = cast<Instruction>(*Top.It++);
+    switch (I->getOpcode()) {
+    default:
+      if (AllocaAI && isa<PtrToIntInst>(I) &&
+          isDerivedFromAlloca(PI, AllocaAI)) {
+        OutWitness->P1 = PI;
+        OutWitness->W1 = I;
+      }
+      // Give up the moment we see something we can't handle.
+      return std::nullopt;
+
+    case Instruction::AddrSpaceCast:
+    case Instruction::BitCast:
+    case Instruction::GetElementPtr:
+      RawUsers.push_back(I);
+      Stack.push_back({I, I->user_begin(), I->user_end()});
+      continue;
+
+    case Instruction::ICmp: {
+      ICmpInst *ICI = cast<ICmpInst>(I);
+      // We can fold eq/ne comparisons with null to false/true, respectively.
+      // We also fold comparisons in some conditions provided the alloc has
+      // not escaped (see isNeverEqualToUnescapedAlloc).
+      if (!ICI->isEquality())
+        return std::nullopt;
+      unsigned OtherIndex = (ICI->getOperand(0) == PI) ? 1 : 0;
+      if (!isNeverEqualToUnescapedAlloc(ICI->getOperand(OtherIndex), TLI, AI))
+        return std::nullopt;
+
+      // Do not fold compares to aligned_alloc calls, as they may have to
+      // return null in case the required alignment cannot be satisfied,
+      // unless we can prove that both alignment and size are valid.
+      auto AlignmentAndSizeKnownValid = [](CallBase *CB) {
+        // Check if alignment and size of a call to aligned_alloc is valid,
+        // that is alignment is a power-of-2 and the size is a multiple of the
+        // alignment.
+        const APInt *Alignment;
+        const APInt *Size;
+        return match(CB->getArgOperand(0), m_APInt(Alignment)) &&
+               match(CB->getArgOperand(1), m_APInt(Size)) &&
+               Alignment->isPowerOf2() && Size->urem(*Alignment).isZero();
+      };
+      auto *CB = dyn_cast<CallBase>(AI);
+      LibFunc TheLibFunc;
+      if (CB && TLI.getLibFunc(*CB->getCalledFunction(), TheLibFunc) &&
+          TLI.has(TheLibFunc) && TheLibFunc == LibFunc_aligned_alloc &&
+          !AlignmentAndSizeKnownValid(CB))
+        return std::nullopt;
+      RawUsers.push_back(I);
+      continue;
+    }
+
+    case Instruction::Call:
+      // Ignore no-op and store intrinsics.
+      if (IntrinsicInst *II = dyn_cast<IntrinsicInst>(I)) {
+        switch (II->getIntrinsicID()) {
+        default:
+          return std::nullopt;
+
+        case Intrinsic::memmove:
+        case Intrinsic::memcpy:
+        case Intrinsic::memset: {
+          MemIntrinsic *MI = cast<MemIntrinsic>(II);
+          if (MI->isVolatile())
+            return std::nullopt;
+          // Note: this could also be ModRef, but we can still interpret that
+          // as just Mod in that case.
+          ModRefInfo NewAccess =
+              MI->getRawDest() == PI ? ModRefInfo::Mod : ModRefInfo::Ref;
+          if ((Access & ~NewAccess) != ModRefInfo::NoModRef)
+            return std::nullopt;
+          Access |= NewAccess;
+          [[fallthrough]];
+        }
+        case Intrinsic::assume:
+        case Intrinsic::invariant_start:
+        case Intrinsic::invariant_end:
+        case Intrinsic::lifetime_start:
+        case Intrinsic::lifetime_end:
+        case Intrinsic::objectsize:
+          RawUsers.push_back(I);
+          continue;
+        case Intrinsic::launder_invariant_group:
+        case Intrinsic::strip_invariant_group:
+          RawUsers.push_back(I);
+          Stack.push_back({I, I->user_begin(), I->user_end()});
+          continue;
+        }
+      }
+
+      if (Family && getFreedOperand(cast<CallBase>(I), &TLI) == PI &&
+          getAllocationFamily(I, &TLI) == Family) {
+        RawUsers.push_back(I);
+        continue;
+      }
+
+      if (Family && getReallocatedOperand(cast<CallBase>(I)) == PI &&
+          getAllocationFamily(I, &TLI) == Family) {
+        RawUsers.push_back(I);
+        Stack.push_back({I, I->user_begin(), I->user_end()});
+        continue;
+      }
+
+      if (!isRefSet(Access) &&
+          isRemovableWrite(*cast<CallBase>(I), PI, TLI)) {
+        Access |= ModRefInfo::Mod;
+        RawUsers.push_back(I);
+        continue;
+      }
+
+      if (AllocaAI) {
+        auto *CB = cast<CallBase>(I);
+        if (!isa<IntrinsicInst>(CB) && !CB->onlyReadsMemory() &&
+            llvm::is_contained(CB->args(), PI) &&
+            !isRemovableWrite(*CB, PI, TLI) &&
+            isDerivedFromAlloca(PI, AllocaAI)) {
+          OutWitness->P1 = PI;
+          OutWitness->W1 = CB;
+        }
+      }
+      return std::nullopt;
+
+    case Instruction::Store: {
+      StoreInst *SI = cast<StoreInst>(I);
+      if (SI->isVolatile() || SI->getPointerOperand() != PI)
+        return std::nullopt;
+      if (isRefSet(Access)) {
+        if (AllocaAI && FirstLoad && isDerivedFromAlloca(PI, AllocaAI)) {
+          OutWitness->P1 = PI;
+          OutWitness->W1 = SI;
+          OutWitness->P2 = FirstLoadPtr;
+          OutWitness->W2 = FirstLoad;
+        }
+        return std::nullopt;
+      }
+      if (AllocaAI && !FirstStore && isDerivedFromAlloca(PI, AllocaAI)) {
+        FirstStore = SI;
+        FirstStorePtr = PI;
+      }
+      Access |= ModRefInfo::Mod;
+      RawUsers.push_back(I);
+      continue;
+    }
+
+    case Instruction::Load: {
+      LoadInst *LI = cast<LoadInst>(I);
+      if (LI->isVolatile() || LI->getPointerOperand() != PI)
+        return std::nullopt;
+      if (isModSet(Access)) {
+        if (AllocaAI && FirstStore && isDerivedFromAlloca(PI, AllocaAI)) {
+          OutWitness->P1 = FirstStorePtr;
+          OutWitness->W1 = FirstStore;
+          OutWitness->P2 = PI;
+          OutWitness->W2 = LI;
+        }
+        return std::nullopt;
+      }
+      if (AllocaAI && !FirstLoad && isDerivedFromAlloca(PI, AllocaAI)) {
+        FirstLoad = LI;
+        FirstLoadPtr = PI;
+      }
+      Access |= ModRefInfo::Ref;
+      RawUsers.push_back(I);
+      continue;
+    }
+    }
+    llvm_unreachable("missing a return?");
+  }
 
   assert(Access != ModRefInfo::ModRef);
+  Users.reserve(Users.size() + RawUsers.size());
+  for (Instruction *I : RawUsers)
+    Users.emplace_back(I);
   return Access;
 }
 
@@ -3773,10 +3877,6 @@ Instruction *InstCombinerImpl::visitAllocSite(Instruction &MI) {
   // before each store.
   SmallVector<DbgVariableRecord *, 8> DVRs;
   std::unique_ptr<DIBuilder> DIB;
-  if (isa<AllocaInst>(MI)) {
-    findDbgUsers(&MI, DVRs);
-    DIB.reset(new DIBuilder(*MI.getModule(), /*AllowUnresolved=*/false));
-  }
 
   // Determine what getInitialValueOfAllocation would return without actually
   // allocating the result.
@@ -3797,9 +3897,19 @@ Instruction *InstCombinerImpl::visitAllocSite(Instruction &MI) {
       F.hasFnAttribute(Attribute::SanitizeAddress))
     KnowInitUndef = false;
 
-  auto Removable =
-      isAllocSiteRemovable(&MI, Users, TLI, KnowInitZero | KnowInitUndef);
+  AllocaWitness Witness;
+  auto *AllocaMI = dyn_cast<AllocaInst>(&MI);
+  auto Removable = isAllocSiteRemovable(
+      &MI, Users, TLI, KnowInitZero | KnowInitUndef,
+      AllocaMI ? &Witness : nullptr);
+  if (!Removable && AllocaMI && Witness.W1)
+    AllocaWitnesses[AllocaMI] = std::move(Witness);
   if (Removable) {
+    if (isa<AllocaInst>(MI)) {
+      findDbgUsers(&MI, DVRs);
+      if (!DVRs.empty())
+        DIB.reset(new DIBuilder(*MI.getModule(), /*AllowUnresolved=*/false));
+    }
     for (WeakTrackingVH &User : Users) {
       // Lowering all @llvm.objectsize and MTI calls first because they may use
       // a bitcast/GEP of the alloca we are removing.

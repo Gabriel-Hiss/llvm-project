@@ -856,6 +856,16 @@ public:
       return takeLog2(Op, /*Depth=*/0, AssumeNonZero, /*DoFold=*/true);
     return nullptr;
   }
+
+  /// Sound witness proving an AllocaInst can neither be replaced by a constant
+  /// memory copy nor removed as an unused allocation site while the witness
+  /// instructions remain live and derived from the alloca.
+  struct AllocaWitness {
+    WeakTrackingVH P1, W1;
+    WeakTrackingVH P2, W2;
+  };
+  SmallDenseMap<const AllocaInst *, AllocaWitness, 8> AllocaWitnesses;
+  bool hasValidAllocaWitness(const AllocaInst &AI);
 };
 
 class Negator final {

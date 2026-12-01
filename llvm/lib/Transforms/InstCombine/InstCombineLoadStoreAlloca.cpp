@@ -49,108 +49,132 @@ isOnlyCopiedFromConstantMemory(AAResults *AA, AllocaInst *V,
   // We track lifetime intrinsics as we encounter them.  If we decide to go
   // ahead and replace the value with the memory location, this lets the caller
   // quickly eliminate the markers.
+  // Traverse depth-first and check the visited cap eagerly on discovery so
+  // high-fanout allocas (thousands of GEP users) bail out immediately on the
+  // first incompatible store/call or once the cap is exceeded.
 
   using ValueAndIsOffset = PointerIntPair<Value *, 1, bool>;
-  SmallVector<ValueAndIsOffset, 32> Worklist;
+  struct Frame {
+    Value *Val;
+    bool IsOffset;
+    Value::use_iterator It;
+    Value::use_iterator End;
+  };
+  SmallVector<Frame, 32> Stack;
   SmallPtrSet<ValueAndIsOffset, 32> Visited;
-  Worklist.emplace_back(V, false);
-  while (!Worklist.empty()) {
-    ValueAndIsOffset Elem = Worklist.pop_back_val();
-    if (!Visited.insert(Elem).second)
+  Visited.insert(ValueAndIsOffset(V, false));
+  Stack.push_back({V, false, V->use_begin(), V->use_end()});
+  while (!Stack.empty()) {
+    Frame &Top = Stack.back();
+    if (Top.It == Top.End) {
+      Stack.pop_back();
       continue;
-    if (Visited.size() > MaxCopiedFromConstantUsers)
+    }
+    Use &U = *Top.It++;
+    const bool IsOffset = Top.IsOffset;
+    auto *I = cast<Instruction>(U.getUser());
+
+    if (auto *LI = dyn_cast<LoadInst>(I)) {
+      // Ignore non-volatile loads, they are always ok.
+      if (!LI->isSimple())
+        return false;
+      continue;
+    }
+
+    auto PushDerived = [&](Value *NextV, bool NextOffset) -> bool {
+      if (!Visited.insert(ValueAndIsOffset(NextV, NextOffset)).second)
+        return true;
+      if (Visited.size() > MaxCopiedFromConstantUsers)
+        return false;
+      Stack.push_back({NextV, NextOffset, NextV->use_begin(), NextV->use_end()});
+      return true;
+    };
+
+    if (isa<PHINode, SelectInst>(I)) {
+      // We set IsOffset=true, to forbid the memcpy from occurring after the
+      // phi: If one of the phi operands is not based on the alloca, we
+      // would incorrectly omit a write.
+      if (!PushDerived(I, true))
+        return false;
+      continue;
+    }
+    if (isa<BitCastInst, AddrSpaceCastInst>(I)) {
+      // If uses of the bitcast are ok, we are ok.
+      if (!PushDerived(I, IsOffset))
+        return false;
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+      // If the GEP has all zero indices, it doesn't offset the pointer. If it
+      // doesn't, it does.
+      if (!PushDerived(I, IsOffset || !GEP->hasAllZeroIndices()))
+        return false;
+      continue;
+    }
+
+    if (auto *Call = dyn_cast<CallBase>(I)) {
+      // If this is the function being called then we treat it like a load and
+      // ignore it.
+      if (Call->isCallee(&U))
+        continue;
+
+      unsigned DataOpNo = Call->getDataOperandNo(&U);
+      bool IsArgOperand = Call->isArgOperand(&U);
+
+      // Inalloca arguments are clobbered by the call.
+      if (IsArgOperand && Call->isInAllocaArgument(DataOpNo))
+        return false;
+
+      // If this call site doesn't modify the memory, then we know it is just
+      // a load (but one that potentially returns the value itself), so we can
+      // ignore it if we know that the value isn't captured.
+      bool NoCapture = Call->doesNotCapture(DataOpNo);
+      if (NoCapture &&
+          (Call->onlyReadsMemory() || Call->onlyReadsMemory(DataOpNo)))
+        continue;
+    }
+
+    // Lifetime intrinsics can be handled by the caller.
+    if (I->isLifetimeStartOrEnd()) {
+      assert(I->use_empty() && "Lifetime markers have no result to use!");
+      ToDelete.push_back(I);
+      continue;
+    }
+
+    // If this is isn't our memcpy/memmove, reject it as something we can't
+    // handle.
+    MemTransferInst *MI = dyn_cast<MemTransferInst>(I);
+    if (!MI)
       return false;
 
-    const auto [Value, IsOffset] = Elem;
-    for (auto &U : Value->uses()) {
-      auto *I = cast<Instruction>(U.getUser());
+    // If the transfer is volatile, reject it.
+    if (MI->isVolatile())
+      return false;
 
-      if (auto *LI = dyn_cast<LoadInst>(I)) {
-        // Ignore non-volatile loads, they are always ok.
-        if (!LI->isSimple()) return false;
-        continue;
-      }
+    // If the transfer is using the alloca as a source of the transfer, then
+    // ignore it since it is a load (unless the transfer is volatile).
+    if (U.getOperandNo() == 1)
+      continue;
 
-      if (isa<PHINode, SelectInst>(I)) {
-        // We set IsOffset=true, to forbid the memcpy from occurring after the
-        // phi: If one of the phi operands is not based on the alloca, we
-        // would incorrectly omit a write.
-        Worklist.emplace_back(I, true);
-        continue;
-      }
-      if (isa<BitCastInst, AddrSpaceCastInst>(I)) {
-        // If uses of the bitcast are ok, we are ok.
-        Worklist.emplace_back(I, IsOffset);
-        continue;
-      }
-      if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
-        // If the GEP has all zero indices, it doesn't offset the pointer. If it
-        // doesn't, it does.
-        Worklist.emplace_back(I, IsOffset || !GEP->hasAllZeroIndices());
-        continue;
-      }
+    // If we already have seen a copy, reject the second one.
+    if (TheCopy)
+      return false;
 
-      if (auto *Call = dyn_cast<CallBase>(I)) {
-        // If this is the function being called then we treat it like a load and
-        // ignore it.
-        if (Call->isCallee(&U))
-          continue;
+    // If the pointer has been offset from the start of the alloca, we can't
+    // safely handle this.
+    if (IsOffset)
+      return false;
 
-        unsigned DataOpNo = Call->getDataOperandNo(&U);
-        bool IsArgOperand = Call->isArgOperand(&U);
+    // If the memintrinsic isn't using the alloca as the dest, reject it.
+    if (U.getOperandNo() != 0)
+      return false;
 
-        // Inalloca arguments are clobbered by the call.
-        if (IsArgOperand && Call->isInAllocaArgument(DataOpNo))
-          return false;
+    // If the source of the memcpy/move is not constant, reject it.
+    if (isModSet(AA->getModRefInfoMask(MI->getSource())))
+      return false;
 
-        // If this call site doesn't modify the memory, then we know it is just
-        // a load (but one that potentially returns the value itself), so we can
-        // ignore it if we know that the value isn't captured.
-        bool NoCapture = Call->doesNotCapture(DataOpNo);
-        if (NoCapture &&
-            (Call->onlyReadsMemory() || Call->onlyReadsMemory(DataOpNo)))
-          continue;
-      }
-
-      // Lifetime intrinsics can be handled by the caller.
-      if (I->isLifetimeStartOrEnd()) {
-        assert(I->use_empty() && "Lifetime markers have no result to use!");
-        ToDelete.push_back(I);
-        continue;
-      }
-
-      // If this is isn't our memcpy/memmove, reject it as something we can't
-      // handle.
-      MemTransferInst *MI = dyn_cast<MemTransferInst>(I);
-      if (!MI)
-        return false;
-
-      // If the transfer is volatile, reject it.
-      if (MI->isVolatile())
-        return false;
-
-      // If the transfer is using the alloca as a source of the transfer, then
-      // ignore it since it is a load (unless the transfer is volatile).
-      if (U.getOperandNo() == 1)
-        continue;
-
-      // If we already have seen a copy, reject the second one.
-      if (TheCopy) return false;
-
-      // If the pointer has been offset from the start of the alloca, we can't
-      // safely handle this.
-      if (IsOffset) return false;
-
-      // If the memintrinsic isn't using the alloca as the dest, reject it.
-      if (U.getOperandNo() != 0) return false;
-
-      // If the source of the memcpy/move is not constant, reject it.
-      if (isModSet(AA->getModRefInfoMask(MI->getSource())))
-        return false;
-
-      // Otherwise, the transform is safe.  Remember the copy instruction.
-      TheCopy = MI;
-    }
+    // Otherwise, the transform is safe.  Remember the copy instruction.
+    TheCopy = MI;
   }
   return true;
 }
@@ -535,6 +559,12 @@ Instruction *InstCombinerImpl::visitAllocaInst(AllocaInst &AI) {
       }
     }
   }
+
+  // Fast path: if a cached witness (e.g. a live Store+Load pair or PtrToInt
+  // derived from AI) is still valid, neither isOnlyCopiedFromConstantMemory
+  // nor visitAllocSite can succeed.
+  if (hasValidAllocaWitness(AI))
+    return nullptr;
 
   // Check to see if this allocation is only modified by a memcpy/memmove from
   // a memory location whose alignment is equal to or exceeds that of the
