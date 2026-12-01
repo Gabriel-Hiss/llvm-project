@@ -28,9 +28,11 @@ namespace revenant {
 namespace {
 void provenance(Value *V, const Instruction &From) {
   if (auto *I = dyn_cast<Instruction>(V)) {
-    for (StringRef Kind : {"revenant.va", "revenant.opaque", "revenant.region"})
-      if (MDNode *MD = From.getMetadata(Kind))
-        I->setMetadata(Kind, MD);
+    if (From.hasMetadataOtherThanDebugLoc()) {
+      for (StringRef Kind : {"revenant.va", "revenant.opaque", "revenant.region"})
+        if (MDNode *MD = From.getMetadata(Kind))
+          I->setMetadata(Kind, MD);
+    }
     I->setDebugLoc(From.getDebugLoc());
   }
 }
@@ -147,33 +149,54 @@ struct Escape {
   // Only parked in a register slot nothing reads (see parkedUnread).
   bool Parked = false;
 };
+// Cached per-register-alloca summary for `parkedUnread`: avoids rescanning
+// thousands of loads and calling `isPotentiallyReachable` on loads shadowed
+// by an earlier store in their own basic block.
+struct RegParkInfo {
+  bool NonLoadStore = false;
+  SmallVector<LoadInst *, 8> ExposedLoads;
+  DenseSet<const StoreInst *> ReadInBlock;
+};
+
 // A frame address only parked in register slots no later load reads: the
 // frame pointer (`lea rbp, [rsp + 0x80]`) once the lifter has resolved every
 // rbp-relative access into a frame GEP. The prologue's load of the slot
 // comes before the store and the epilogue overwrites it, so the address
 // reaches no one. A load the store can reach without another store to the
 // slot first may see it (`lea rsp, [rbp + k]` in another block).
-bool parkedUnread(PtrToIntInst &P2I) {
+bool parkedUnread(PtrToIntInst &P2I,
+                  DenseMap<const AllocaInst *, RegParkInfo> &ParkCache) {
   for (User *U : P2I.users()) {
     auto *S = dyn_cast<StoreInst>(U);
     auto *Reg = S ? dyn_cast<AllocaInst>(S->getPointerOperand()) : nullptr;
     if (!Reg || S->getValueOperand() != &P2I || Reg->getName().contains("frame"))
       return false;
-    for (User *RU : Reg->users()) {
-      if (auto *St = dyn_cast<StoreInst>(RU); St && St->getPointerOperand() == Reg)
-        continue;
-      auto *L = dyn_cast<LoadInst>(RU);
-      if (!L)
-        return false;
-      if (!isPotentiallyReachable(S, L))
-        continue;
-      const StoreInst *Last = nullptr;
-      for (Instruction *P = L->getPrevNode(); P && !Last; P = P->getPrevNode())
-        if (auto *St = dyn_cast<StoreInst>(P); St && St->getPointerOperand() == Reg)
-          Last = St;
-      if (!Last || Last->getValueOperand() == &P2I)
-        return false;
+    auto [It, New] = ParkCache.try_emplace(Reg);
+    RegParkInfo &Info = It->second;
+    if (New) {
+      for (User *RU : Reg->users()) {
+        if (auto *St = dyn_cast<StoreInst>(RU); St && St->getPointerOperand() == Reg)
+          continue;
+        auto *L = dyn_cast<LoadInst>(RU);
+        if (!L) {
+          Info.NonLoadStore = true;
+          break;
+        }
+        const StoreInst *Last = nullptr;
+        for (Instruction *P = L->getPrevNode(); P && !Last; P = P->getPrevNode())
+          if (auto *St = dyn_cast<StoreInst>(P); St && St->getPointerOperand() == Reg)
+            Last = St;
+        if (!Last)
+          Info.ExposedLoads.push_back(L);
+        else
+          Info.ReadInBlock.insert(Last);
+      }
     }
+    if (Info.NonLoadStore || Info.ReadInBlock.contains(S))
+      return false;
+    for (LoadInst *L : Info.ExposedLoads)
+      if (isPotentiallyReachable(S, L))
+        return false;
   }
   return true;
 }
@@ -184,6 +207,7 @@ bool parkedUnread(PtrToIntInst &P2I) {
 bool collectFrame(Value *P, int64_t Offset, const DataLayout &DL,
                   SmallVectorImpl<Access> &Accesses,
                   SmallPtrSetImpl<Value *> &Seen,
+                  DenseMap<const AllocaInst *, RegParkInfo> &ParkCache,
                   SmallVectorImpl<Escape> *Escapes = nullptr) {
   if (!Seen.insert(P).second)
     return false;
@@ -195,7 +219,7 @@ bool collectFrame(Value *P, int64_t Offset, const DataLayout &DL,
         return false;
       int64_t Next;
       if (AddOverflow(Offset, O.getSExtValue(), Next) ||
-          !collectFrame(G, Next, DL, Accesses, Seen, Escapes))
+          !collectFrame(G, Next, DL, Accesses, Seen, ParkCache, Escapes))
         return false;
       continue;
     }
@@ -225,7 +249,7 @@ bool collectFrame(Value *P, int64_t Offset, const DataLayout &DL,
       if (auto *I = dyn_cast<Instruction>(U); I && I->use_empty() && !I->mayHaveSideEffects())
         continue;
       auto *P2I = dyn_cast<PtrToIntInst>(U);
-      Escapes->push_back({&Use, Offset, P2I && parkedUnread(*P2I)});
+      Escapes->push_back({&Use, Offset, P2I && parkedUnread(*P2I, ParkCache)});
       continue;
     } else {
       return false;
@@ -347,7 +371,8 @@ struct FrameObject {
 bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
                 bool AllowEscapes = false,
                 SmallVectorImpl<AllocaInst *> *ScalarSlots = nullptr,
-                SmallVectorImpl<AllocaInst *> *AllSlots = nullptr) {
+                SmallVectorImpl<AllocaInst *> *AllSlots = nullptr,
+                function_ref<DominatorTree &()> GetDT = nullptr) {
   auto *AT = dyn_cast<ArrayType>(Frame.getAllocatedType());
   if (!AT || !AT->getElementType()->isIntegerTy(8) ||
       !Frame.getName().contains("frame") || !Frame.isStaticAlloca())
@@ -356,7 +381,9 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
   SmallVector<Access, 32> A;
   SmallVector<Escape, 8> E;
   SmallPtrSet<Value *, 32> Seen;
-  if (!collectFrame(&Frame, 0, DL, A, Seen, AllowEscapes ? &E : nullptr) ||
+  DenseMap<const AllocaInst *, RegParkInfo> ParkCache;
+  if (!collectFrame(&Frame, 0, DL, A, Seen, ParkCache,
+                    AllowEscapes ? &E : nullptr) ||
       (A.empty() && E.empty()))
     return false;
   for (const Access &X : A)
@@ -408,7 +435,9 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
   if (!E.empty()) {
     // Orders fills and read-backs against the escapes (see
     // FilledThenReadBack); the IR does not change while objects are measured.
-    DominatorTree DT(*Frame.getFunction());
+    std::optional<DominatorTree> LocalDT;
+    DominatorTree &DT =
+        GetDT ? GetDT() : LocalDT.emplace(*Frame.getFunction());
     // Each escape joins the object it points into, or starts one.
     for (const Escape &X : E) {
       uint64_t At = X.Offset;
@@ -432,6 +461,9 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
     // The value each register or frame-slot load reads (see storedBefore),
     // computed once: the IR does not change while objects are measured.
     DenseMap<const LoadInst *, Value *> StoredCache;
+    // Cached load lists for register allocas so `reloads` does not repeatedly
+    // traverse thousands of users on big functions.
+    DenseMap<const AllocaInst *, SmallVector<LoadInst *, 16>> RegLoads;
     // An escaped object takes the write-only objects that directly follow
     // it (fields it initializes before handing it out), then reaches up to
     // the next object.
@@ -552,17 +584,22 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
         };
         // The loads that may read what S stored: a register's, or a frame
         // slot's.
-        auto reloads = [&](StoreInst *S) {
-          SmallVector<LoadInst *, 4> Out;
+        auto reloads = [&](StoreInst *S) -> ArrayRef<LoadInst *> {
           if (auto It = SlotOff.find(S); It != SlotOff.end()) {
             if (auto L = SlotLoads.find(It->second); L != SlotLoads.end())
-              Out.append(L->second.begin(), L->second.end());
-          } else if (auto *Reg = dyn_cast<AllocaInst>(S->getPointerOperand())) {
-            for (User *RU : Reg->users())
-              if (auto *L = dyn_cast<LoadInst>(RU))
-                Out.push_back(L);
+              return L->second;
+            return {};
           }
-          return Out;
+          if (auto *Reg = dyn_cast<AllocaInst>(S->getPointerOperand())) {
+            auto [It, New] = RegLoads.try_emplace(Reg);
+            if (New) {
+              for (User *RU : Reg->users())
+                if (auto *L = dyn_cast<LoadInst>(RU))
+                  It->second.push_back(L);
+            }
+            return It->second;
+          }
+          return {};
         };
         // The value V carries: through casts, register and frame-slot round
         // trips, and the lifter's `rep` count (`select i1 true, (mul rcx,
@@ -874,6 +911,28 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
     Objects = std::move(Merged);
   }
   IRBuilder<> Entry(&Frame);
+  // One function can hold several frames (a funclet's next to its
+  // parent's, a frame per inlined call): the frame alloca's name and
+  // address tell them apart. Compute the owner string and metadata kind IDs
+  // once per frame rather than per split slot.
+  LLVMContext &C = Frame.getContext();
+  MDString *OwnerMD = nullptr;
+  unsigned FrameOffKind = 0;
+  unsigned FrameSlotKind = 0;
+  ConstantAsMetadata *FrameSizeMD = nullptr;
+  if (AllSlots || !E.empty()) {
+    std::string Owner =
+        (Frame.getFunction()->getName() + "/" + Frame.getName()).str();
+    if (std::optional<uint64_t> VA = ir::getInstructionVA(Frame))
+      Owner += "@" + utohexstr(*VA);
+    OwnerMD = MDString::get(C, Owner);
+    if (AllSlots)
+      FrameOffKind = C.getMDKindID(FrameOffsetMD);
+    if (!E.empty()) {
+      FrameSlotKind = C.getMDKindID(FrameSlotMD);
+      FrameSizeMD = ConstantAsMetadata::get(Entry.getInt64(FrameSize));
+    }
+  }
   for (const FrameObject &O : Objects) {
     Type *Ty = O.Ty;
     if (!Ty && !O.Accesses.empty()) {
@@ -892,38 +951,29 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
     provenance(Slot, Frame);
     if (Scalar && ScalarSlots)
       ScalarSlots->push_back(Slot);
-    // One function can hold several frames (a funclet's next to its
-    // parent's, a frame per inlined call): the frame alloca's name and
-    // address tell them apart.
-    LLVMContext &C = Slot->getContext();
-    std::string Owner =
-        (Frame.getFunction()->getName() + "/" + Frame.getName()).str();
-    if (std::optional<uint64_t> VA = ir::getInstructionVA(Frame))
-      Owner += "@" + utohexstr(*VA);
+    ConstantAsMetadata *BeginMD =
+        (AllSlots || !E.empty())
+            ? ConstantAsMetadata::get(Entry.getInt64(O.Begin))
+            : nullptr;
     if (AllSlots) {
       AllSlots->push_back(Slot);
       // Where the slot sat in which frame, for `revenant-o0-slots` (see
       // mergeCopiedSlots), which drops the mark.
-      Slot->setMetadata(FrameOffsetMD,
-                        MDNode::get(C, {ConstantAsMetadata::get(Entry.getInt64(O.Begin)),
-                                        MDString::get(C, Owner)}));
+      Slot->setMetadata(FrameOffKind, MDNode::get(C, {BeginMD, OwnerMD}));
     }
     // An escape-split frame's object extents are inferred: mark each slot
     // with its frame, offset and the frame's size so the source stage can
     // rejoin the whole frame (`revenant.frame.slot` = !{frame owner,
     // offset, frame size}); later passes may drop the slots at its end.
     if (!E.empty())
-      Slot->setMetadata(
-          FrameSlotMD,
-          MDNode::get(C, {MDString::get(C, Owner),
-                          ConstantAsMetadata::get(Entry.getInt64(O.Begin)),
-                          ConstantAsMetadata::get(Entry.getInt64(FrameSize))}));
+      Slot->setMetadata(FrameSlotKind,
+                        MDNode::get(C, {OwnerMD, BeginMD, FrameSizeMD}));
     for (const Access *X : O.Accesses) {
       IRBuilder<> B(X->I);
       Value *P = Slot;
       if (uint64_t(X->Offset) != O.Begin)
         P = B.CreateGEP(B.getInt8Ty(), Slot,
-                       B.getInt64(uint64_t(X->Offset) - O.Begin));
+                        B.getInt64(uint64_t(X->Offset) - O.Begin));
       provenance(P, *X->I);
       if (X->U)
         X->U->set(P);
@@ -954,7 +1004,8 @@ bool splitFrame(AllocaInst &Frame, const DataLayout &DL,
     for (size_t J = 0; J < Dead.size();)
       if (Dead[J]->use_empty()) {
         Dead[J]->eraseFromParent();
-        Dead.erase(Dead.begin() + J);
+        Dead[J] = Dead.back();
+        Dead.pop_back();
         Progress = true;
       } else {
         ++J;
@@ -1776,8 +1827,11 @@ PreservedAnalyses FrameSlotsPass::run(Function &F,
       Frames.push_back(A);
   bool Changed = false;
   SmallVector<AllocaInst *, 16> Scalars;
+  auto GetDT = [&]() -> DominatorTree & {
+    return FAM.getResult<DominatorTreeAnalysis>(F);
+  };
   for (AllocaInst *A : Frames)
-    Changed |= splitFrame(*A, DL, /*AllowEscapes=*/true, &Scalars);
+    Changed |= splitFrame(*A, DL, /*AllowEscapes=*/true, &Scalars, nullptr, GetDT);
   if (!Changed)
     return PreservedAnalyses::all();
   // The scalars no escape reaches are compiler temporaries and spills, the
@@ -2096,7 +2150,11 @@ PreservedAnalyses UnoptimizedModulePass::run(Module &M, ModuleAnalysisManager &)
       F.addFnAttr("revenant.o0");
       Changed = true;
     }
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  if (!Changed)
+    return PreservedAnalyses::all();
+  PreservedAnalyses PA;
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
 }
 PreservedAnalyses UnoptimizedSlotsPass::run(Function &F,
                                             FunctionAnalysisManager &FAM) {
@@ -2106,6 +2164,7 @@ PreservedAnalyses UnoptimizedSlotsPass::run(Function &F,
   // The frame slots' accesses are ordinary memory again. Cleanup may split
   // a slot (SROA keeps the volatile flag, not the tag), so every stack
   // access counts: the lifter never makes one volatile itself.
+  unsigned O0Kind = 0;
   for (Instruction &I : instructions(F)) {
     if (auto *L = dyn_cast<LoadInst>(&I)) {
       if (L->isVolatile() && slotOffset(L->getPointerOperand(), DL).first)
@@ -2114,7 +2173,11 @@ PreservedAnalyses UnoptimizedSlotsPass::run(Function &F,
       if (S->isVolatile() && slotOffset(S->getPointerOperand(), DL).first)
         S->setVolatile(false);
     }
-    I.setMetadata("revenant.o0", nullptr);
+    if (I.hasMetadataOtherThanDebugLoc()) {
+      if (!O0Kind)
+        O0Kind = F.getContext().getMDKindID("revenant.o0");
+      I.setMetadata(O0Kind, nullptr);
+    }
   }
   // Unpin the slots. A store of an undefined register (`push` of a register
   // the function never set, which reserves stack) and a load nothing reads
@@ -2147,9 +2210,14 @@ PreservedAnalyses UnoptimizedSlotsPass::run(Function &F,
   // Outgoing stack arguments: the caller stores them right below the call;
   // the compiler's IR passes the value as an operand instead.
   SmallPtrSet<AllocaInst *, 8> ArgSlots;
+  unsigned StackArgKind = 0;
   for (Instruction &I : make_early_inc_range(instructions(F))) {
     auto *L = dyn_cast<LoadInst>(&I);
-    if (!L || !L->getMetadata("revenant.stackarg"))
+    if (!L || !L->hasMetadataOtherThanDebugLoc())
+      continue;
+    if (!StackArgKind)
+      StackArgKind = F.getContext().getMDKindID("revenant.stackarg");
+    if (!L->getMetadata(StackArgKind))
       continue;
     auto [Slot, Off] = slotOffset(L->getPointerOperand(), DL);
     if (!Slot || !closedSlot(*Slot))
@@ -2298,16 +2366,22 @@ PreservedAnalyses UnoptimizedSlotsPass::run(Function &F,
   return PreservedAnalyses::none();
 }
 PreservedAnalyses LiftNormalizePass::run(Function &F,
-                                         FunctionAnalysisManager &) {
+                                         FunctionAnalysisManager &FAM) {
   if (F.isDeclaration())
     return PreservedAnalyses::all();
   const DataLayout &DL = F.getDataLayout();
   bool Changed = false;
   DenseMap<Value *, PHINode *> PointerPhis;
-  SmallVector<AllocaInst *, 16> Frames;
+  SmallVector<AllocaInst *, 4> Frames;
+  bool AnyAlloca = false;
   for (Instruction &I : F.getEntryBlock())
-    if (auto *A = dyn_cast<AllocaInst>(&I))
-      Frames.push_back(A);
+    if (auto *A = dyn_cast<AllocaInst>(&I)) {
+      AnyAlloca = true;
+      if (auto *AT = dyn_cast<ArrayType>(A->getAllocatedType());
+          AT && AT->getElementType()->isIntegerTy(8) &&
+          A->getName().contains("frame") && A->isStaticAlloca())
+        Frames.push_back(A);
+    }
   // An unoptimized function keeps its frame: every slot becomes its own
   // alloca (escaped ones too) and its accesses survive cleanup, as the
   // compiler's -O0 IR keeps one alloca per variable. The first run sees the
@@ -2315,19 +2389,22 @@ PreservedAnalyses LiftNormalizePass::run(Function &F,
   // decided as a whole by the driver, which sets the attribute before
   // cleanup (lib/CAPI/Unoptimized.h).
   bool Unoptimized = F.hasFnAttribute("revenant.o0");
-  if (!Unoptimized && !Frames.empty() && !isRustModule(*F.getParent()) && spillsArguments(F)) {
+  if (!Unoptimized && AnyAlloca && !isRustModule(*F.getParent()) && spillsArguments(F)) {
     F.addFnAttr("revenant.o0");
     Unoptimized = true;
   }
+  auto GetDT = [&]() -> DominatorTree & {
+    return FAM.getResult<DominatorTreeAnalysis>(F);
+  };
   SmallVector<AllocaInst *, 16> Slots;
   for (AllocaInst *A : Frames)
-    Changed |= Unoptimized ? splitFrame(*A, DL, /*AllowEscapes=*/true, nullptr, &Slots)
-                           : splitFrame(*A, DL);
+    Changed |= Unoptimized ? splitFrame(*A, DL, /*AllowEscapes=*/true, nullptr, &Slots, GetDT)
+                           : splitFrame(*A, DL, false, nullptr, nullptr, GetDT);
   for (AllocaInst *S : Slots)
     markUnoptimizedSlot(*S);
-  for (Instruction &I : make_early_inc_range(instructions(F)))
-    if (auto *P = dyn_cast<PHINode>(&I))
-      Changed |= narrowPhi(*P);
+  for (BasicBlock &BB : F)
+    for (PHINode &P : make_early_inc_range(BB.phis()))
+      Changed |= narrowPhi(P);
   // `gep (inttoptr reg), (ptrtoint @g)`: an earlier run took the register
   // as the base before the symbol was known (SROA folded it in later).
   // The symbol is the object; the register is the index.
@@ -2383,6 +2460,10 @@ PreservedAnalyses LiftNormalizePass::run(Function &F,
   for (Instruction &I : make_early_inc_range(instructions(F)))
     if (auto *G = dyn_cast<GetElementPtrInst>(&I))
       Changed |= typeGEP(*G, DL);
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  if (!Changed)
+    return PreservedAnalyses::all();
+  PreservedAnalyses PA;
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
 }
 } // namespace revenant
