@@ -13,6 +13,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "revenant/Core/Program.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -23,12 +24,15 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Endian.h"
 
@@ -1070,33 +1074,83 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
   std::vector<LibraryMatch> Matches;
   if (!P.Img)
     return Matches;
-  for (const auto &[Start, Record] : P.Functions) {
-    // A function with cold chunks elsewhere (libcpmt's `~_Lockit` jumps to
-    // `LeaveCriticalSection(&_Lock0)` placed far away) matches by its
-    // entry chunk: in the object the jump to the cold block is a masked
-    // relocation, so the record holds exactly that chunk.
-    if (Record.Chunks.empty() || Record.Chunks[0].first != Start)
-      continue;
-    uint64_t Size = Record.Chunks[0].second - Start;
-    if (Size > SIZE_MAX)
-      continue;
-    auto Raw = P.Img->dataAt(Start, static_cast<size_t>(Size));
-    if (Raw.size() != Size)
-      continue;
-    uint64_t RawPrefix = 0;
-    for (unsigned B = 0; B < 8 && B < Size; ++B)
-      RawPrefix |= uint64_t(Raw[B]) << (8 * B);
-    const uint64_t InSize =
-        Size >= 8 ? ~uint64_t(0) : (uint64_t(1) << (8 * Size)) - 1;
-    // The object's section may pad past the next 16-byte boundary (ucrt's
-    // `_free_base`: 60 code bytes, 20 of int3); every byte past the image
-    // function must be padding.
-    for (auto It = BySize.lower_bound(Size);
-         It != BySize.end() && It->first - Size <= 63; ++It) {
-      for (uint32_t Index : It->second) {
-        const Prefix &Pre = Prefixes[Index];
-        if ((RawPrefix ^ Pre.Bytes) & Pre.Mask & InSize)
+
+  // Flatten each size bucket into contiguous (Bytes, Mask, Index) entries
+  // partitioned by byte 0 (0..255, plus 256 for masked byte 0). Small sizes
+  // (<= 4096) get O(1) bitset-accelerated lookup over [Size, Size+63].
+  struct FlatEntry {
+    uint64_t Bytes;
+    uint64_t Mask;
+    uint32_t Index;
+  };
+  struct SizeBucket {
+    uint64_t Size = 0;
+    std::vector<FlatEntry> Entries;
+    uint32_t Off[258] = {};
+  };
+  constexpr uint64_t FastSizeLimit = 4096;
+  constexpr size_t FastSlots = FastSizeLimit + 64;
+  std::vector<SizeBucket> Buckets;
+  Buckets.reserve(BySize.size());
+  std::vector<int32_t> SmallBucketIdx(FastSlots, -1);
+  std::vector<uint64_t> SmallMask((FastSlots + 63) / 64, 0);
+  size_t LargeStartIdx = 0;
+  for (const auto &[RecordSize, Indices] : BySize) {
+    SizeBucket B;
+    B.Size = RecordSize;
+    uint32_t Counts[257] = {};
+    for (uint32_t Index : Indices) {
+      const Prefix &Pre = Prefixes[Index];
+      unsigned Key = (Pre.Mask & 0xffu) ? static_cast<unsigned>(Pre.Bytes & 0xffu) : 256u;
+      ++Counts[Key];
+    }
+    uint32_t Pos = 0;
+    for (unsigned K = 0; K < 257; ++K) {
+      B.Off[K] = Pos;
+      Pos += Counts[K];
+    }
+    B.Off[257] = Pos;
+    B.Entries.resize(Pos);
+    uint32_t Cursor[257];
+    std::memcpy(Cursor, B.Off, sizeof(Cursor));
+    for (uint32_t Index : Indices) {
+      const Prefix &Pre = Prefixes[Index];
+      unsigned Key = (Pre.Mask & 0xffu) ? static_cast<unsigned>(Pre.Bytes & 0xffu) : 256u;
+      B.Entries[Cursor[Key]++] = {Pre.Bytes, Pre.Mask, Index};
+    }
+    int32_t BIdx = static_cast<int32_t>(Buckets.size());
+    if (RecordSize < FastSlots) {
+      SmallBucketIdx[static_cast<size_t>(RecordSize)] = BIdx;
+      SmallMask[static_cast<size_t>(RecordSize) >> 6] |=
+          uint64_t(1) << (RecordSize & 63u);
+    }
+    Buckets.push_back(std::move(B));
+  }
+  while (LargeStartIdx < Buckets.size() &&
+         Buckets[LargeStartIdx].Size <= FastSizeLimit)
+    ++LargeStartIdx;
+
+  std::vector<const std::pair<const Va, FuncRecord> *> FnList;
+  FnList.reserve(P.Functions.size());
+  for (const auto &Entry : P.Functions)
+    FnList.push_back(&Entry);
+  unsigned HW = std::max(1u, std::thread::hardware_concurrency());
+  if (const char *V = std::getenv("REVENANT_THREADS"))
+    HW = std::max(1u, static_cast<unsigned>(std::atoi(V)));
+  const unsigned Threads =
+      FnList.size() >= 1024 ? std::min<unsigned>(HW, 20u) : 1u;
+
+  auto checkBucket = [&](const SizeBucket &B, Va Start, const FuncRecord &Record,
+                         ArrayRef<uint8_t> Raw, uint64_t Size,
+                         uint64_t RawPrefix, uint64_t InSize,
+                         std::vector<LibraryMatch> &Out) {
+    SmallVector<uint32_t, 4> Hits;
+    auto scanSlice = [&](uint32_t Lo, uint32_t Hi) {
+      for (uint32_t K = Lo; K < Hi; ++K) {
+        const FlatEntry &E = B.Entries[K];
+        if ((RawPrefix ^ E.Bytes) & E.Mask & InSize)
           continue;
+        const uint32_t Index = E.Index;
         const LibraryFunction &F = DB.Functions[Index];
         if (F.Size != F.Bytes.size())
           continue;
@@ -1125,9 +1179,105 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
           }
         }
         if (Equal)
-          Matches.push_back({Start, Index});
+          Hits.push_back(Index);
+      }
+    };
+    if (Size == 0) {
+      scanSlice(0, static_cast<uint32_t>(B.Entries.size()));
+    } else {
+      unsigned FirstByte = static_cast<unsigned>(Raw[0]);
+      scanSlice(B.Off[FirstByte], B.Off[FirstByte + 1]);
+      if (B.Off[256] < B.Off[257])
+        scanSlice(B.Off[256], B.Off[257]);
+    }
+    if (Hits.size() > 1)
+      std::sort(Hits.begin(), Hits.end());
+    for (uint32_t Index : Hits)
+      Out.push_back({Start, Index});
+  };
+
+  auto matchExactRange = [&](size_t Begin, size_t End,
+                             std::vector<LibraryMatch> &Out) {
+    for (size_t Fi = Begin; Fi < End; ++Fi) {
+      const Va Start = FnList[Fi]->first;
+      const FuncRecord &Record = FnList[Fi]->second;
+      // A function with cold chunks elsewhere (libcpmt's `~_Lockit` jumps to
+      // `LeaveCriticalSection(&_Lock0)` placed far away) matches by its
+      // entry chunk: in the object the jump to the cold block is a masked
+      // relocation, so the record holds exactly that chunk.
+      if (Record.Chunks.empty() || Record.Chunks[0].first != Start)
+        continue;
+      uint64_t Size = Record.Chunks[0].second - Start;
+      if (Size > SIZE_MAX)
+        continue;
+      auto Raw = P.Img->dataAt(Start, static_cast<size_t>(Size));
+      if (Raw.size() != Size)
+        continue;
+      uint64_t RawPrefix = 0;
+      for (unsigned B = 0; B < 8 && B < Size; ++B)
+        RawPrefix |= uint64_t(Raw[B]) << (8 * B);
+      const uint64_t InSize =
+          Size >= 8 ? ~uint64_t(0) : (uint64_t(1) << (8 * Size)) - 1;
+      // The object's section may pad past the next 16-byte boundary (ucrt's
+      // `_free_base`: 60 code bytes, 20 of int3); every byte past the image
+      // function must be padding.
+      if (Size <= FastSizeLimit) {
+        size_t Word = static_cast<size_t>(Size) >> 6;
+        unsigned Bit = static_cast<unsigned>(Size & 63u);
+        uint64_t W0 = SmallMask[Word] >> Bit;
+        while (W0) {
+          unsigned Off = llvm::countr_zero(W0);
+          size_t S = static_cast<size_t>(Size) + Off;
+          checkBucket(Buckets[SmallBucketIdx[S]], Start, Record, Raw, Size,
+                      RawPrefix, InSize, Out);
+          W0 &= W0 - 1;
+        }
+        if (Bit != 0 && Word + 1 < SmallMask.size()) {
+          uint64_t W1 = SmallMask[Word + 1] & ((uint64_t(1) << Bit) - 1);
+          size_t Base = (Word + 1) << 6;
+          while (W1) {
+            unsigned Off = llvm::countr_zero(W1);
+            size_t S = Base + Off;
+            checkBucket(Buckets[SmallBucketIdx[S]], Start, Record, Raw, Size,
+                        RawPrefix, InSize, Out);
+            W1 &= W1 - 1;
+          }
+        }
+      } else {
+        auto It = std::lower_bound(
+            Buckets.begin() + LargeStartIdx, Buckets.end(), Size,
+            [](const SizeBucket &B, uint64_t S) { return B.Size < S; });
+        for (; It != Buckets.end() && It->Size - Size <= 63; ++It)
+          checkBucket(*It, Start, Record, Raw, Size, RawPrefix, InSize, Out);
       }
     }
+  };
+  if (Threads <= 1) {
+    matchExactRange(0, FnList.size(), Matches);
+  } else {
+    constexpr size_t Block = 256;
+    const size_t NumChunks = (FnList.size() + Block - 1) / Block;
+    std::vector<std::vector<LibraryMatch>> Parts(NumChunks);
+    std::atomic<size_t> Next{0};
+    auto Worker = [&] {
+      for (;;) {
+        size_t C = Next.fetch_add(1, std::memory_order_relaxed);
+        if (C >= NumChunks)
+          break;
+        size_t Lo = C * Block;
+        size_t Hi = std::min(FnList.size(), Lo + Block);
+        matchExactRange(Lo, Hi, Parts[C]);
+      }
+    };
+    std::vector<std::thread> Workers;
+    Workers.reserve(Threads - 1);
+    for (unsigned W = 1; W < Threads; ++W)
+      Workers.emplace_back(Worker);
+    Worker();
+    for (std::thread &W : Workers)
+      W.join();
+    for (auto &Part : Parts)
+      Matches.insert(Matches.end(), Part.begin(), Part.end());
   }
   // Hand-written CRT objects (vcruntime memset/memcpy/strcmp) put several
   // labels in one section: the database holds each label's bytes, while
@@ -1154,10 +1304,17 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
            StringRef(F.Archive).ends_with_insensitive(".lib") &&
            Member.equals_insensitive(F.Name);
   };
-  // The records eligible as a prefix, by size: which records qualify does
-  // not depend on the function, and a binary with hundreds of thousands of
-  // functions (backupD) would otherwise filter the whole database for each.
-  std::vector<uint32_t> PrefixRecords;
+  // The records eligible as a prefix, by size and first byte: which records
+  // qualify does not depend on the function, and a binary with hundreds of
+  // thousands of functions (backupD) would otherwise filter the whole database
+  // for each.
+  struct PrefixRec {
+    uint64_t Bytes;
+    uint64_t Mask;
+    uint64_t Size;
+    uint32_t Index;
+  };
+  std::vector<PrefixRec> PrefixByFirst[257];
   for (const auto &[RecordSize, Indices] : BySize)
     for (uint32_t Index : Indices) {
       const LibraryFunction &F = DB.Functions[Index];
@@ -1167,47 +1324,98 @@ std::vector<LibraryMatch> matchLibraryFunctions(const Program &P,
            (F.Size - F.MaskedRelocations.size() < LongPrefixBytes ||
             !StringRef(F.Archive).contains_insensitive("libucrt"))))
         continue;
-      PrefixRecords.push_back(Index);
+      const Prefix &Pre = Prefixes[Index];
+      unsigned Key =
+          (Pre.Mask & 0xffu) ? static_cast<unsigned>(Pre.Bytes & 0xffu) : 256u;
+      PrefixByFirst[Key].push_back({Pre.Bytes, Pre.Mask, F.Size, Index});
     }
-  std::set<Va> Named;
+  DenseSet<uint64_t> Named;
+  Named.reserve(Matches.size());
   for (const LibraryMatch &M : Matches)
-    Named.insert(M.Start);
-  for (const auto &[Start, Record] : P.Functions) {
-    if (Named.count(Start) || Record.Chunks.empty() ||
-        Record.Chunks[0].first != Start)
-      continue;
-    uint64_t Size = Record.Chunks[0].second - Start;
-    auto Raw = P.Img->dataAt(Start, static_cast<size_t>(Size));
-    uint64_t RawPrefix = 0;
-    for (unsigned B = 0; B < 8 && B < Raw.size(); ++B)
-      RawPrefix |= uint64_t(Raw[B]) << (8 * B);
-    std::optional<uint32_t> Found;
-    bool Ambiguous = false;
-    for (uint32_t Index : PrefixRecords) {
-      const LibraryFunction &F = DB.Functions[Index];
-      if (F.Size >= Size)
-        break;
-      if (F.Size > Raw.size())
+    if (M.Start.Value != ~0ULL && M.Start.Value != ~1ULL)
+      Named.insert(M.Start.Value);
+  auto matchPrefixRange = [&](size_t Begin, size_t End,
+                              std::vector<LibraryMatch> &Out) {
+    for (size_t Fi = Begin; Fi < End; ++Fi) {
+      const Va Start = FnList[Fi]->first;
+      const FuncRecord &Record = FnList[Fi]->second;
+      if (Named.count(Start.Value) || Record.Chunks.empty() ||
+          Record.Chunks[0].first != Start)
         continue;
-      // Every eligible record holds at least 16 bytes, so its whole
-      // eight-byte prefix lies inside the function.
-      if ((RawPrefix ^ Prefixes[Index].Bytes) & Prefixes[Index].Mask)
+      uint64_t Size = Record.Chunks[0].second - Start;
+      if (Size <= MinPrefixBytes)
         continue;
-      bool Equal = true;
-      for (uint64_t I = 0; I < F.Size && Equal; ++I)
-        if (!std::binary_search(F.MaskedRelocations.begin(),
-                                F.MaskedRelocations.end(),
-                                static_cast<uint32_t>(I)))
-          Equal = Raw[I] == F.Bytes[I];
-      if (!Equal)
+      auto Raw = P.Img->dataAt(Start, static_cast<size_t>(Size));
+      if (Raw.empty())
         continue;
-      if (Found && DB.Functions[*Found].Name != F.Name)
-        Ambiguous = true;
-      if (!Found || F.Size > DB.Functions[*Found].Size)
-        Found = Index;
+      const auto &Bucket = PrefixByFirst[static_cast<unsigned>(Raw[0])];
+      const auto &Wild = PrefixByFirst[256];
+      if (Bucket.empty() && Wild.empty())
+        continue;
+      uint64_t RawPrefix = 0;
+      for (unsigned B = 0; B < 8 && B < Raw.size(); ++B)
+        RawPrefix |= uint64_t(Raw[B]) << (8 * B);
+      std::optional<uint32_t> Found;
+      bool Ambiguous = false;
+      auto scanPrefixes = [&](const std::vector<PrefixRec> &List) {
+        for (const PrefixRec &Rec : List) {
+          if (Rec.Size >= Size)
+            break;
+          if (Rec.Size > Raw.size())
+            continue;
+          // Every eligible record holds at least 16 bytes, so its whole
+          // eight-byte prefix lies inside the function.
+          if ((RawPrefix ^ Rec.Bytes) & Rec.Mask)
+            continue;
+          const LibraryFunction &F = DB.Functions[Rec.Index];
+          bool Equal = true;
+          for (uint64_t I = 0; I < F.Size && Equal; ++I)
+            if (!std::binary_search(F.MaskedRelocations.begin(),
+                                    F.MaskedRelocations.end(),
+                                    static_cast<uint32_t>(I)))
+              Equal = Raw[I] == F.Bytes[I];
+          if (!Equal)
+            continue;
+          if (Found && DB.Functions[*Found].Name != F.Name)
+            Ambiguous = true;
+          if (!Found || F.Size > DB.Functions[*Found].Size ||
+              (F.Size == DB.Functions[*Found].Size && Rec.Index < *Found))
+            Found = Rec.Index;
+        }
+      };
+      scanPrefixes(Bucket);
+      if (!Wild.empty())
+        scanPrefixes(Wild);
+      if (Found && !Ambiguous)
+        Out.push_back({Start, *Found});
     }
-    if (Found && !Ambiguous)
-      Matches.push_back({Start, *Found});
+  };
+  if (Threads <= 1) {
+    matchPrefixRange(0, FnList.size(), Matches);
+  } else {
+    constexpr size_t Block = 256;
+    const size_t NumChunks = (FnList.size() + Block - 1) / Block;
+    std::vector<std::vector<LibraryMatch>> Parts(NumChunks);
+    std::atomic<size_t> Next{0};
+    auto Worker = [&] {
+      for (;;) {
+        size_t C = Next.fetch_add(1, std::memory_order_relaxed);
+        if (C >= NumChunks)
+          break;
+        size_t Lo = C * Block;
+        size_t Hi = std::min(FnList.size(), Lo + Block);
+        matchPrefixRange(Lo, Hi, Parts[C]);
+      }
+    };
+    std::vector<std::thread> Workers;
+    Workers.reserve(Threads - 1);
+    for (unsigned W = 1; W < Threads; ++W)
+      Workers.emplace_back(Worker);
+    Worker();
+    for (std::thread &W : Workers)
+      W.join();
+    for (auto &Part : Parts)
+      Matches.insert(Matches.end(), Part.begin(), Part.end());
   }
   return Matches;
 }
