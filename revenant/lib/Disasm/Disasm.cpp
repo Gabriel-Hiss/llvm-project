@@ -113,39 +113,44 @@ static std::optional<Instr> decodeAt(const MCDisassembler &Dis,
   Instr Out;
   Out.Addr = Addr;
   Out.Size = (uint32_t)Size;
-  Out.Inst = Inst;
 
-  if (MIA.isReturn(Inst))
+  const unsigned Opc = Inst.getOpcode();
+  const MCInstrDesc &Desc = MII.get(Opc);
+  if (Desc.isReturn())
     Out.Flow = FlowKind::Return;
-  else if (MIA.isCall(Inst))
+  else if (Desc.isCall())
     Out.Flow = FlowKind::Call;
-  else if (MIA.isUnconditionalBranch(Inst))
-    Out.Flow = MIA.isIndirectBranch(Inst) ? FlowKind::IndirectBranch
-                                        : FlowKind::Branch;
-  else if (MIA.isConditionalBranch(Inst))
+  else if (Desc.isUnconditionalBranch())
+    Out.Flow = Desc.isIndirectBranch() ? FlowKind::IndirectBranch
+                                       : FlowKind::Branch;
+  else if (Desc.isConditionalBranch())
     Out.Flow = FlowKind::CondBranch;
-  else if (MIA.isIndirectBranch(Inst))
+  else if (Desc.isIndirectBranch())
     Out.Flow = FlowKind::IndirectBranch;
-  else if (MIA.isBarrier(Inst))
+  else if (Desc.isBarrier())
     Out.Flow = FlowKind::Trap;
 
   uint64_t Target = 0;
-  if ((MIA.isBranch(Inst) || MIA.isCall(Inst)) &&
+  if ((Desc.isBranch() || Desc.isCall()) &&
       MIA.evaluateBranch(Inst, Addr.Value, Size, Target)) {
     Out.HasTarget = true;
     Out.Target = Va(Target);
   }
-  if (auto MemAddr =
-          MIA.evaluateMemoryOperandAddress(Inst, &STI, Addr.Value, Size)) {
-    Out.HasMemTarget = true;
-    Out.MemTarget = Va(*MemAddr);
+  if (X86II::getMemoryOperandNo(Desc.TSFlags) >= 0 || Opc == X86::LEA64r ||
+      Opc == X86::LEA64_32r || Opc == X86::LEA32r || Opc == X86::LEA16r) {
+    if (auto MemAddr =
+            MIA.evaluateMemoryOperandAddress(Inst, &STI, Addr.Value, Size)) {
+      Out.HasMemTarget = true;
+      Out.MemTarget = Va(*MemAddr);
+    }
   }
   // A `3E` prefix on an indirect call/jmp is CET `notrack`; the decoder
   // keeps it as a segment override that the printer then drops.
   if (Bytes[0] == 0x3E &&
       (Out.Flow == FlowKind::IndirectBranch ||
        (Out.Flow == FlowKind::Call && !Out.HasTarget)))
-    Out.Inst.setFlags(Out.Inst.getFlags() | X86::IP_HAS_NOTRACK);
+    Inst.setFlags(Inst.getFlags() | X86::IP_HAS_NOTRACK);
+  Out.Inst = std::move(Inst);
   return Out;
 }
 
@@ -161,17 +166,16 @@ decodeWithPrefixes(const MCDisassembler &Dis, const MCInstrAnalysis &MIA,
     return std::nullopt;
 
   unsigned Flag = 0;
-  StringRef Name = MII.getName(Prefix->Inst.getOpcode());
-  if (Name == "LOCK_PREFIX")
-    Flag = X86::IP_HAS_LOCK;
-  else if (Name == "REP_PREFIX")
-    Flag = X86::IP_HAS_REPEAT;
-  else if (Name == "REPNE_PREFIX")
-    Flag = X86::IP_HAS_REPEAT_NE;
-  else if (Name == "DATA16_PREFIX")
-    Flag = X86::IP_HAS_OP_SIZE;
-  else if (Name == "REX64_PREFIX")
-    Flag = X86::IP_USE_REX;
+  if (Prefix->Size == 1) {
+    switch (Prefix->Inst.getOpcode()) {
+    case X86::LOCK_PREFIX:   Flag = X86::IP_HAS_LOCK; break;
+    case X86::REP_PREFIX:    Flag = X86::IP_HAS_REPEAT; break;
+    case X86::REPNE_PREFIX:  Flag = X86::IP_HAS_REPEAT_NE; break;
+    case X86::DATA16_PREFIX: Flag = X86::IP_HAS_OP_SIZE; break;
+    case X86::REX64_PREFIX:  Flag = X86::IP_USE_REX; break;
+    default: break;
+    }
+  }
   if (Flag == 0 || Prefix->Size >= Bytes.size())
     return Prefix;
 

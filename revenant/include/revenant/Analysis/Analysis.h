@@ -54,6 +54,8 @@ std::optional<Va> nearTarget(const Instr &I);
 /// owned `Function` (blocks, edges, switch payloads). Mirrors
 /// `Program::materialize`. `R` must come from `P`.
 Function materialize(const Program &P, const FuncRecord &R);
+/// Same as above, reusing an existing `Disasm` instead of creating one per call.
+Function materialize(const Program &P, const FuncRecord &R, const Disasm &Dis);
 
 /// The full `Function` for `Start`, re-decoded. Mirrors
 /// `Program::function`.

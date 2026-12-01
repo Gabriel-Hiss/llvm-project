@@ -2,6 +2,8 @@
 #include "revenant/Analysis/Padding.h"
 #include "revenant/Analysis/JumpTable.h"
 
+#include "llvm/ADT/DenseSet.h"
+
 #include <algorithm>
 #include <deque>
 #include <set>
@@ -33,9 +35,11 @@ struct Builder {
   Function F;
   std::deque<Va> Queue;
   std::set<Va> Leaders;
-  std::set<Va> Decoded;
-  std::set<Va> InstrStarts;
-  std::map<Va, Va> InstrRanges;
+  llvm::SmallDenseSet<uint64_t, 16> Decoded;
+  llvm::SmallDenseSet<uint64_t, 32> InstrStarts;
+  mutable std::map<Va, Va> InstrRanges;
+  mutable size_t InstrRangesCount = 0;
+  const std::vector<Range> *OwnPdataGroup = nullptr;
   std::vector<Va> LeaTargets;
   std::vector<Va> RipRefs;
   std::vector<Va> ForeignTargets;
@@ -65,6 +69,8 @@ struct Builder {
     F.End = Start;
     auto P = Pdata.find(Start);
     F.HasPdata = P != Pdata.end() && P->second.first == Start;
+    if (auto G = PdataGroups.find(Start); G != PdataGroups.end())
+      OwnPdataGroup = &G->second;
     Queue.push_back(Start);
     Leaders.insert(Start);
   }
@@ -85,7 +91,21 @@ struct Builder {
     return false;
   }
 
+  void syncInstrRanges() const {
+    if (InstrRangesCount == F.Instrs.size())
+      return;
+    if (InstrRangesCount > F.Instrs.size()) {
+      InstrRanges.clear();
+      InstrRangesCount = 0;
+    }
+    for (; InstrRangesCount < F.Instrs.size(); ++InstrRangesCount) {
+      const Instr &I = F.Instrs[InstrRangesCount];
+      InstrRanges[I.Addr] = I.nextVa();
+    }
+  }
+
   bool midInstruction(Va Address) const {
+    syncInstrRanges();
     auto It = InstrRanges.upper_bound(Address);
     if (It == InstrRanges.begin())
       return false;
@@ -104,9 +124,8 @@ struct Builder {
     }
     if (Bound)
       return false;
-    auto Group = PdataGroups.find(Start);
-    if (Group != PdataGroups.end())
-      for (const Range &R : Group->second)
+    if (OwnPdataGroup)
+      for (const Range &R : *OwnPdataGroup)
         if (Address >= R.first && Address < R.second)
           return false;
     if (F.HasPdata)
@@ -194,6 +213,14 @@ struct Builder {
 
   void resolveFixpoint() {
     for (;;) {
+      bool AnyUnresolved = false;
+      for (const BasicBlock &B : F.Blocks)
+        if (B.EndKind == BlockEnd::UnresolvedIndirect) {
+          AnyUnresolved = true;
+          break;
+        }
+      if (!AnyUnresolved)
+        return;
       const std::vector<Range> Ranges = codeRegion();
       const std::set<Va> LocalRefs(RipRefs.begin(), RipRefs.end());
       JumpTableCtx Ctx{Img, Ranges, LocalRefs, SharedRipRefs, Limits};
@@ -268,18 +295,19 @@ struct Builder {
   void rebuildDecodeState() {
     InstrStarts.clear();
     InstrRanges.clear();
+    InstrRangesCount = 0;
     Decoded.clear();
-    for (const Instr &I : F.Instrs) {
-      InstrStarts.insert(I.Addr);
-      InstrRanges[I.Addr] = I.nextVa();
-    }
+    for (const Instr &I : F.Instrs)
+      InstrStarts.insert(I.Addr.Value);
     for (const BasicBlock &B : F.Blocks) {
       Leaders.insert(B.Start);
-      Decoded.insert(B.Start);
+      Decoded.insert(B.Start.Value);
     }
   }
 
   bool findTableLimits() {
+    if (Unbounded.empty())
+      return false;
     std::map<Va, size_t> ByStart;
     for (size_t I = 0; I < F.Blocks.size(); ++I)
       ByStart.emplace(F.Blocks[I].Start, I);
@@ -317,8 +345,7 @@ struct Builder {
       return It != Real.end() && T.Value > It->first;
     };
     auto IsIndirect = [&](Va T) {
-      auto It = InstrRanges.find(T);
-      if (It == InstrRanges.end())
+      if (!InstrStarts.count(T.Value))
         return false;
       for (const Instr &I : F.Instrs)
         if (I.Addr == T)
@@ -353,15 +380,15 @@ struct Builder {
       return;
     if (foreign(Leader))
       return;
-    if (InstrStarts.count(Leader)) {
+    if (InstrStarts.count(Leader.Value)) {
       Leaders.insert(Leader);
       return;
     }
-    if (midInstruction(Leader) && Bound) {
+    if (Bound && midInstruction(Leader)) {
       Failure = Failure ? Failure : "mid-instruction root";
       return;
     }
-    if (inData(Leader) || !Decoded.insert(Leader).second)
+    if (inData(Leader) || !Decoded.insert(Leader.Value).second)
       return;
 
     const size_t First = F.Instrs.size();
@@ -369,6 +396,9 @@ struct Builder {
     BlockEnd EndKind = BlockEnd::EndOfFunction;
     std::vector<Edge> Edges;
     bool Traps = false;
+    auto NextStartIt = FunctionStarts.upper_bound(Leader);
+    uint64_t NextStartVal =
+        NextStartIt != FunctionStarts.end() ? NextStartIt->Value : UINT64_MAX;
     while (true) {
       if (IP != Leader) {
         if (!inBound(IP)) {
@@ -376,11 +406,12 @@ struct Builder {
           BoundExit = true;
           break;
         }
+        const bool IsStart = InstrStarts.count(IP.Value) != 0;
         const bool Foreign = foreign(IP) || !Img.isBacked(IP);
-        if (InstrStarts.count(IP) || Leaders.count(IP) || Foreign ||
+        if (IsStart || Leaders.count(IP) || Foreign ||
             inData(IP) || Img.inInlineData(IP) ||
             (Bound && midInstruction(IP))) {
-          if (midInstruction(IP) || inData(IP)) {
+          if ((!IsStart && midInstruction(IP)) || inData(IP)) {
             EndKind = BlockEnd::EndOfFunction;
             break;
           }
@@ -405,12 +436,12 @@ struct Builder {
           Failure = Failure ? Failure : "unreadable";
         break;
       }
-      const Instr I = *MaybeI;
+      Instr DecodedI = std::move(*MaybeI);
       if (Traps &&
-          Hooks.trapKind(I) != TargetHooks::TrapKind::Exception &&
-          Hooks.trapKind(I) != TargetHooks::TrapKind::Absorbable)
+          Hooks.trapKind(DecodedI) != TargetHooks::TrapKind::Exception &&
+          Hooks.trapKind(DecodedI) != TargetHooks::TrapKind::Absorbable)
         break;
-      const Va Next = I.nextVa();
+      const Va Next = DecodedI.nextVa();
       if (Bound) {
         bool Fits = false;
         for (const Range &R : *Bound)
@@ -419,44 +450,49 @@ struct Builder {
           Failure = Failure ? Failure : "instruction crosses region end";
           break;
         }
-      }
-      if (Bound && InstrStarts.lower_bound(IP.wrappingAdd(1)) !=
-                       InstrStarts.lower_bound(Next)) {
-        Failure = Failure ? Failure : "overlaps existing instruction";
-        EndKind = BlockEnd::EndOfFunction;
-        break;
-      }
-      if (!Bound &&
-          (foreign(Next.wrappingAdd(-1)) ||
-           (ClaimedCode && [&] {
-             auto It = ClaimedCode->upper_bound(IP);
-             if (It != ClaimedCode->begin()) {
-               --It;
-               if (It->second > IP)
-                 return true;
-             }
-             It = ClaimedCode->lower_bound(IP);
-             return It != ClaimedCode->end() && It->first < Next;
-           }()) ||
-           [&] {
-             auto It = FunctionStarts.upper_bound(IP);
-             return It != FunctionStarts.end() && *It < Next;
-           }())) {
-        EndKind = BlockEnd::TailCall;
-        Edges.push_back(makeEdge(IP, EdgeKind::TailCall));
-        break;
-      }
-      InstrStarts.insert(IP);
-      InstrRanges[IP] = Next;
-      if (I.HasMemTarget) {
-        if (Img.isExecutable(I.MemTarget)) {
-          if (Hooks.mnemonic(I) == "LEA64r" || Hooks.mnemonic(I) == "LEA64_32r")
-            LeaTargets.push_back(I.MemTarget);
-        } else {
-          RipRefs.push_back(I.MemTarget);
+        syncInstrRanges();
+        auto It = InstrRanges.lower_bound(IP.wrappingAdd(1));
+        if (It != InstrRanges.end() && It->first < Next) {
+          Failure = Failure ? Failure : "overlaps existing instruction";
+          EndKind = BlockEnd::EndOfFunction;
+          break;
         }
       }
-      F.Instrs.push_back(I);
+      if (!Bound) {
+        if (IP.Value >= NextStartVal) {
+          NextStartIt = FunctionStarts.upper_bound(IP);
+          NextStartVal = NextStartIt != FunctionStarts.end()
+                             ? NextStartIt->Value
+                             : UINT64_MAX;
+        }
+        if (foreign(Next.wrappingAdd(-1)) || NextStartVal < Next.Value ||
+            (ClaimedCode && [&] {
+              auto It = ClaimedCode->upper_bound(IP);
+              if (It != ClaimedCode->begin()) {
+                --It;
+                if (It->second > IP)
+                  return true;
+              }
+              It = ClaimedCode->lower_bound(IP);
+              return It != ClaimedCode->end() && It->first < Next;
+            }())) {
+          EndKind = BlockEnd::TailCall;
+          Edges.push_back(makeEdge(IP, EdgeKind::TailCall));
+          break;
+        }
+      }
+      InstrStarts.insert(IP.Value);
+      if (DecodedI.HasMemTarget) {
+        if (Img.isExecutable(DecodedI.MemTarget)) {
+          if (Hooks.mnemonic(DecodedI) == "LEA64r" ||
+              Hooks.mnemonic(DecodedI) == "LEA64_32r")
+            LeaTargets.push_back(DecodedI.MemTarget);
+        } else {
+          RipRefs.push_back(DecodedI.MemTarget);
+        }
+      }
+      F.Instrs.push_back(std::move(DecodedI));
+      const Instr &I = F.Instrs.back();
       IP = Next;
       switch (I.Flow) {
       case FlowKind::Return:
@@ -602,10 +638,8 @@ struct Builder {
 
   void run() {
     drainQueue();
-    if (DiscoveryOnly) {
-      finish();
+    if (DiscoveryOnly)
       return;
-    }
     for (unsigned Iteration = 0;; ++Iteration) {
       resolveFixpoint();
       F.DataRanges = DataRanges;
@@ -670,6 +704,7 @@ struct Builder {
     Decoded.clear();
     InstrStarts.clear();
     InstrRanges.clear();
+    InstrRangesCount = 0;
     Limits = std::move(KeptLimits);
     RipRefs = std::move(KeptRipRefs);
     Failure = nullptr;
@@ -708,6 +743,14 @@ struct Builder {
   /// when it reaches the same targets, its index location and case values
   /// take the whole-CFG trace.
   void retraceSwitchIndexes() {
+    bool AnySwitch = false;
+    for (const BasicBlock &B : F.Blocks)
+      if (B.SwitchIndex) {
+        AnySwitch = true;
+        break;
+      }
+    if (!AnySwitch)
+      return;
     const std::vector<Range> Ranges = codeRegion();
     const std::set<Va> LocalRefs(RipRefs.begin(), RipRefs.end());
     JumpTableCtx Ctx{Img, Ranges, LocalRefs, SharedRipRefs, Limits};
@@ -745,8 +788,7 @@ struct Builder {
     }
   }
   std::vector<Range> ownCodeRanges() const {
-    auto It = PdataGroups.find(Start);
-    return It == PdataGroups.end() ? std::vector<Range>{} : It->second;
+    return OwnPdataGroup ? *OwnPdataGroup : std::vector<Range>{};
   }
 
   bool attempt(Va Root, const std::vector<Range> &Ranges) {
@@ -761,6 +803,7 @@ struct Builder {
     const auto DecodedBefore = Decoded;
     const auto StartsBefore = InstrStarts;
     const auto RangesBefore = InstrRanges;
+    const size_t RangesCountBefore = InstrRangesCount;
     const auto QueueBefore = Queue;
     const size_t NumLea = LeaTargets.size();
     const size_t NumRip = RipRefs.size();
@@ -807,6 +850,7 @@ struct Builder {
     Decoded = DecodedBefore;
     InstrStarts = StartsBefore;
     InstrRanges = RangesBefore;
+    InstrRangesCount = RangesCountBefore;
     Queue = QueueBefore;
     LeaTargets.resize(NumLea);
     RipRefs.resize(NumRip);

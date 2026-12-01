@@ -86,10 +86,11 @@ void insertFunction(Program &P, Function F) {
   R.Sorted.resize(R.InstrRvas.size());
   for (uint32_t I = 0; I < R.Sorted.size(); ++I)
     R.Sorted[I] = I;
-  std::stable_sort(R.Sorted.begin(), R.Sorted.end(),
-                   [&](uint32_t A, uint32_t B) {
-                     return R.InstrRvas[A] < R.InstrRvas[B];
-                   });
+  if (!std::is_sorted(R.InstrRvas.begin(), R.InstrRvas.end()))
+    std::stable_sort(R.Sorted.begin(), R.Sorted.end(),
+                     [&](uint32_t A, uint32_t B) {
+                       return R.InstrRvas[A] < R.InstrRvas[B];
+                     });
   R.Blocks.reserve(F.Blocks.size());
   for (const BasicBlock &B : F.Blocks) {
     BlockRec BR;
@@ -126,6 +127,10 @@ void insertFunction(Program &P, Function F) {
   R.Orphan = F.Orphan;
   R.IsNoreturn = F.IsNoreturn;
   P.ChunkIndexBuilt = false;
+  if (P.Functions.empty() || P.Functions.rbegin()->first < R.Start) {
+    P.Functions.emplace_hint(P.Functions.end(), R.Start, std::move(R));
+    return;
+  }
   auto [It, Inserted] = P.Functions.try_emplace(R.Start, std::move(R));
   if (!Inserted) {
     // Merge blocks from the second discovery into the existing record.
@@ -153,7 +158,7 @@ void insertFunction(Program &P, Function F) {
   }
 }
 
-Function materialize(const Program &P, const FuncRecord &R) {
+Function materialize(const Program &P, const FuncRecord &R, const Disasm &Dis) {
   Function F;
   F.Start = R.Start;
   F.End = R.End;
@@ -168,12 +173,6 @@ Function materialize(const Program &P, const FuncRecord &R) {
   F.IsNoreturn = R.IsNoreturn;
   if (!P.Img)
     return F;
-  auto ExpectedDis = Disasm::create(*P.Img);
-  if (!ExpectedDis) {
-    llvm::consumeError(ExpectedDis.takeError());
-    return F;
-  }
-  Disasm Dis = std::move(*ExpectedDis);
   F.Instrs.reserve(R.InstrRvas.size());
   for (Rva RVA : R.InstrRvas) {
     auto I = Dis.decodeOne(P.Img->vaOfRva(RVA));
@@ -207,6 +206,42 @@ Function materialize(const Program &P, const FuncRecord &R) {
     F.Blocks.push_back(std::move(B));
   }
   return F;
+}
+
+Function materialize(const Program &P, const FuncRecord &R) {
+  if (!P.Img) {
+    Function F;
+    F.Start = R.Start;
+    F.End = R.End;
+    F.Name = R.Name;
+    F.HasPdata = R.HasPdata;
+    F.Chunks = R.Chunks;
+    F.UnresolvedIndirects = R.UnresolvedIndirects;
+    F.NoreturnCalls = R.NoreturnCalls;
+    F.CallTargets = R.CallTargets;
+    F.ExtraRoots = R.ExtraRoots;
+    F.Orphan = R.Orphan;
+    F.IsNoreturn = R.IsNoreturn;
+    return F;
+  }
+  auto ExpectedDis = Disasm::create(*P.Img);
+  if (!ExpectedDis) {
+    llvm::consumeError(ExpectedDis.takeError());
+    Function F;
+    F.Start = R.Start;
+    F.End = R.End;
+    F.Name = R.Name;
+    F.HasPdata = R.HasPdata;
+    F.Chunks = R.Chunks;
+    F.UnresolvedIndirects = R.UnresolvedIndirects;
+    F.NoreturnCalls = R.NoreturnCalls;
+    F.CallTargets = R.CallTargets;
+    F.ExtraRoots = R.ExtraRoots;
+    F.Orphan = R.Orphan;
+    F.IsNoreturn = R.IsNoreturn;
+    return F;
+  }
+  return materialize(P, R, *ExpectedDis);
 }
 
 std::optional<Function> function(const Program &P, Va Start) {
