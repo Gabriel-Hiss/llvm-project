@@ -22,10 +22,16 @@
 #include <tuple>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 
 #include "llvm/Support/Error.h"
@@ -87,13 +93,14 @@ static uint64_t microsSince(std::chrono::steady_clock::time_point Start) {
       .count();
 }
 
-Expected<std::unique_ptr<Session>> Session::open(StringRef Path) {
+Expected<std::unique_ptr<Session>> Session::open(StringRef Path,
+                                                 MetaMode InitialMeta) {
   auto Start = std::chrono::steady_clock::now();
   auto PeOrErr = PeFile::load(Path);
   if (!PeOrErr)
     return PeOrErr.takeError();
   uint64_t LoadMicros = microsSince(Start);
-  auto S = create(std::move(*PeOrErr));
+  auto S = create(std::move(*PeOrErr), InitialMeta);
   if (!S)
     return S.takeError();
   (*S)->SetupStages.insert((*S)->SetupStages.begin(),
@@ -101,21 +108,22 @@ Expected<std::unique_ptr<Session>> Session::open(StringRef Path) {
   return S;
 }
 
-Expected<std::unique_ptr<Session>> Session::create(PeFile Pe) {
+Expected<std::unique_ptr<Session>> Session::create(PeFile Pe,
+                                                   MetaMode InitialMeta) {
   auto S = std::unique_ptr<Session>(new Session());
   S->Pe = std::make_unique<PeFile>(std::move(Pe));
-  if (auto E = S->setup())
+  if (auto E = S->setup(InitialMeta))
     return std::move(E);
   return S;
 }
 
-Error Session::setup() {
+Error Session::setup(MetaMode InitialMeta) {
   auto DOrErr = Disasm::create(*Pe->Img);
   if (!DOrErr)
     return DOrErr.takeError();
   Dis = std::make_unique<Disasm>(std::move(*DOrErr));
 
-  if (auto E = analyze())
+  if (auto E = analyze(InitialMeta))
     return E;
 
   // Symbol names for detection: imports, exports, function names.
@@ -145,10 +153,30 @@ Error Session::setup() {
   return Error::success();
 }
 
-Error Session::analyze() {
+Error Session::analyze(MetaMode InitialMeta) {
   auto Start = std::chrono::steady_clock::now();
   Prog = revenant::analyze(*Pe, *createX86TargetHooks());
-  applyEmbeddedMetadata(Prog, *Pe);
+  if (InitialMeta != MetaMode::None) {
+    applyEmbeddedMetadata(Prog, *Pe);
+  } else if (Prog.Names && !Pe->CoffSymbols.empty()) {
+    // Keep COFF symbols briefly for producer detection before setMetaMode(None)
+    // clears them, without spending hundreds of ms scanning RTTI/locations.
+    for (const CoffSymbol &Symbol : Pe->CoffSymbols) {
+      if (!Symbol.Address.Value || Symbol.Name.empty())
+        continue;
+      auto Function = Prog.Functions.find(Symbol.Address);
+      if (Function != Prog.Functions.end()) {
+        auto Existing = Prog.Names->find(Symbol.Address);
+        if (Existing == Prog.Names->end() ||
+            StringRef(Existing->second).starts_with("sub_")) {
+          (*Prog.Names)[Symbol.Address] = Symbol.Name;
+          Function->second.Name = Symbol.Name;
+        }
+      } else {
+        Prog.Names->emplace(Symbol.Address, Symbol.Name);
+      }
+    }
+  }
   if (!Prog.Resolver)
     Prog.Resolver = std::make_shared<SessionNames>(Prog);
   OriginalFunctionNames.clear();
@@ -268,8 +296,12 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
     if (!DBOrErr)
       return DBOrErr.takeError();
     const LibraryDatabase &DB = **DBOrErr;
-    std::vector<LibraryMatch> Matches = matchLibraryFunctions(Prog, DB);
-    extendLibraryMatchesByCalleeEvidence(Prog, DB, Matches);
+    if (CachedLibDBPath != LibraryDBPath) {
+      CachedLibMatches = matchLibraryFunctions(Prog, DB);
+      extendLibraryMatchesByCalleeEvidence(Prog, DB, CachedLibMatches);
+      CachedLibDBPath = LibraryDBPath.str();
+    }
+    const std::vector<LibraryMatch> &Matches = CachedLibMatches;
     // The record a function is, when the candidates disagree and callee
     // evidence settles it (`fclose` and `_close_nolock` are the same `ptd`
     // wrapper around different workers): only that candidate names it.
@@ -306,6 +338,20 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
       }
       return Pick;
     };
+    // Cache decoded 1-2 instruction stubs by VA so duplicate match candidates
+    // on the same short function do not decode twice or construct full CFGs.
+    DenseMap<uint64_t, SmallVector<Instr, 2>> ShortInstrCache;
+    auto shortInstrsOf = [&](const FuncRecord &Rec)
+        -> const SmallVector<Instr, 2> & {
+      auto [It, Inserted] = ShortInstrCache.try_emplace(Rec.Start.Value);
+      if (Inserted && Prog.Img) {
+        for (uint32_t Rva : Rec.InstrRvas) {
+          if (auto I = Dis->decodeOne(Prog.Img->vaOfRva(Rva)))
+            It->second.push_back(std::move(*I));
+        }
+      }
+      return It->second;
+    };
     for (const LibraryMatch &Match : Matches) {
       if (auto C = Chosen.find(Match.Start);
           C != Chosen.end() && C->second != Match.FunctionIndex)
@@ -315,13 +361,11 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
       // such thunk matches every library thunk's bytes, and the function is
       // whatever it jumps to, unless the target confirms one candidate.
       bool Confirmed = false;
-      if (auto Rec = Prog.Functions.find(Match.Start);
-          Rec != Prog.Functions.end() && Rec->second.InstrRvas.size() == 1) {
-        auto Thunk = materialize(Match.Start);
-        if (!Thunk) {
-          consumeError(Thunk.takeError());
-        } else if (Thunk->Instrs.size() == 1) {
-          const Instr &Jump = Thunk->Instrs[0];
+      auto Rec = Prog.Functions.find(Match.Start);
+      if (Rec != Prog.Functions.end() && Rec->second.InstrRvas.size() == 1) {
+        const auto &Instrs = shortInstrsOf(Rec->second);
+        if (Instrs.size() == 1) {
+          const Instr &Jump = Instrs[0];
           if (Jump.Flow == FlowKind::Branch && Jump.HasTarget) {
             if (confirmedThunk(Match.Start, Jump.Target) != Match.FunctionIndex)
               continue;
@@ -339,21 +383,17 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
       // matches a `std::messages` member) or before a direct tail jump
       // (`xor r8d, r8d; jmp common_strtod` matching `_mbsupr_s`). The body is
       // the whole meaning, so lifting it is exact.
-      if (auto Rec = Prog.Functions.find(Match.Start);
-          !Confirmed && Rec != Prog.Functions.end() &&
+      if (!Confirmed && Rec != Prog.Functions.end() &&
           Rec->second.InstrRvas.size() <= 2) {
-        auto Stub = materialize(Match.Start);
-        if (!Stub) {
-          consumeError(Stub.takeError());
-        } else if (!Stub->Instrs.empty() &&
-                   (Stub->Instrs.back().Flow == FlowKind::Return ||
-                    (Stub->Instrs.back().Flow == FlowKind::Branch &&
-                     Stub->Instrs.back().HasTarget)) &&
-                   llvm::all_of(llvm::drop_end(Stub->Instrs), [&](const Instr &I) {
-                     return I.Flow == FlowKind::None &&
-                            (!I.HasMemTarget ||
-                             !Pe->Img->isWritable(I.MemTarget));
-                   })) {
+        const auto &Instrs = shortInstrsOf(Rec->second);
+        if (!Instrs.empty() &&
+            (Instrs.back().Flow == FlowKind::Return ||
+             (Instrs.back().Flow == FlowKind::Branch &&
+              Instrs.back().HasTarget)) &&
+            llvm::all_of(llvm::drop_end(Instrs), [&](const Instr &I) {
+              return I.Flow == FlowKind::None &&
+                     (!I.HasMemTarget || !Pe->Img->isWritable(I.MemTarget));
+            })) {
           continue;
         }
       }
@@ -732,37 +772,191 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
   UserPending.push(*Result.UserEntry);
   if (Result.HostEntry)
     UserPending.push(*Result.HostEntry);
+  // Prebuild O(1) membership tables so the user-reachability BFS avoids tens
+  // of millions of std::map lookups per binary.
+  DenseSet<uint64_t> KnownFns;
+  KnownFns.reserve(Prog.Functions.size());
+  for (const auto &[Start, Rec] : Prog.Functions)
+    KnownFns.insert(Start.Value);
+  DenseSet<uint64_t> LibLinkSet;
+  LibLinkSet.reserve(Result.LibraryStarts.size());
+  for (Va Start : Result.LibraryStarts)
+    if (linksAsLibrary(Start))
+      LibLinkSet.insert(Start.Value);
+  const bool IsMinGwGcc = Compiler.Producer == revenant::Compiler::MinGwGcc;
+
   // Data the user code references names functions through relocated
   // pointer slots, with plain words between them (a vtable's size and
   // align, zlib's `configuration_table` of four u16 then a function). Walk
   // each referenced object's slots; Rust output also follows the objects
   // they point to (fmt argument tables, statics), a few levels deep.
   std::vector<std::pair<Va, unsigned>> DataPending;
-  std::set<Va> DataSeen;
+  DenseSet<uint64_t> DataSeen;
   auto walkData = [&](Va Start, unsigned Depth) {
-    if (!DataSeen.insert(Start).second)
+    if (!DataSeen.insert(Start.Value).second)
       return;
     const std::vector<Va> &Slots = Pe->Img->PointerSlots;
+    auto It = std::lower_bound(Slots.begin(), Slots.end(), Start);
     unsigned Gap = 0;
     for (unsigned K = 0; K < 64 && Gap <= 3; ++K) {
       Va Slot = Start + 8 * K;
-      if (!std::binary_search(Slots.begin(), Slots.end(), Slot)) {
+      while (It != Slots.end() && *It < Slot)
+        ++It;
+      if (It == Slots.end() || *It != Slot) {
         ++Gap;
         continue;
       }
       Gap = 0;
+      ++It;
       auto Target = Pe->Img->readU64(Slot);
       if (!Target)
         continue;
       Va To(*Target);
-      if (Prog.Functions.count(To)) {
-        if (!linksAsLibrary(To))
+      if (KnownFns.contains(To.Value)) {
+        if (!LibLinkSet.contains(To.Value))
           UserPending.push(To);
       } else if (Out == Lang::Rust && Depth < 3) {
         DataPending.push_back({To, Depth + 1});
       }
     }
   };
+  auto scanFunction = [&](Va At, const Function &Fn,
+                          SmallVectorImpl<Va> &OutFns,
+                          SmallVectorImpl<Va> &OutData) {
+    const std::vector<Va> &Slots = Pe->Img->PointerSlots;
+    for (const Instr &I : Fn.Instrs) {
+      if (I.HasTarget && KnownFns.contains(I.Target.Value)) {
+        if (LibLinkSet.contains(I.Target.Value) &&
+            (I.Flow == FlowKind::Call || !IsMinGwGcc))
+          continue;
+        OutFns.push_back(I.Target);
+      }
+      if (I.HasMemTarget && KnownFns.contains(I.MemTarget.Value) &&
+          !LibLinkSet.contains(I.MemTarget.Value))
+        OutFns.push_back(I.MemTarget);
+      if ((I.Flow == FlowKind::None || I.Flow == FlowKind::Call ||
+           I.Flow == FlowKind::CondBranch) &&
+          I.nextVa() != At && KnownFns.contains(I.nextVa().Value) &&
+          !LibLinkSet.contains(I.nextVa().Value))
+        OutFns.push_back(I.nextVa());
+      if (I.HasMemTarget && !KnownFns.contains(I.MemTarget.Value)) {
+        auto It = std::lower_bound(Slots.begin(), Slots.end(), I.MemTarget);
+        for (Va Expect = I.MemTarget; It != Slots.end() && *It == Expect;
+             ++It, Expect = Expect + 8) {
+          auto Target = Pe->Img->readU64(*It);
+          if (Target && KnownFns.contains(*Target) &&
+              !LibLinkSet.contains(*Target))
+            OutFns.push_back(Va(*Target));
+        }
+        OutData.push_back(I.MemTarget);
+      }
+      for (unsigned OpIdx = 0; OpIdx < I.Inst.getNumOperands(); ++OpIdx) {
+        const MCOperand &Operand = I.Inst.getOperand(OpIdx);
+        if (!Operand.isImm() || Operand.getImm() < 0)
+          continue;
+        Va Target(static_cast<uint64_t>(Operand.getImm()));
+        if (KnownFns.contains(Target.Value) &&
+            !LibLinkSet.contains(Target.Value))
+          OutFns.push_back(Target);
+      }
+    }
+  };
+  const unsigned BfsThreads = std::min<unsigned>(
+      std::max(1u, std::thread::hardware_concurrency()), 20u);
+  // Persistent BFS worker pool: keeps one Disasm per worker across all waves
+  // instead of spawning thousands of OS threads and LLVM disassemblers.
+  struct BatchOut {
+    SmallVector<Va, 6> Fns;
+    SmallVector<Va, 2> Data;
+  };
+  struct BfsPool {
+    const Program &Prog;
+    const Image &Img;
+    std::function<void(Va, const Function &, SmallVectorImpl<Va> &,
+                       SmallVectorImpl<Va> &)>
+        Scan;
+    std::vector<std::thread> Workers;
+    std::mutex Mu;
+    std::condition_variable CvStart, CvDone;
+    const std::vector<Va> *CurBatch = nullptr;
+    std::vector<BatchOut> *CurOuts = nullptr;
+    std::atomic<size_t> Next{0};
+    unsigned Epoch = 0;
+    unsigned Active = 0;
+    bool Stop = false;
+
+    BfsPool(const Program &P, const Image &I, unsigned N,
+            std::function<void(Va, const Function &, SmallVectorImpl<Va> &,
+                               SmallVectorImpl<Va> &)>
+                Fn)
+        : Prog(P), Img(I), Scan(std::move(Fn)) {
+      Workers.reserve(N);
+      for (unsigned W = 0; W < N; ++W) {
+        Workers.emplace_back([this] {
+          auto LocalDis = Disasm::create(Img);
+          if (!LocalDis) {
+            consumeError(LocalDis.takeError());
+            return;
+          }
+          unsigned SeenEpoch = 0;
+          for (;;) {
+            {
+              std::unique_lock<std::mutex> Lk(Mu);
+              CvStart.wait(Lk, [&] { return Stop || Epoch != SeenEpoch; });
+              if (Stop)
+                return;
+              SeenEpoch = Epoch;
+            }
+            const auto &Batch = *CurBatch;
+            auto &Outs = *CurOuts;
+            for (;;) {
+              size_t Lo = Next.fetch_add(16, std::memory_order_relaxed);
+              if (Lo >= Batch.size())
+                break;
+              size_t Hi = std::min(Batch.size(), Lo + 16);
+              for (size_t I = Lo; I < Hi; ++I) {
+                Va At = Batch[I];
+                auto FIt = Prog.Functions.find(At);
+                if (FIt == Prog.Functions.end())
+                  continue;
+                Function FnObj =
+                    revenant::materialize(Prog, FIt->second, *LocalDis);
+                Scan(At, FnObj, Outs[I].Fns, Outs[I].Data);
+              }
+            }
+            {
+              std::lock_guard<std::mutex> Lk(Mu);
+              if (--Active == 0)
+                CvDone.notify_one();
+            }
+          }
+        });
+      }
+    }
+    ~BfsPool() {
+      {
+        std::lock_guard<std::mutex> Lk(Mu);
+        Stop = true;
+      }
+      CvStart.notify_all();
+      for (std::thread &W : Workers)
+        W.join();
+    }
+    void run(const std::vector<Va> &Batch, std::vector<BatchOut> &Outs) {
+      {
+        std::lock_guard<std::mutex> Lk(Mu);
+        CurBatch = &Batch;
+        CurOuts = &Outs;
+        Next.store(0, std::memory_order_relaxed);
+        Active = static_cast<unsigned>(Workers.size());
+        ++Epoch;
+      }
+      CvStart.notify_all();
+      std::unique_lock<std::mutex> Lk(Mu);
+      CvDone.wait(Lk, [&] { return Active == 0; });
+    }
+  };
+  std::unique_ptr<BfsPool> Pool;
   while (!UserPending.empty() || !DataPending.empty()) {
     if (UserPending.empty()) {
       auto [Start, Depth] = DataPending.back();
@@ -770,76 +964,56 @@ Session::classifyFunctions(Lang Out, StringRef LibraryDBPath) const {
       walkData(Start, Depth);
       continue;
     }
-    Va At = UserPending.front();
-    UserPending.pop();
-    if (MinGWRuntimeHooks.count(At))
-      continue;
-    if (isRuntimeProvided(At)) {
-      Result.LibraryStarts.insert(At);
-      Result.LibraryNames.emplace(At, functionName(At, Prog.Functions.at(At)).str());
-      continue;
-    }
-    if (!Result.UserReachable.insert(At).second)
-      continue;
-    auto FOrErr = materialize(At);
-    if (!FOrErr) {
-      consumeError(FOrErr.takeError());
-      continue;
-    }
-    if (auto It = Funclets.find(At); It != Funclets.end())
-      for (Va Funclet : It->second)
-        if (Prog.Functions.count(Funclet))
-          UserPending.push(Funclet);
-    for (const Instr &I : FOrErr->Instrs) {
-      // Calls into libdb-matched functions stay library: user code calling
-      // the CRT must not pull the whole static CRT into the user set.
-      // GCC branch targets are still followed: .text.unlikely cold parts
-      // are reached by jumps from the hot body, and the matcher can match
-      // them (same code as a library function), but they are user code.
-      // Elsewhere a jump to a library function is a tail call (a user
-      // destructor ending in `jmp std::_Lockit::~_Lockit`).
-      if (I.HasTarget && Prog.Functions.count(I.Target)) {
-        if (linksAsLibrary(I.Target) &&
-            (I.Flow == FlowKind::Call ||
-             Compiler.Producer != revenant::Compiler::MinGwGcc))
-          continue;
-        UserPending.push(I.Target);
+    std::vector<Va> Batch;
+    while (!UserPending.empty()) {
+      Va At = UserPending.front();
+      UserPending.pop();
+      if (MinGWRuntimeHooks.count(At))
+        continue;
+      if (isRuntimeProvided(At)) {
+        Result.LibraryStarts.insert(At);
+        Result.LibraryNames.emplace(At,
+                                    functionName(At, Prog.Functions.at(At)).str());
+        continue;
       }
-      if (I.HasMemTarget && Prog.Functions.count(I.MemTarget) &&
-          !linksAsLibrary(I.MemTarget))
-        UserPending.push(I.MemTarget);
-      // Execution that runs off an instruction into another function's
-      // start (a hand-written routine whose entry points are a one-line
-      // prologue before a shared body: `vzeroupper` then fall-through)
-      // reaches that function; the lift emits the edge as a tail call.
-      if ((I.Flow == FlowKind::None || I.Flow == FlowKind::Call ||
-           I.Flow == FlowKind::CondBranch) &&
-          I.nextVa() != At && Prog.Functions.count(I.nextVa()) &&
-          !linksAsLibrary(I.nextVa()))
-        UserPending.push(I.nextVa());
-      // A table of function pointers in data (`binop ops[] = {add, sub}`):
-      // the run of relocated pointer slots starting at the referenced
-      // address. The functions it names are called through it.
-      if (I.HasMemTarget && !Prog.Functions.count(I.MemTarget)) {
-        const std::vector<Va> &Slots = Pe->Img->PointerSlots;
-        auto It = std::lower_bound(Slots.begin(), Slots.end(), I.MemTarget);
-        for (Va Expect = I.MemTarget; It != Slots.end() && *It == Expect;
-             ++It, Expect = Expect + 8) {
-          auto Target = Pe->Img->readU64(*It);
-          if (Target && Prog.Functions.count(Va(*Target)) &&
-              !linksAsLibrary(Va(*Target)))
-            UserPending.push(Va(*Target));
+      if (!Result.UserReachable.insert(At).second)
+        continue;
+      Batch.push_back(At);
+    }
+    if (Batch.empty())
+      continue;
+    for (Va At : Batch)
+      if (auto It = Funclets.find(At); It != Funclets.end())
+        for (Va Funclet : It->second)
+          if (KnownFns.contains(Funclet.Value))
+            UserPending.push(Funclet);
+    if (BfsThreads > 1 && Batch.size() >= 64 && Pe && Pe->Img) {
+      if (!Pool)
+        Pool = std::make_unique<BfsPool>(Prog, *Pe->Img, BfsThreads, scanFunction);
+      std::vector<BatchOut> Outs(Batch.size());
+      Pool->run(Batch, Outs);
+      for (BatchOut &O : Outs) {
+        for (Va F : O.Fns)
+          UserPending.push(F);
+        for (Va D : O.Data)
+          DataPending.push_back({D, 0});
+      }
+    } else {
+      SmallVector<Va, 16> NextFns;
+      SmallVector<Va, 8> NextData;
+      for (Va At : Batch) {
+        auto FOrErr = materialize(At);
+        if (!FOrErr) {
+          consumeError(FOrErr.takeError());
+          continue;
         }
-        DataPending.push_back({I.MemTarget, 0});
-      }
-      for (unsigned OpIdx = 0; OpIdx < I.Inst.getNumOperands(); ++OpIdx) {
-        const MCOperand &Operand = I.Inst.getOperand(OpIdx);
-        if (!Operand.isImm() || Operand.getImm() < 0)
-          continue;
-        Va Target(static_cast<uint64_t>(Operand.getImm()));
-        if (Prog.Functions.count(Target) &&
-            !linksAsLibrary(Target))
-          UserPending.push(Target);
+        NextFns.clear();
+        NextData.clear();
+        scanFunction(At, *FOrErr, NextFns, NextData);
+        for (Va F : NextFns)
+          UserPending.push(F);
+        for (Va D : NextData)
+          DataPending.push_back({D, 0});
       }
     }
   }
@@ -853,7 +1027,8 @@ Expected<Function> Session::materialize(Va Start) const {
         formatv("{0} is not a function start", format_hex(Start.Value, 0))
             .str()
             .c_str());
-  return revenant::materialize(Prog, It->second);
+  return Dis ? revenant::materialize(Prog, It->second, *Dis)
+             : revenant::materialize(Prog, It->second);
 }
 
 Expected<std::string> Session::disasmFunction(Va Start) const {

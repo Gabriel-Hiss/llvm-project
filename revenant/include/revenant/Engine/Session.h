@@ -39,6 +39,7 @@ struct Signatures;
 
 
 class Disasm;
+struct LibraryMatch;
 struct PeFile;
 
 /// One pipeline stage's outcome for the manifest and progress reporting.
@@ -128,10 +129,12 @@ public:
 
   /// Open `path` (PE32+ x86-64), detect the producer and build the
   /// function list + CFG model.
-  static llvm::Expected<std::unique_ptr<Session>> open(llvm::StringRef Path);
+  static llvm::Expected<std::unique_ptr<Session>>
+  open(llvm::StringRef Path, MetaMode InitialMeta = MetaMode::Embedded);
 
   /// Open from already-parsed inputs (tests, embedders).
-  static llvm::Expected<std::unique_ptr<Session>> create(PeFile Pe);
+  static llvm::Expected<std::unique_ptr<Session>>
+  create(PeFile Pe, MetaMode InitialMeta = MetaMode::Embedded);
 
   const PeFile &pe() const { return *Pe; }
   const Program &program() const { return Prog; }
@@ -190,9 +193,9 @@ public:
 private:
   Session();
 
-  llvm::Error setup();
+  llvm::Error setup(MetaMode InitialMeta);
   /// Build Program.Functions/Externs/Names with RevenantAnalysis.
-  llvm::Error analyze();
+  llvm::Error analyze(MetaMode InitialMeta);
 
   std::unique_ptr<PeFile> Pe;
   std::unique_ptr<Disasm> Dis;
@@ -202,6 +205,10 @@ private:
   std::vector<StageReport> SetupStages;
   /// Recovered signatures, computed on the first decompile (whole-program).
   std::shared_ptr<const lift::Signatures> Sigs;
+  /// Cached extended library matches keyed by LibraryDBPath so
+  /// classifyFunctions and recoverSignatures do not match the binary twice.
+  mutable std::string CachedLibDBPath;
+  mutable std::vector<LibraryMatch> CachedLibMatches;
   std::map<Va, std::string> OriginalFunctionNames;
 };
 
