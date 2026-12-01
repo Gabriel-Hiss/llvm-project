@@ -3,6 +3,8 @@
 #include "revenant/IR/Contract.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -10,9 +12,19 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/DIBuilder.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <condition_variable>
+#include <iterator>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -348,7 +360,8 @@ bool boolByte(Value *V, SmallPtrSetImpl<Value *> &Seen) {
 /// `zext i32 %x to i64` where the source returned the i32 itself. A byte
 /// result that only holds 0 or 1 is a bool (`i1`); a wider result built
 /// from a compare stays, `int f() { return a < b; }` returns an int.
-Type *narrowReturnType(Function &F) {
+Type *narrowReturnType(Function &F,
+                       std::optional<bool> CallersReadByteOverride = std::nullopt) {
   auto *RT = dyn_cast<IntegerType>(F.getReturnType());
   if (!RT)
     return nullptr;
@@ -385,7 +398,10 @@ Type *narrowReturnType(Function &F) {
   }
   if (!Bytes.empty()) {
     // Every computed result is a byte written into al.
-    if (Narrow || !callersReadByte(F))
+    bool ReadByte = CallersReadByteOverride.value_or(false);
+    if (!CallersReadByteOverride)
+      ReadByte = callersReadByte(F);
+    if (Narrow || !ReadByte)
       return nullptr;
     SmallPtrSet<Value *, 16> Seen;
     bool Bool = true;
@@ -735,12 +751,44 @@ PreservedAnalyses LiftABIPass::run(Module &M, ModuleAnalysisManager &MAM) {
       }
     }
   for (Function &F : M) {
-    // Calls through a resolved code VA become direct calls.
+    // Fuse the three constant-address passes per function:
+    // 1. Direct calls through a resolved code VA become direct calls.
+    // 2. Other constant inttoptr operands resolve to symbols.
+    // 3. IntToPtr instructions over image constants fold to symbols.
     SmallVector<CallBase *, 8> Calls;
-    for (Instruction &I : instructions(F))
-      if (auto *CB = dyn_cast<CallBase>(&I))
-        if (!isa<CallBrInst>(CB) && !CB->isMustTailCall())
-          Calls.push_back(CB);
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+      if (auto *P = dyn_cast<IntToPtrInst>(&I)) {
+        if (auto *CI = dyn_cast<ConstantInt>(P->getOperand(0))) {
+          if (Constant *R = Abs.forAddress(CI->getZExtValue())) {
+            P->replaceAllUsesWith(R);
+            P->eraseFromParent();
+            Changed = true;
+            Touched.insert(&F);
+            continue;
+          }
+        }
+      }
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (CB && !isa<CallBrInst>(CB) && !CB->isMustTailCall()) {
+        if (auto *CE = dyn_cast<ConstantExpr>(CB->getCalledOperand()))
+          if (CE->getOpcode() == Instruction::IntToPtr)
+            if (isa<ConstantInt>(CE->getOperand(0)))
+              Calls.push_back(CB);
+      }
+      for (Use &U : I.operands()) {
+        auto *C = dyn_cast<Constant>(U.get());
+        if (!C || isa<GlobalValue>(C) || isa<ConstantInt>(C))
+          continue;
+        if (CB && CB->isCallee(&U))
+          continue;
+        Constant *R = resolveConstant(C, Abs);
+        if (R != C) {
+          U.set(R);
+          Changed = true;
+          Touched.insert(&F);
+        }
+      }
+    }
     for (CallBase *CB : Calls)
       if (auto *CE = dyn_cast<ConstantExpr>(CB->getCalledOperand()))
         if (CE->getOpcode() == Instruction::IntToPtr)
@@ -754,36 +802,6 @@ PreservedAnalyses LiftABIPass::run(Module &M, ModuleAnalysisManager &MAM) {
               Touched.insert(&F);
             }
   }
-  // Any other constant inttoptr operand: phi inedges, non-callee call
-  // operands, stores, selects and surviving IntToPtr instructions.
-  for (Function &F : M)
-    for (Instruction &I : instructions(F))
-      for (Use &U : I.operands()) {
-        auto *C = dyn_cast<Constant>(U.get());
-        if (!C || isa<GlobalValue>(C) || isa<ConstantInt>(C))
-          continue;
-        if (auto *CB = dyn_cast<CallBase>(&I))
-          if (CB->isCallee(&U))
-            continue;
-        Constant *R = resolveConstant(C, Abs);
-        if (R != C) {
-          U.set(R);
-          Changed = true;
-          Touched.insert(&F);
-        }
-      }
-  // IntToPtr instructions over image constants never reach the operand
-  // loop above unchanged; fold them to the resolved symbol.
-  for (Function &F : M)
-    for (Instruction &I : make_early_inc_range(instructions(F)))
-      if (auto *P = dyn_cast<IntToPtrInst>(&I))
-        if (auto *CI = dyn_cast<ConstantInt>(P->getOperand(0)))
-          if (Constant *R = Abs.forAddress(CI->getZExtValue())) {
-            P->replaceAllUsesWith(R);
-            P->eraseFromParent();
-            Changed = true;
-            Touched.insert(&F);
-          }
 
   DenseMap<Function *, Signature> Signatures;
   SmallPtrSet<Value *, 32> Addresses;
@@ -867,18 +885,30 @@ PreservedAnalyses LiftABIPass::run(Module &M, ModuleAnalysisManager &MAM) {
       }
     }
   }
+  std::vector<Function *> SigOrder;
+  SigOrder.reserve(Signatures.size());
+  for (Function &F : M)
+    if (Signatures.count(&F))
+      SigOrder.push_back(&F);
+
   bool Progress;
   do {
     Progress = false;
-    for (SlotValues &SV : Slots)
-      if (llvm::any_of(SV.Values, [&](Value *V) { return Addresses.count(V); }))
+    for (size_t Si = 0; Si < Slots.size();) {
+      SlotValues &SV = Slots[Si];
+      if (llvm::any_of(SV.Values, [&](Value *V) { return Addresses.count(V); })) {
         for (Value *V : SV.Values)
           Progress |= Mark(V);
-    for (Function &F : M) {
-      auto It = Signatures.find(&F);
-      if (It == Signatures.end())
-        continue;
-      Signature &S = It->second;
+        // All values in this slot are now marked; never rescan it.
+        SV = std::move(Slots.back());
+        Slots.pop_back();
+      } else {
+        ++Si;
+      }
+    }
+    for (Function *Fp : SigOrder) {
+      Function &F = *Fp;
+      Signature &S = Signatures[Fp];
       for (Argument &A : F.args()) {
         if (A.getType()->isIntegerTy(64) && Addresses.count(&A) && !S.Pointers[A.getArgNo()]) {
           S.Pointers[A.getArgNo()] = true;
@@ -942,10 +972,10 @@ PreservedAnalyses LiftABIPass::run(Module &M, ModuleAnalysisManager &MAM) {
   bool Grew;
   do {
     Grew = false;
-    for (Function &F : M)
-      if (Signatures.count(&F) && !Dead.count(&F) && deadReturn(F, Dead) &&
-          incidentalReturn(F) && !returnsFirstArgument(F)) {
-        Dead.insert(&F);
+    for (Function *Fp : SigOrder)
+      if (!Dead.count(Fp) && deadReturn(*Fp, Dead) &&
+          incidentalReturn(*Fp) && !returnsFirstArgument(*Fp)) {
+        Dead.insert(Fp);
         Grew = true;
       }
   } while (Grew);
@@ -977,68 +1007,65 @@ PreservedAnalyses LiftABIPass::run(Module &M, ModuleAnalysisManager &MAM) {
     rewriteSignature(*F, S, Touched);
     Changed = true;
   }
-  // Memory is untyped on this target. A pointer-sized integer load consumed
-  // as an address can load ptr directly, preserving integer-only uses through
-  // ptrtoint. Keep alignment, atomic ordering, alias metadata and provenance.
-  SmallVector<LoadInst *, 32> Loads;
-  for (Function &F : M)
-    for (Instruction &I : instructions(F))
-      if (auto *L = dyn_cast<LoadInst>(&I))
-        Loads.push_back(L);
-  for (LoadInst *L : Loads) {
-    if (!L->getType()->isIntegerTy(64) || L->getMetadata(LLVMContext::MD_range))
+  // Per-function load/store/indirect-call retyping: all three are local to
+  // each function, so running them together keeps each function's IR hot in
+  // cache while preserving load -> store -> indirect-call order.
+  for (Function &F : M) {
+    if (F.isDeclaration())
       continue;
-    SmallVector<IntToPtrInst *, 8> Casts;
-    for (User *U : L->users())
-      if (auto *P = dyn_cast<IntToPtrInst>(U))
-        if (P->getAddressSpace() == 0)
-          Casts.push_back(P);
-    if (Casts.empty())
-      continue;
-    IRBuilder<> B(L);
-    auto *P = cast<LoadInst>(L->clone());
-    P->mutateType(B.getPtrTy());
-    P->insertBefore(L->getIterator());
-    for (IntToPtrInst *C : Casts) {
-      C->replaceAllUsesWith(P);
-      C->eraseFromParent();
-    }
-    if (!L->use_empty()) {
-      Value *Bits = B.CreatePtrToInt(P, L->getType(), "field.bits");
-      copyOrigin(cast<Instruction>(Bits), *L);
-      L->replaceAllUsesWith(Bits);
-    }
-    L->eraseFromParent();
-    Changed = true;
-    Touched.insert(P->getFunction());
-  }
-  // The same holds for stores: an address stored as its integer bits stores
-  // the pointer itself.
-  for (Function &F : M)
-    for (Instruction &I : instructions(F))
-      if (auto *St = dyn_cast<StoreInst>(&I))
-        if (auto *P = dyn_cast<PtrToIntInst>(St->getValueOperand()))
-          if (P->getType()->isIntegerTy(64) && P->getPointerOperand()->getType()->isPointerTy() &&
-              P->getPointerAddressSpace() == 0) {
-            St->setOperand(0, P->getPointerOperand());
-            Changed = true;
-            Touched.insert(&F);
-          }
-  // Indirect calls carry the call site's own function type: pass addresses as
-  // pointers, and read a result that is only ever truncated at its width.
-  SmallVector<CallBase *, 32> Indirect;
-  for (Function &F : M)
-    for (Instruction &I : instructions(F))
-      if (auto *CB = dyn_cast<CallBase>(&I))
+    SmallVector<LoadInst *, 16> Loads;
+    SmallVector<StoreInst *, 16> Stores;
+    SmallVector<CallBase *, 16> Indirect;
+    for (Instruction &I : instructions(F)) {
+      if (auto *L = dyn_cast<LoadInst>(&I)) {
+        if (L->getType()->isIntegerTy(64) && !L->getMetadata(LLVMContext::MD_range))
+          Loads.push_back(L);
+      } else if (auto *St = dyn_cast<StoreInst>(&I)) {
+        Stores.push_back(St);
+      } else if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (!CB->getCalledFunction() && !CB->isInlineAsm() && !isa<CallBrInst>(CB) &&
             !CB->isMustTailCall() && !CB->getFunctionType()->isVarArg())
           Indirect.push_back(CB);
-  for (CallBase *CB : Indirect) {
-    Function *F = CB->getFunction();
-    if (retypeIndirectCall(*CB)) {
-      Changed = true;
-      Touched.insert(F);
+      }
     }
+    for (LoadInst *L : Loads) {
+      SmallVector<IntToPtrInst *, 8> Casts;
+      for (User *U : L->users())
+        if (auto *P = dyn_cast<IntToPtrInst>(U))
+          if (P->getAddressSpace() == 0)
+            Casts.push_back(P);
+      if (Casts.empty())
+        continue;
+      IRBuilder<> B(L);
+      auto *P = cast<LoadInst>(L->clone());
+      P->mutateType(B.getPtrTy());
+      P->insertBefore(L->getIterator());
+      for (IntToPtrInst *C : Casts) {
+        C->replaceAllUsesWith(P);
+        C->eraseFromParent();
+      }
+      if (!L->use_empty()) {
+        Value *Bits = B.CreatePtrToInt(P, L->getType(), "field.bits");
+        copyOrigin(cast<Instruction>(Bits), *L);
+        L->replaceAllUsesWith(Bits);
+      }
+      L->eraseFromParent();
+      Changed = true;
+      Touched.insert(&F);
+    }
+    for (StoreInst *St : Stores)
+      if (auto *P = dyn_cast<PtrToIntInst>(St->getValueOperand()))
+        if (P->getType()->isIntegerTy(64) && P->getPointerOperand()->getType()->isPointerTy() &&
+            P->getPointerAddressSpace() == 0) {
+          St->setOperand(0, P->getPointerOperand());
+          Changed = true;
+          Touched.insert(&F);
+        }
+    for (CallBase *CB : Indirect)
+      if (retypeIndirectCall(*CB)) {
+        Changed = true;
+        Touched.insert(&F);
+      }
   }
   if (!Changed)
     return PreservedAnalyses::all();
@@ -1057,5 +1084,1027 @@ PreservedAnalyses LiftABIPass::run(Module &M, ModuleAnalysisManager &MAM) {
         FAM.invalidate(*F, FPM.run(*F, FAM));
   }
   return PreservedAnalyses::none();
+}
+
+namespace {
+
+Type *cloneTypeInto(const Type *Src, LLVMContext &Ctx) {
+  if (Src->isVoidTy()) return Type::getVoidTy(Ctx);
+  if (Src->isIntegerTy()) return IntegerType::get(Ctx, Src->getIntegerBitWidth());
+  if (Src->isHalfTy()) return Type::getHalfTy(Ctx);
+  if (Src->isBFloatTy()) return Type::getBFloatTy(Ctx);
+  if (Src->isFloatTy()) return Type::getFloatTy(Ctx);
+  if (Src->isDoubleTy()) return Type::getDoubleTy(Ctx);
+  if (Src->isX86_FP80Ty()) return Type::getX86_FP80Ty(Ctx);
+  if (Src->isFP128Ty()) return Type::getFP128Ty(Ctx);
+  if (Src->isPointerTy()) return PointerType::get(Ctx, Src->getPointerAddressSpace());
+  if (auto *AT = dyn_cast<ArrayType>(Src))
+    return ArrayType::get(cloneTypeInto(AT->getElementType(), Ctx), AT->getNumElements());
+  if (auto *VT = dyn_cast<FixedVectorType>(Src))
+    return FixedVectorType::get(cloneTypeInto(VT->getElementType(), Ctx), VT->getNumElements());
+  if (auto *ST = dyn_cast<StructType>(Src)) {
+    SmallVector<Type *, 8> Elts;
+    for (Type *E : ST->elements())
+      Elts.push_back(cloneTypeInto(E, Ctx));
+    return StructType::get(Ctx, Elts, ST->isPacked());
+  }
+  if (auto *FT = dyn_cast<FunctionType>(Src)) {
+    SmallVector<Type *, 8> Params;
+    for (Type *P : FT->params())
+      Params.push_back(cloneTypeInto(P, Ctx));
+    return FunctionType::get(cloneTypeInto(FT->getReturnType(), Ctx), Params, FT->isVarArg());
+  }
+  return PointerType::getUnqual(Ctx);
+}
+
+struct SharedAbs {
+  struct FnDesc {
+    std::string Name;
+    const FunctionType *FT = nullptr;
+    uint64_t VA = 0;
+  };
+  struct GlobDesc {
+    uint64_t VA = 0;
+    uint64_t Size = 0;
+    std::string Name;
+    bool IsConst = false;
+    const Type *ValTy = nullptr;
+  };
+  DenseMap<uint64_t, FnDesc> Functions;
+  std::vector<GlobDesc> Globals;
+};
+
+struct ShardAbs {
+  Module &M;
+  const SharedAbs &Shared;
+  DenseMap<uint64_t, Function *> LocalFns;
+  DenseMap<uint64_t, GlobalVariable *> LocalGlobs;
+
+  ShardAbs(Module &M, const SharedAbs &Shared) : M(M), Shared(Shared) {
+    for (Function &F : M)
+      if (auto VA = ir::getFunctionVA(F))
+        if (*VA != ~0ULL && *VA != ~1ULL)
+          LocalFns.try_emplace(*VA, &F);
+    for (GlobalVariable &G : M.globals())
+      if (auto VA = ir::getGlobalVA(G))
+        if (*VA != ~0ULL && *VA != ~1ULL)
+          LocalGlobs.try_emplace(*VA, &G);
+  }
+
+  Constant *forAddress(uint64_t V) {
+    if (V != ~0ULL && V != ~1ULL) {
+      if (auto It = LocalFns.find(V); It != LocalFns.end())
+        return It->second;
+      if (auto It = Shared.Functions.find(V); It != Shared.Functions.end()) {
+        const SharedAbs::FnDesc &D = It->second;
+        Function *F = M.getFunction(D.Name);
+        if (!F) {
+          auto *FT = cast<FunctionType>(cloneTypeInto(D.FT, M.getContext()));
+          F = Function::Create(FT, GlobalValue::ExternalLinkage, D.Name, &M);
+          ir::setFunctionVA(*F, D.VA);
+        }
+        LocalFns[V] = F;
+        return F;
+      }
+    }
+    auto It = std::upper_bound(
+        Shared.Globals.begin(), Shared.Globals.end(), V,
+        [](uint64_t V, const SharedAbs::GlobDesc &G) { return V < G.VA; });
+    if (It == Shared.Globals.begin())
+      return nullptr;
+    --It;
+    if (V >= It->VA + It->Size)
+      return nullptr;
+    GlobalVariable *G = nullptr;
+    if (It->VA != ~0ULL && It->VA != ~1ULL) {
+      if (auto GIt = LocalGlobs.find(It->VA); GIt != LocalGlobs.end())
+        G = GIt->second;
+    }
+    if (!G) {
+      G = M.getNamedGlobal(It->Name);
+      if (!G) {
+        Type *Ty = cloneTypeInto(It->ValTy, M.getContext());
+        G = new GlobalVariable(M, Ty, It->IsConst, GlobalValue::ExternalLinkage,
+                               nullptr, It->Name);
+        ir::setGlobalVA(*G, It->VA);
+      }
+      if (It->VA != ~0ULL && It->VA != ~1ULL)
+        LocalGlobs[It->VA] = G;
+    }
+    if (V == It->VA)
+      return G;
+    LLVMContext &C = M.getContext();
+    Constant *Idx = ConstantInt::get(Type::getInt64Ty(C), V - It->VA);
+    return ConstantExpr::getGetElementPtr(Type::getInt8Ty(C), G, Idx);
+  }
+};
+
+Constant *resolveConstantSharded(Constant *C, ShardAbs &Abs) {
+  auto *CE = dyn_cast<ConstantExpr>(C);
+  if (!CE)
+    return C;
+  if (CE->getOpcode() == Instruction::IntToPtr)
+    if (auto *CI = dyn_cast<ConstantInt>(CE->getOperand(0)))
+      if (Constant *R = Abs.forAddress(CI->getZExtValue()))
+        return R->getType() == C->getType() ? R : C;
+  switch (CE->getOpcode()) {
+  case Instruction::InsertElement:
+  case Instruction::ExtractElement:
+  case Instruction::ShuffleVector:
+  case Instruction::GetElementPtr:
+    break;
+  default:
+    if (!CE->isCast() &&
+        !(Instruction::isBinaryOp(CE->getOpcode()) &&
+          CE->getNumOperands() == 2))
+      return C;
+    break;
+  }
+  SmallVector<Constant *, 8> Ops;
+  bool Any = false;
+  for (Value *Op : CE->operands()) {
+    Constant *CO = cast<Constant>(Op);
+    Constant *RO = resolveConstantSharded(CO, Abs);
+    Any |= RO != CO;
+    Ops.push_back(RO);
+  }
+  return Any ? CE->getWithOperands(Ops) : C;
+}
+
+class ShardPool {
+  size_t N;
+  std::mutex Mu;
+  std::condition_variable StartCV;
+  std::condition_variable DoneCV;
+  function_ref<void(size_t)> Task;
+  uint64_t Gen = 0;
+  size_t Remaining = 0;
+  bool Stop = false;
+  std::vector<std::thread> Workers;
+
+public:
+  explicit ShardPool(size_t N) : N(N) {
+    if (N <= 1)
+      return;
+    const size_t NumW = std::min<size_t>(
+        N, std::max<size_t>(1, std::thread::hardware_concurrency()));
+    Workers.reserve(NumW);
+    for (size_t W = 0; W < NumW; ++W) {
+      Workers.emplace_back([this, W, NumW] {
+        uint64_t LastGen = 0;
+        for (;;) {
+          function_ref<void(size_t)> Fn;
+          {
+            std::unique_lock<std::mutex> Lock(Mu);
+            StartCV.wait(Lock, [&] { return Stop || Gen != LastGen; });
+            if (Stop)
+              return;
+            LastGen = Gen;
+            Fn = Task;
+          }
+          for (size_t I = W; I < this->N; I += NumW)
+            Fn(I);
+          {
+            std::lock_guard<std::mutex> Lock(Mu);
+            if (--Remaining == 0)
+              DoneCV.notify_one();
+          }
+        }
+      });
+    }
+  }
+  ~ShardPool() {
+    if (Workers.empty())
+      return;
+    {
+      std::lock_guard<std::mutex> Lock(Mu);
+      Stop = true;
+    }
+    StartCV.notify_all();
+    for (std::thread &W : Workers)
+      W.join();
+  }
+  void run(function_ref<void(size_t)> Body) {
+    if (N <= 1) {
+      for (size_t I = 0; I < N; ++I)
+        Body(I);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> Lock(Mu);
+      Task = Body;
+      Remaining = Workers.size();
+      ++Gen;
+    }
+    StartCV.notify_all();
+    std::unique_lock<std::mutex> Lock(Mu);
+    DoneCV.wait(Lock, [&] { return Remaining == 0; });
+  }
+};
+
+} // namespace
+
+void runLiftABISharded(
+    ArrayRef<Module *> Shards,
+    function_ref<void(Module &, ArrayRef<Function *>)> RunRefine,
+    function_ref<void(function_ref<void(size_t)>)> RunShards) {
+  const size_t N = Shards.size();
+  if (N == 0)
+    return;
+  const DataLayout &DL0 = Shards[0]->getDataLayout();
+  if (DL0.getPointerSizeInBits() != 64 || DL0.isNonIntegralAddressSpace(0))
+    return;
+  std::optional<ShardPool> LocalPool;
+  if (!RunShards)
+    LocalPool.emplace(N);
+  auto runParallelShards = [&](size_t, function_ref<void(size_t)> Body) {
+    if (RunShards)
+      RunShards(Body);
+    else
+      LocalPool->run(Body);
+  };
+  static const bool TimePhases = [] {
+    const char *V = std::getenv("REVENANT_ARTIFACT_TIMING");
+    return V && *V == '1';
+  }();
+  auto PhaseStart = std::chrono::steady_clock::now();
+  auto lap = [&](const char *What) {
+    if (!TimePhases)
+      return;
+    auto Now = std::chrono::steady_clock::now();
+    errs() << "[artifact-time] liftabi." << What << ": "
+           << format("%.1f", std::chrono::duration<double, std::milli>(
+                                 Now - PhaseStart)
+                                 .count())
+           << " ms\n";
+    PhaseStart = Now;
+  };
+  // Phase 0: Build shared VA -> symbol directory across all shards. Every
+  // shard claims nearly every function, so the directory sees millions of
+  // entries. Shards collect theirs in parallel, split by address; each
+  // address part then applies the serial rule (the first entry stays unless
+  // a later definition has another type) in shard, then module order.
+  SharedAbs Shared;
+  {
+    struct DirEntry {
+      uint64_t VA;
+      Function *F;
+    };
+    auto partOf = [N](uint64_t VA) {
+      return static_cast<size_t>(((VA * 0x9E3779B97F4A7C15ULL) >> 32) % N);
+    };
+    std::vector<std::vector<SharedAbs::GlobDesc>> ShardGlobs(N);
+    std::vector<std::vector<std::vector<DirEntry>>> ShardFns(N);
+    runParallelShards(N, [&](size_t S) {
+      Module &M = *Shards[S];
+      const DataLayout &DL = M.getDataLayout();
+      for (GlobalVariable &G : M.globals())
+        if (auto VA = ir::getGlobalVA(G))
+          ShardGlobs[S].push_back(
+              {*VA, DL.getTypeAllocSize(G.getValueType()).getFixedValue(),
+               G.getName().str(), G.isConstant(), G.getValueType()});
+      ShardFns[S].resize(N);
+      for (Function &F : M)
+        if (auto VA = ir::getFunctionVA(F))
+          if (*VA != ~0ULL && *VA != ~1ULL)
+            ShardFns[S][partOf(*VA)].push_back({*VA, &F});
+    });
+    std::vector<DenseMap<uint64_t, SharedAbs::FnDesc>> PartFns(N);
+    runParallelShards(N, [&](size_t P) {
+      DenseMap<uint64_t, SharedAbs::FnDesc> &Map = PartFns[P];
+      for (size_t S = 0; S < N; ++S)
+        for (const DirEntry &E : ShardFns[S][P]) {
+          auto It = Map.find(E.VA);
+          if (It == Map.end() || (!E.F->isDeclaration() &&
+                                  It->second.FT != E.F->getFunctionType()))
+            Map[E.VA] = {E.F->getName().str(), E.F->getFunctionType(), E.VA};
+        }
+    });
+    size_t NumFns = 0, NumGlobs = 0;
+    for (const auto &Map : PartFns)
+      NumFns += Map.size();
+    for (const auto &Globs : ShardGlobs)
+      NumGlobs += Globs.size();
+    Shared.Functions.reserve(NumFns);
+    for (auto &Map : PartFns)
+      for (auto &E : Map)
+        Shared.Functions.try_emplace(E.first, std::move(E.second));
+    Shared.Globals.reserve(NumGlobs);
+    for (auto &Globs : ShardGlobs)
+      std::move(Globs.begin(), Globs.end(), std::back_inserter(Shared.Globals));
+  }
+  llvm::stable_sort(Shared.Globals,
+                    [](const SharedAbs::GlobDesc &A,
+                       const SharedAbs::GlobDesc &B) { return A.VA < B.VA; });
+  lap("directory");
+
+  struct SlotValues {
+    Function *Parent = nullptr;
+    SmallVector<Value *, 4> Values;
+  };
+  struct ShardCtx {
+    SmallPtrSet<Function *, 32> Touched;
+    DenseMap<Function *, Signature> Signatures;
+    SmallPtrSet<Value *, 32> Addresses;
+    std::vector<SlotValues> Slots;
+    SmallPtrSet<const Value *, 32> Held;
+    std::vector<Function *> SigOrder;
+    std::vector<Signature *> SigPtrs;
+    std::vector<uint32_t> SigGlobalId;
+    DenseMap<const Function *, uint32_t> FnToId;
+    DenseMap<const Function *, uint32_t> FnToLocalIdx;
+    std::vector<SmallVector<uint32_t, 4>> CalleesOf;
+    std::vector<SmallVector<uint32_t, 2>> FnSlots;
+    SmallVector<uint32_t, 8> UnrewritableSlots;
+    std::vector<uint32_t> Work;
+    std::vector<uint8_t> InWork;
+    std::vector<uint32_t> Dirty;
+    StringSet<> LocalCannotRewrite;
+    bool Changed = false;
+  };
+  std::vector<ShardCtx> SCs(N);
+
+  // Phase 1: Resolve constant inttoptr addresses & collect CannotRewrite in parallel.
+  runParallelShards(N, [&](size_t S) {
+    Module &M = *Shards[S];
+    ShardCtx &SC = SCs[S];
+    ShardAbs Abs(M, Shared);
+    for (GlobalVariable &G : M.globals())
+      if (G.hasInitializer()) {
+        Constant *R = resolveConstantSharded(G.getInitializer(), Abs);
+        if (R != G.getInitializer()) {
+          G.setInitializer(R);
+          SC.Changed = true;
+        }
+      }
+    for (Function &F : M) {
+      SmallVector<CallBase *, 8> Calls;
+      for (Instruction &I : make_early_inc_range(instructions(F))) {
+        if (auto *P = dyn_cast<IntToPtrInst>(&I)) {
+          if (auto *CI = dyn_cast<ConstantInt>(P->getOperand(0))) {
+            if (Constant *R = Abs.forAddress(CI->getZExtValue())) {
+              P->replaceAllUsesWith(R);
+              P->eraseFromParent();
+              SC.Changed = true;
+              SC.Touched.insert(&F);
+              continue;
+            }
+          }
+        }
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (CB && !isa<CallBrInst>(CB) && !CB->isMustTailCall()) {
+          if (auto *CE = dyn_cast<ConstantExpr>(CB->getCalledOperand()))
+            if (CE->getOpcode() == Instruction::IntToPtr)
+              if (isa<ConstantInt>(CE->getOperand(0)))
+                Calls.push_back(CB);
+        }
+        for (Use &U : I.operands()) {
+          auto *C = dyn_cast<Constant>(U.get());
+          if (!C || isa<GlobalValue>(C) || isa<ConstantInt>(C))
+            continue;
+          if (CB && CB->isCallee(&U))
+            continue;
+          Constant *R = resolveConstantSharded(C, Abs);
+          if (R != C) {
+            U.set(R);
+            SC.Changed = true;
+            SC.Touched.insert(&F);
+          }
+        }
+      }
+      for (CallBase *CB : Calls)
+        if (auto *CE = dyn_cast<ConstantExpr>(CB->getCalledOperand()))
+          if (CE->getOpcode() == Instruction::IntToPtr)
+            if (auto *CI = dyn_cast<ConstantInt>(CE->getOperand(0)))
+              if (Constant *R = Abs.forAddress(CI->getZExtValue())) {
+                if (auto *Target = dyn_cast<Function>(R))
+                  retargetCall(*CB, Target);
+                else
+                  CB->setCalledOperand(R);
+                SC.Changed = true;
+                SC.Touched.insert(&F);
+              }
+    }
+    for (Function &F : M)
+      if (!canRewrite(F))
+        SC.LocalCannotRewrite.insert(F.getName());
+  });
+  lap("resolve");
+
+  StringSet<> CannotRewrite;
+  for (const ShardCtx &SC : SCs)
+    for (const auto &E : SC.LocalCannotRewrite)
+      CannotRewrite.insert(E.getKey());
+  lap("cannot-rewrite");
+
+  // Phase 2a: Initialize local Addresses, Slots, Held, and Signatures in parallel.
+  runParallelShards(N, [&](size_t S) {
+    Module &M = *Shards[S];
+    ShardCtx &SC = SCs[S];
+    auto Mark = [&](Value *V) {
+      return !isa<Constant>(V) && SC.Addresses.insert(V).second;
+    };
+    for (Function &F : M) {
+      if (CannotRewrite.contains(F.getName()))
+        continue;
+      Signature &Sig = SC.Signatures[&F];
+      Sig.Pointers.resize(F.arg_size(), false);
+      SC.SigOrder.push_back(&F);
+      for (Instruction &I : instructions(F))
+        if (auto *P = dyn_cast<IntToPtrInst>(&I)) {
+          if (P->getOperand(0)->getType()->isIntegerTy(64))
+            Mark(P->getOperand(0));
+        } else if (auto *P = dyn_cast<PtrToIntInst>(&I)) {
+          if (P->getType()->isIntegerTy(64))
+            SC.Addresses.insert(P);
+        }
+    }
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      for (Instruction &I : F.getEntryBlock()) {
+        auto *A = dyn_cast<AllocaInst>(&I);
+        if (!A)
+          continue;
+        SlotValues SV;
+        SV.Parent = &F;
+        bool Closed = true;
+        bool HoldsPointer = false;
+        for (Use &U : A->uses()) {
+          if (auto *L = dyn_cast<LoadInst>(U.getUser())) {
+            if (L->getType()->isIntegerTy(64))
+              SV.Values.push_back(L);
+            HoldsPointer |= L->getType()->isPointerTy();
+          } else if (auto *St = dyn_cast<StoreInst>(U.getUser());
+                     St && U.getOperandNo() == StoreInst::getPointerOperandIndex()) {
+            Type *T = St->getValueOperand()->getType();
+            if (T->isIntegerTy(64))
+              SV.Values.push_back(St->getValueOperand());
+            HoldsPointer |= T->isPointerTy() || isa<PtrToIntInst>(St->getValueOperand());
+          } else if (auto *C = dyn_cast<CallBase>(U.getUser());
+                     C && C->getCalledFunction() &&
+                     C->getCalledFunction()->getName() == "revenant.o0.keep") {
+          } else {
+            Closed = false;
+          }
+        }
+        if (!Closed)
+          continue;
+        if (HoldsPointer) {
+          for (Value *V : SV.Values) {
+            Mark(V);
+            if (isa<LoadInst>(V))
+              SC.Held.insert(V);
+          }
+        } else if (SV.Values.size() > 1) {
+          SC.Slots.push_back(std::move(SV));
+        }
+      }
+    }
+  });
+  lap("init");
+
+  // Phase 2b: Assign dense function IDs once across all shards so the
+  // distributed fixpoint, dead-return analysis, and rewrite phase index flat
+  // vectors instead of hashing function names on every round.
+  struct GlobalSig {
+    SmallVector<bool, 8> Pointers;
+    bool PointerReturn = false;
+    bool VoidReturn = false;
+    unsigned NarrowBits = 0;
+  };
+  uint32_t NumGlobalFns = 0;
+  {
+    // Ids only index flat vectors: their numbering is free. Names split by
+    // hash into parts; each part numbers its names in shard order, and the
+    // parts' counts offset them into one range.
+    std::vector<std::vector<std::vector<uint32_t>>> ShardParts(N);
+    std::vector<std::vector<uint32_t>> PartOfIdx(N);
+    runParallelShards(N, [&](size_t S) {
+      ShardCtx &SC = SCs[S];
+      const size_t Count = SC.SigOrder.size();
+      SC.SigGlobalId.resize(Count);
+      SC.SigPtrs.resize(Count);
+      SC.FnToId.reserve(Count);
+      SC.FnToLocalIdx.reserve(Count);
+      SC.CalleesOf.resize(Count);
+      SC.FnSlots.resize(Count);
+      SC.InWork.assign(Count, 1);
+      SC.Work.resize(Count);
+      ShardParts[S].resize(N);
+      PartOfIdx[S].resize(Count);
+      for (size_t I = 0; I < Count; ++I) {
+        Function *Fp = SC.SigOrder[I];
+        uint32_t Part = static_cast<uint32_t>(xxh3_64bits(Fp->getName()) % N);
+        PartOfIdx[S][I] = Part;
+        ShardParts[S][Part].push_back(static_cast<uint32_t>(I));
+        SC.SigPtrs[I] = &SC.Signatures[Fp];
+        SC.FnToLocalIdx[Fp] = static_cast<uint32_t>(I);
+        SC.Work[I] = static_cast<uint32_t>(I);
+      }
+    });
+    std::vector<uint32_t> PartSize(N, 0);
+    runParallelShards(N, [&](size_t P) {
+      StringMap<uint32_t> NameToId;
+      for (size_t S = 0; S < N; ++S) {
+        ShardCtx &SC = SCs[S];
+        for (uint32_t I : ShardParts[S][P]) {
+          auto [It, New] = NameToId.try_emplace(SC.SigOrder[I]->getName(),
+                                                NameToId.size());
+          SC.SigGlobalId[I] = It->second;
+        }
+      }
+      PartSize[P] = NameToId.size();
+    });
+    std::vector<uint32_t> PartBase(N, 0);
+    for (size_t P = 0; P < N; ++P) {
+      PartBase[P] = NumGlobalFns;
+      NumGlobalFns += PartSize[P];
+    }
+    runParallelShards(N, [&](size_t S) {
+      ShardCtx &SC = SCs[S];
+      for (size_t I = 0; I < SC.SigOrder.size(); ++I) {
+        SC.SigGlobalId[I] += PartBase[PartOfIdx[S][I]];
+        SC.FnToId[SC.SigOrder[I]] = SC.SigGlobalId[I];
+      }
+    });
+  }
+  lap("ids");
+  // Precompute per-function slot lists and direct callee adjacency in parallel
+  // so Phase 2b runs a worklist over only changed functions instead of
+  // rescanning all functions on every fixpoint round.
+  runParallelShards(N, [&](size_t S) {
+    ShardCtx &SC = SCs[S];
+    for (size_t Si = 0; Si < SC.Slots.size(); ++Si) {
+      if (auto It = SC.FnToLocalIdx.find(SC.Slots[Si].Parent);
+          It != SC.FnToLocalIdx.end())
+        SC.FnSlots[It->second].push_back(static_cast<uint32_t>(Si));
+      else
+        SC.UnrewritableSlots.push_back(static_cast<uint32_t>(Si));
+    }
+    for (size_t Idx = 0; Idx < SC.SigOrder.size(); ++Idx) {
+      Function *Fp = SC.SigOrder[Idx];
+      for (User *U : Fp->users())
+        if (auto *C = dyn_cast<CallBase>(U);
+            C && C->getCalledOperand() == Fp)
+          if (auto It = SC.FnToLocalIdx.find(C->getFunction());
+              It != SC.FnToLocalIdx.end())
+            SC.CalleesOf[It->second].push_back(static_cast<uint32_t>(Idx));
+    }
+    for (auto &Vec : SC.CalleesOf) {
+      llvm::sort(Vec);
+      Vec.erase(std::unique(Vec.begin(), Vec.end()), Vec.end());
+    }
+  });
+  lap("adjacency");
+  std::vector<GlobalSig> GlobalSigs(NumGlobalFns);
+  std::vector<uint32_t> GlobalEpoch(NumGlobalFns, 0);
+  std::vector<uint8_t> ShardActive(N, 1);
+  uint32_t Round = 0;
+  for (;;) {
+    ++Round;
+    runParallelShards(N, [&](size_t S) {
+      ShardCtx &SC = SCs[S];
+      SC.Dirty.clear();
+      if (!ShardActive[S])
+        return;
+      std::vector<uint8_t> MarkedDirty(SC.SigOrder.size(), 0);
+      auto MarkDirty = [&](uint32_t Idx) {
+        if (!MarkedDirty[Idx]) {
+          MarkedDirty[Idx] = 1;
+          SC.Dirty.push_back(Idx);
+        }
+      };
+      auto Enqueue = [&](uint32_t Idx) {
+        if (!SC.InWork[Idx]) {
+          SC.InWork[Idx] = 1;
+          SC.Work.push_back(Idx);
+        }
+      };
+      bool CheckUnrewritable = (Round == 1 && !SC.UnrewritableSlots.empty());
+      auto Mark = [&](Value *V) {
+        if (isa<Constant>(V) || !SC.Addresses.insert(V).second)
+          return false;
+        if (auto *A = dyn_cast<Argument>(V)) {
+          if (auto It = SC.FnToLocalIdx.find(A->getParent());
+              It != SC.FnToLocalIdx.end())
+            Enqueue(It->second);
+          else if (!SC.UnrewritableSlots.empty())
+            CheckUnrewritable = true;
+        } else if (auto *I = dyn_cast<Instruction>(V)) {
+          if (auto It = SC.FnToLocalIdx.find(I->getFunction());
+              It != SC.FnToLocalIdx.end())
+            Enqueue(It->second);
+          else if (!SC.UnrewritableSlots.empty())
+            CheckUnrewritable = true;
+          if (auto *C = dyn_cast<CallBase>(I))
+            if (auto *Callee = dyn_cast_or_null<Function>(C->getCalledOperand()))
+              if (auto It = SC.FnToLocalIdx.find(Callee);
+                  It != SC.FnToLocalIdx.end())
+                Enqueue(It->second);
+        }
+        return true;
+      };
+      auto DrainUnrewritable = [&] {
+        while (CheckUnrewritable) {
+          CheckUnrewritable = false;
+          for (size_t K = 0; K < SC.UnrewritableSlots.size();) {
+            SlotValues &SV = SC.Slots[SC.UnrewritableSlots[K]];
+            if (llvm::any_of(SV.Values,
+                             [&](Value *V) { return SC.Addresses.count(V); })) {
+              for (Value *V : SV.Values)
+                Mark(V);
+              SC.UnrewritableSlots[K] = SC.UnrewritableSlots.back();
+              SC.UnrewritableSlots.pop_back();
+            } else {
+              ++K;
+            }
+          }
+        }
+      };
+      DrainUnrewritable();
+      size_t Head = 0;
+      while (Head < SC.Work.size()) {
+        uint32_t Idx = SC.Work[Head++];
+        SC.InWork[Idx] = 0;
+        // Propagate any pending stack slots in this function.
+        auto &FSlots = SC.FnSlots[Idx];
+        for (size_t K = 0; K < FSlots.size();) {
+          SlotValues &SV = SC.Slots[FSlots[K]];
+          if (llvm::any_of(SV.Values,
+                           [&](Value *V) { return SC.Addresses.count(V); })) {
+            for (Value *V : SV.Values)
+              Mark(V);
+            FSlots[K] = FSlots.back();
+            FSlots.pop_back();
+          } else {
+            ++K;
+          }
+        }
+        Function &F = *SC.SigOrder[Idx];
+        Signature &Sig = *SC.SigPtrs[Idx];
+        bool SigChanged = false;
+        bool PtrGained = false;
+        for (Argument &A : F.args()) {
+          if (A.getType()->isIntegerTy(64) && SC.Addresses.count(&A) &&
+              !Sig.Pointers[A.getArgNo()]) {
+            Sig.Pointers[A.getArgNo()] = true;
+            SigChanged = true;
+            PtrGained = true;
+          }
+          if (Sig.Pointers[A.getArgNo()])
+            Mark(&A);
+        }
+        for (User *U : F.users())
+          if (auto *C = dyn_cast<CallBase>(U)) {
+            if (C->getCalledOperand() != &F)
+              continue;
+            if (C->getType()->isIntegerTy(64) && SC.Addresses.count(C) &&
+                !Sig.PointerReturn) {
+              Sig.PointerReturn = true;
+              SigChanged = true;
+            }
+            if (Sig.PointerReturn && C->getType()->isIntegerTy(64))
+              Mark(C);
+            for (unsigned J = 0; J < Sig.Pointers.size() && J < C->arg_size();
+                 ++J) {
+              Value *Arg = C->getArgOperand(J);
+              if (!Arg->getType()->isIntegerTy(64))
+                continue;
+              if (Sig.Pointers[J])
+                Mark(Arg);
+              else if (F.getArg(J)->getType()->isIntegerTy(64) &&
+                       pointerBits(Arg, SC.Signatures, SC.Held)) {
+                Sig.Pointers[J] = true;
+                SigChanged = true;
+                PtrGained = true;
+              }
+            }
+          }
+        if (!Sig.PointerReturn && F.getReturnType()->isIntegerTy(64))
+          for (BasicBlock &BB : F)
+            if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+              if (R->getReturnValue() && SC.Addresses.count(R->getReturnValue())) {
+                Sig.PointerReturn = true;
+                SigChanged = true;
+                break;
+              }
+        if (Sig.PointerReturn)
+          for (BasicBlock &BB : F)
+            if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+              if (R->getReturnValue())
+                Mark(R->getReturnValue());
+        if (SigChanged) {
+          MarkDirty(Idx);
+          Enqueue(Idx);
+          if (PtrGained)
+            for (uint32_t CalleeIdx : SC.CalleesOf[Idx])
+              Enqueue(CalleeIdx);
+        }
+        if (CheckUnrewritable)
+          DrainUnrewritable();
+      }
+      SC.Work.clear();
+    });
+
+    // Merge only signatures that gained bits this round.
+    bool AnyGlobalChanged = false;
+    for (size_t S = 0; S < N; ++S) {
+      ShardCtx &SC = SCs[S];
+      for (uint32_t Idx : SC.Dirty) {
+        const Signature &Sig = *SC.SigPtrs[Idx];
+        uint32_t Gid = SC.SigGlobalId[Idx];
+        GlobalSig &G = GlobalSigs[Gid];
+        if (G.Pointers.size() < Sig.Pointers.size())
+          G.Pointers.resize(Sig.Pointers.size(), false);
+        bool Changed = false;
+        for (unsigned J = 0; J < Sig.Pointers.size(); ++J)
+          if (Sig.Pointers[J] && !G.Pointers[J]) {
+            G.Pointers[J] = true;
+            Changed = true;
+          }
+        if (Sig.PointerReturn && !G.PointerReturn) {
+          G.PointerReturn = true;
+          Changed = true;
+        }
+        if (Changed) {
+          GlobalEpoch[Gid] = Round;
+          AnyGlobalChanged = true;
+        }
+      }
+    }
+    if (!AnyGlobalChanged)
+      break;
+    // Broadcast updated global signatures back to shards and seed each
+    // shard's worklist with only the affected functions.
+    ShardActive.assign(N, 0);
+    runParallelShards(N, [&](size_t S) {
+      ShardCtx &SC = SCs[S];
+      bool Learned = false;
+      auto Enqueue = [&](uint32_t Idx) {
+        if (!SC.InWork[Idx]) {
+          SC.InWork[Idx] = 1;
+          SC.Work.push_back(Idx);
+        }
+      };
+      for (size_t Idx = 0; Idx < SC.SigOrder.size(); ++Idx) {
+        uint32_t Gid = SC.SigGlobalId[Idx];
+        if (GlobalEpoch[Gid] != Round)
+          continue;
+        Signature &Sig = *SC.SigPtrs[Idx];
+        const GlobalSig &G = GlobalSigs[Gid];
+        bool LocalChanged = false;
+        bool PtrGained = false;
+        for (unsigned J = 0; J < Sig.Pointers.size() && J < G.Pointers.size(); ++J) {
+          if (G.Pointers[J] && !Sig.Pointers[J]) {
+            Sig.Pointers[J] = true;
+            LocalChanged = true;
+            PtrGained = true;
+          }
+        }
+        if (G.PointerReturn && !Sig.PointerReturn) {
+          Sig.PointerReturn = true;
+          LocalChanged = true;
+        }
+        if (LocalChanged) {
+          Learned = true;
+          Enqueue(static_cast<uint32_t>(Idx));
+          if (PtrGained)
+            for (uint32_t CalleeIdx : SC.CalleesOf[Idx])
+              Enqueue(CalleeIdx);
+        }
+      }
+      ShardActive[S] = Learned ? 1 : 0;
+    });
+    if (!llvm::is_contained(ShardActive, uint8_t(1)))
+      break;
+  }
+  lap("fixpoint");
+
+  // Phase 3: Dead-return and narrow-return recovery across shards.
+  struct LocalRetUse {
+    uint32_t Gid = 0;
+    bool HasUse = false;
+    bool HasNonDeadUse = false;
+    bool AllCallersReadByte = true;
+    SmallVector<uint32_t, 4> RetCallers;
+    bool HasDef = false;
+    bool IsVoid = false;
+    bool Incidental = false;
+    bool ReturnsFirstArg = false;
+  };
+  std::vector<std::vector<LocalRetUse>> RetUses(N);
+  runParallelShards(N, [&](size_t S) {
+    ShardCtx &SC = SCs[S];
+    auto &Out = RetUses[S];
+    Out.reserve(SC.SigOrder.size());
+    for (size_t Idx = 0; Idx < SC.SigOrder.size(); ++Idx) {
+      Function *Fp = SC.SigOrder[Idx];
+      LocalRetUse U;
+      U.Gid = SC.SigGlobalId[Idx];
+      U.HasUse = !Fp->use_empty();
+      U.AllCallersReadByte = callersReadByte(*Fp);
+      for (const Use &Us : Fp->uses()) {
+        auto *C = dyn_cast<CallBase>(Us.getUser());
+        if (!C || !C->isCallee(&Us)) {
+          U.HasNonDeadUse = true;
+          break;
+        }
+        for (const User *R : C->users()) {
+          if (auto *Ret = dyn_cast<ReturnInst>(R)) {
+            auto CIt = SC.FnToId.find(Ret->getFunction());
+            if (CIt != SC.FnToId.end())
+              U.RetCallers.push_back(CIt->second);
+            else
+              U.HasNonDeadUse = true;
+          } else {
+            U.HasNonDeadUse = true;
+          }
+        }
+      }
+      if (!Fp->isDeclaration()) {
+        U.HasDef = true;
+        U.IsVoid = Fp->getReturnType()->isVoidTy();
+        U.Incidental = incidentalReturn(*Fp);
+        U.ReturnsFirstArg = returnsFirstArgument(*Fp);
+      }
+      Out.push_back(std::move(U));
+    }
+  });
+  lap("ret-uses");
+
+  struct MergedRetUse {
+    bool HasUse = false;
+    bool HasNonDeadUse = false;
+    bool AllCallersReadByte = true;
+    SmallVector<uint32_t, 4> RetCallers;
+    bool HasDef = false;
+    bool IsVoid = false;
+    bool Incidental = false;
+    bool ReturnsFirstArg = false;
+  };
+  std::vector<MergedRetUse> MergedRet(NumGlobalFns);
+  for (size_t S = 0; S < N; ++S) {
+    for (LocalRetUse &U : RetUses[S]) {
+      MergedRetUse &M = MergedRet[U.Gid];
+      M.HasUse |= U.HasUse;
+      M.HasNonDeadUse |= U.HasNonDeadUse;
+      M.AllCallersReadByte &= U.AllCallersReadByte;
+      M.RetCallers.append(U.RetCallers.begin(), U.RetCallers.end());
+      if (U.HasDef) {
+        M.HasDef = true;
+        M.IsVoid = U.IsVoid;
+        M.Incidental = U.Incidental;
+        M.ReturnsFirstArg = U.ReturnsFirstArg;
+      }
+    }
+  }
+  RetUses.clear();
+
+  std::vector<uint8_t> Dead(NumGlobalFns, 0);
+  bool Grew;
+  do {
+    Grew = false;
+    for (uint32_t Gid = 0; Gid < NumGlobalFns; ++Gid) {
+      const MergedRetUse &M = MergedRet[Gid];
+      if (Dead[Gid] || !M.HasDef || M.IsVoid || !M.HasUse ||
+          M.HasNonDeadUse || !M.Incidental || M.ReturnsFirstArg)
+        continue;
+      bool AllCallersDead = true;
+      for (uint32_t RC : M.RetCallers) {
+        if (!Dead[RC]) {
+          AllCallersDead = false;
+          break;
+        }
+      }
+      if (AllCallersDead) {
+        Dead[Gid] = 1;
+        Grew = true;
+      }
+    }
+  } while (Grew);
+  lap("dead-returns");
+
+  std::vector<SmallVector<std::pair<uint32_t, unsigned>, 64>> LocalNarrow(N);
+  runParallelShards(N, [&](size_t S) {
+    ShardCtx &SC = SCs[S];
+    for (size_t Idx = 0; Idx < SC.SigOrder.size(); ++Idx) {
+      Function *Fp = SC.SigOrder[Idx];
+      if (Fp->isDeclaration())
+        continue;
+      uint32_t Gid = SC.SigGlobalId[Idx];
+      if (Dead[Gid] || GlobalSigs[Gid].PointerReturn)
+        continue;
+      bool ReadByte = MergedRet[Gid].AllCallersReadByte;
+      if (Type *NT = narrowReturnType(*Fp, ReadByte))
+        if (auto *IT = dyn_cast<IntegerType>(NT))
+          LocalNarrow[S].emplace_back(Gid, IT->getBitWidth());
+    }
+  });
+  for (uint32_t Gid = 0; Gid < NumGlobalFns; ++Gid) {
+    if (Dead[Gid]) {
+      GlobalSigs[Gid].VoidReturn = true;
+      GlobalSigs[Gid].PointerReturn = false;
+    }
+  }
+  for (size_t S = 0; S < N; ++S)
+    for (const auto &[Gid, Bits] : LocalNarrow[S])
+      GlobalSigs[Gid].NarrowBits = Bits;
+  lap("narrow");
+
+  // Phase 4: Rewrite signatures, retype loads/stores/indirect calls, and Refine in parallel.
+  runParallelShards(N, [&](size_t S) {
+    Module &M = *Shards[S];
+    ShardCtx &SC = SCs[S];
+    LLVMContext &Ctx = M.getContext();
+    SmallVector<std::pair<Function *, Signature>, 64> ToRewrite;
+    for (size_t Idx = 0; Idx < SC.SigOrder.size(); ++Idx) {
+      Function *Fp = SC.SigOrder[Idx];
+      const GlobalSig &G = GlobalSigs[SC.SigGlobalId[Idx]];
+      Signature LocalS;
+      LocalS.Pointers.resize(Fp->arg_size(), false);
+      for (unsigned J = 0; J < Fp->arg_size() && J < G.Pointers.size(); ++J)
+        LocalS.Pointers[J] = G.Pointers[J];
+      LocalS.PointerReturn = G.PointerReturn;
+      LocalS.VoidReturn = G.VoidReturn;
+      LocalS.NarrowReturn =
+          G.NarrowBits ? IntegerType::get(Ctx, G.NarrowBits) : nullptr;
+      if (LocalS.PointerReturn || LocalS.VoidReturn || LocalS.NarrowReturn ||
+          llvm::is_contained(LocalS.Pointers, true))
+        ToRewrite.emplace_back(Fp, std::move(LocalS));
+    }
+    for (auto &[Fp, LocalS] : ToRewrite) {
+      rewriteSignature(*Fp, LocalS, SC.Touched);
+      SC.Changed = true;
+    }
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      SmallVector<LoadInst *, 16> Loads;
+      SmallVector<StoreInst *, 16> Stores;
+      SmallVector<CallBase *, 16> Indirect;
+      for (Instruction &I : instructions(F)) {
+        if (auto *L = dyn_cast<LoadInst>(&I)) {
+          if (L->getType()->isIntegerTy(64) && !L->getMetadata(LLVMContext::MD_range))
+            Loads.push_back(L);
+        } else if (auto *St = dyn_cast<StoreInst>(&I)) {
+          Stores.push_back(St);
+        } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+          if (!CB->getCalledFunction() && !CB->isInlineAsm() &&
+              !isa<CallBrInst>(CB) && !CB->isMustTailCall() &&
+              !CB->getFunctionType()->isVarArg())
+            Indirect.push_back(CB);
+        }
+      }
+      for (LoadInst *L : Loads) {
+        SmallVector<IntToPtrInst *, 8> Casts;
+        for (User *U : L->users())
+          if (auto *P = dyn_cast<IntToPtrInst>(U))
+            if (P->getAddressSpace() == 0)
+              Casts.push_back(P);
+        if (Casts.empty())
+          continue;
+        IRBuilder<> B(L);
+        auto *P = cast<LoadInst>(L->clone());
+        P->mutateType(B.getPtrTy());
+        P->insertBefore(L->getIterator());
+        for (IntToPtrInst *C : Casts) {
+          C->replaceAllUsesWith(P);
+          C->eraseFromParent();
+        }
+        if (!L->use_empty()) {
+          Value *Bits = B.CreatePtrToInt(P, L->getType(), "field.bits");
+          copyOrigin(cast<Instruction>(Bits), *L);
+          L->replaceAllUsesWith(Bits);
+        }
+        L->eraseFromParent();
+        SC.Changed = true;
+        SC.Touched.insert(&F);
+      }
+      for (StoreInst *St : Stores)
+        if (auto *P = dyn_cast<PtrToIntInst>(St->getValueOperand()))
+          if (P->getType()->isIntegerTy(64) &&
+              P->getPointerOperand()->getType()->isPointerTy() &&
+              P->getPointerAddressSpace() == 0) {
+            St->setOperand(0, P->getPointerOperand());
+            SC.Changed = true;
+            SC.Touched.insert(&F);
+          }
+      for (CallBase *CB : Indirect)
+        if (retypeIndirectCall(*CB)) {
+          SC.Changed = true;
+          SC.Touched.insert(&F);
+        }
+    }
+    if (SC.Changed && RunRefine) {
+      SmallVector<Function *, 64> TouchedDefs;
+      for (Function &F : M)
+        if (!F.isDeclaration() && SC.Touched.count(&F))
+          TouchedDefs.push_back(&F);
+      if (!TouchedDefs.empty())
+        RunRefine(M, TouchedDefs);
+    }
+  });
+  lap("rewrite");
 }
 } // namespace revenant

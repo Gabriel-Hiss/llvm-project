@@ -1,6 +1,8 @@
 //===- LiftNormalize.h - machine state to compiler IR ------------*- C++ -*-===//
 #ifndef REVENANT_TRANSFORMS_LIFTNORMALIZE_H
 #define REVENANT_TRANSFORMS_LIFTNORMALIZE_H
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/IR/PassManager.h"
 #include <vector>
 namespace revenant {
@@ -54,6 +56,18 @@ public:
 private:
   std::vector<llvm::FunctionPassManager> Refine;
 };
+
+/// Distributed equivalent of `LiftABIPass::run` over a set of independent
+/// per-shard modules (each in its own `LLVMContext`). Runs constant address
+/// resolution, interprocedural pointer/dead/narrow signature recovery,
+/// signature rewriting, load/store/indirect-call retyping, and optional
+/// per-shard `RunRefine` over touched definitions in parallel across shards.
+void runLiftABISharded(
+    llvm::ArrayRef<llvm::Module *> Shards,
+    llvm::function_ref<void(llvm::Module &, llvm::ArrayRef<llvm::Function *>)>
+        RunRefine = nullptr,
+    llvm::function_ref<void(llvm::function_ref<void(size_t)>)> RunShards =
+        nullptr);
 class LiftStructsPass : public llvm::PassInfoMixin<LiftStructsPass> {
 public:
   llvm::PreservedAnalyses run(llvm::Module &, llvm::ModuleAnalysisManager &);
