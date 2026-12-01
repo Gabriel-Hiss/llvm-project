@@ -5275,6 +5275,35 @@ void Value::print(raw_ostream &ROS, ModuleSlotTracker &MST,
   }
 }
 
+struct InstructionPrinter::Impl {
+  ModuleSlotTracker &MST;
+  std::string Buf;
+  raw_string_ostream SOS{Buf};
+  formatted_raw_ostream FOS{SOS};
+  AssemblyWriter W;
+
+  explicit Impl(ModuleSlotTracker &MST)
+      : MST(MST), W(FOS, *MST.getMachine(), MST.getModule(), nullptr,
+                    /*IsForDebug=*/false) {}
+};
+
+InstructionPrinter::InstructionPrinter(ModuleSlotTracker &MST)
+    : P(std::make_unique<Impl>(MST)) {}
+
+InstructionPrinter::~InstructionPrinter() = default;
+
+void InstructionPrinter::print(const Instruction &I, std::string &Out) {
+  if (const Function *F = I.getParent() ? I.getParent()->getParent() : nullptr)
+    P->MST.incorporateFunction(*F);
+  P->W.printInstruction(I);
+  // The newline returns the stream's column to zero for the next call, as a
+  // fresh stream starts there.
+  P->FOS << '\n';
+  P->FOS.flush();
+  Out.append(P->Buf, 0, P->Buf.size() - 1);
+  P->Buf.clear();
+}
+
 /// Print without a type, skipping the TypePrinting object.
 ///
 /// \return \c true iff printing was successful.

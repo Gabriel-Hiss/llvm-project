@@ -12,6 +12,7 @@
 #include "llvm/Support/Compiler.h"
 #include <functional>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,7 @@ namespace llvm {
 
 class Module;
 class Function;
+class Instruction;
 class SlotTracker;
 class Value;
 class MDNode;
@@ -103,6 +105,26 @@ public:
       std::vector<std::pair<unsigned, const MDNode *>>;
 
   void collectMDNodes(MachineMDNodeListType &L, unsigned LB, unsigned UB) const;
+};
+
+/// Prints instructions one at a time with a single long-lived writer.
+///
+/// \a Value::print builds a new writer for every call, and building one walks
+/// every global object of the module, so printing each instruction of a large
+/// module that way is quadratic. The text is what \a Value::print gives with
+/// the same \a ModuleSlotTracker. One printer serves one thread.
+class LLVM_ABI InstructionPrinter {
+public:
+  /// \p MST must outlive the printer and track a non-null module.
+  explicit InstructionPrinter(ModuleSlotTracker &MST);
+  ~InstructionPrinter();
+
+  /// Append the text of \p I to \p Out, incorporating its function first.
+  void print(const Instruction &I, std::string &Out);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> P;
 };
 
 } // end namespace llvm
