@@ -1075,13 +1075,23 @@ void expandOverflowIntrinsics(Function &F) {
     expandOverflow(*II);
 }
 
-void packPairReturns(Module &M) {
+void packPairReturns(Module &M, const StringSet<> *PairDefNames) {
   LLVMContext &Ctx = M.getContext();
   Type *I128 = Type::getInt128Ty(Ctx);
+  // Pair-returning functions in module order: definitions, and in a shard
+  // the declarations another shard defines (`PairDefNames`), which take the
+  // same i128 return. Their calls are rewritten in this one order, as in
+  // the whole module where both are definitions: the order places the
+  // edge blocks invokes need.
   SmallVector<Function *, 16> Pairs, DeclPairs;
   for (Function &F : M)
-    if (intPairType(F.getReturnType()) && !F.isIntrinsic())
-      (F.isDeclaration() ? DeclPairs : Pairs).push_back(&F);
+    if (intPairType(F.getReturnType()) && !F.isIntrinsic()) {
+      if (!F.isDeclaration() ||
+          (PairDefNames && PairDefNames->contains(F.getName())))
+        Pairs.push_back(&F);
+      else
+        DeclPairs.push_back(&F);
+    }
   // Re-issues `Call` against `Callee` of type `NewTy` and reads the fields
   // back: out of an i128 return, or, for a declaration narrowed to its
   // first field, that field and an undefined second one.
@@ -1175,10 +1185,13 @@ void packPairReturns(Module &M) {
     NF->setAttributes(F->getAttributes().removeAttributesAtIndex(
         Ctx, AttributeList::ReturnIndex));
     NF->copyMetadata(F, 0);
-    NF->splice(NF->end(), F);
-    for (auto [Old, New] : zip(F->args(), NF->args())) {
-      New.takeName(&Old);
-      Old.replaceAllUsesWith(&New);
+    const bool Defined = !F->isDeclaration();
+    if (Defined) {
+      NF->splice(NF->end(), F);
+      for (auto [Old, New] : zip(F->args(), NF->args())) {
+        New.takeName(&Old);
+        Old.replaceAllUsesWith(&New);
+      }
     }
     // ret { lo, hi } -> ret zext(lo) | zext(hi) << 64.
     DenseMap<std::pair<Value *, unsigned>, Value *> Memo;

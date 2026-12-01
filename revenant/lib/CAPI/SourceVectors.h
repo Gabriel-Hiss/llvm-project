@@ -11,6 +11,7 @@
 #define REVENANT_LIB_CAPI_SOURCEVECTORS_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringSet.h"
 #include <cstdint>
 
 namespace llvm {
@@ -94,7 +95,8 @@ void expandOverflowIntrinsics(llvm::Function &F);
 /// The rustc fork has no aggregate values; i128 it spells natively. A
 /// declaration returning a pair (a C routine linked by name) returns its
 /// first field, rax: `extern "C"` would return the i128 in xmm0.
-void packPairReturns(llvm::Module &M);
+void packPairReturns(llvm::Module &M,
+                     const llvm::StringSet<> *PairDefNames = nullptr);
 
 /// The lifted code reads its thread-local data as the original image did:
 /// `TEB.ThreadLocalStoragePointer[_tls_index]` (gs:[0x58], or gs:[0x30]

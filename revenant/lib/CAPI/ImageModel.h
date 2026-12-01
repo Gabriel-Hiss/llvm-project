@@ -13,7 +13,13 @@
 
 #include "revenant/Core/Program.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -45,7 +51,33 @@ inline constexpr const char *ImageArrayName = "rv_image";
 /// (destructor, catchable types, type descriptors, copy constructors) onto
 /// the recompiled image (`__ImageBase`), since the runtime resolves them
 /// against the module that holds the ThrowInfo.
-void buildImageModel(llvm::Module &M, const Program &P);
+/// Raw `rv_image` word initializer exported directly to the rustc dump writer
+/// so huge PE images do not materialize millions of LLVM `ConstantInt` nodes
+/// inside a `ConstantArray` only to serialize and immediately destroy them.
+struct ImageBlobWords {
+  struct RelocWord {
+    size_t Index = 0;
+    std::string Symbol;
+    int64_t Offset = 0;
+  };
+  std::vector<uint64_t> Raw;
+  std::vector<RelocWord> Relocs;
+};
+
+/// Precomputed whole-program tables shared across shards in `buildImageModel`
+/// so each shard does not rescan all `Program::Functions` or `Img.PointerSlots`.
+struct SharedImageModelData {
+  llvm::StringMap<llvm::SmallVector<uint64_t, 1>> DefNameToVas;
+  llvm::DenseSet<uint64_t> RelocValues;
+};
+
+SharedImageModelData buildSharedImageModelData(const Program &P);
+
+void buildImageModel(
+    llvm::Module &M, const Program &P, bool EmitBlobInit = true,
+    const llvm::DenseMap<uint64_t, std::string> *ExternalFns = nullptr,
+    ImageBlobWords *OutWords = nullptr,
+    const SharedImageModelData *Shared = nullptr);
 
 /// One image-relative (RVA) field of an MSVC ThrowInfo graph.
 struct RvaField {
