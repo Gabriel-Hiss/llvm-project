@@ -14,6 +14,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "revenant/Engine/Session.h"
+#if defined(REVENANT_USE_RPMALLOC)
+#include "rpnew.h"
+#endif
 
 #include <optional>
 #include <string>
@@ -149,13 +152,14 @@ int main(int Argc, char **Argv) {
   }
   if (LibraryDB.empty() && !sys::fs::exists(LibraryDBPath))
     LibraryDBPath.clear();
-  auto SOrErr = Session::open(Input);
+  auto SOrErr = Session::open(Input, *M);
   if (!SOrErr) {
     errs() << "revenant-decompile: " << toString(SOrErr.takeError()) << "\n";
     return 1;
   }
   std::unique_ptr<Session> S = std::move(*SOrErr);
-  S->setMetaMode(*M);
+  if (*M != MetaMode::Embedded)
+    S->setMetaMode(*M);
 
   Lang Out = Lang::C;
   if (!LangOpt.empty()) {
