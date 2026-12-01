@@ -126,6 +126,30 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
 
   unsigned Converted = 0;
   LLVMContext &C = M->getContext();
+  // Track block indices monotonically in O(N) total instead of calling
+  // ir::nameBlock (which walks Fn from begin() per created block, O(N^2)).
+  unsigned TotalBlocks =
+      static_cast<unsigned>(std::distance(Fn.begin(), Fn.end()));
+  auto Cursor = Fn.begin();
+  unsigned CursorIdx = 0;
+  auto indexOfForward = [&](BasicBlock *Target) -> unsigned {
+    while (Cursor != Fn.end() && &*Cursor != Target) {
+      ++Cursor;
+      ++CursorIdx;
+    }
+    if (Cursor == Fn.end()) {
+      Cursor = Fn.begin();
+      CursorIdx = 0;
+      while (Cursor != Fn.end() && &*Cursor != Target) {
+        ++Cursor;
+        ++CursorIdx;
+      }
+    }
+    return CursorIdx;
+  };
+  auto nameAtIdx = [](BasicBlock &BB, unsigned Idx) {
+    BB.setName("bb_x" + Twine(Idx));
+  };
   // One cleanup pad per MSVC unwind state, made on first use.
   DenseMap<int32_t, BasicBlock *> CleanupPads;
   SmallPtrSet<const EHCleanup *, 8> Building;
@@ -147,7 +171,7 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
       if (const EHCleanup *To = CleanupOf(Cl.ToState))
         Next = CleanupPad(*To, At);
     BasicBlock *PadBB = BasicBlock::Create(C, "", &Fn);
-    ir::nameBlock(*PadBB);
+    nameAtIdx(*PadBB, TotalBlocks++);
     auto *PadI = CleanupPadInst::Create(ConstantTokenNone::get(C), {}, "eh.cleanup", PadBB);
     auto *Ret = CleanupReturnInst::Create(PadI, Next, PadBB);
     ir::copyInstructionVA(At, *PadI);
@@ -196,12 +220,15 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
     // Split the block after the call: normal edge keeps fallthrough.
     BasicBlock::iterator SplitAt = CI->getIterator();
     ++SplitAt;
+    unsigned NormalIdx = indexOfForward(BB) + 1;
     BasicBlock *Normal = BB->splitBasicBlock(SplitAt);
-    ir::nameBlock(*Normal);
+    nameAtIdx(*Normal, NormalIdx);
+    ++TotalBlocks;
     BasicBlock *Dispatch = Shared;
     if (!Dispatch) {
       Dispatch = BasicBlock::Create(C, "", &Fn, Normal);
-      ir::nameBlock(*Dispatch);
+      nameAtIdx(*Dispatch, NormalIdx++);
+      ++TotalBlocks;
     }
     // Where the invoke unwinds: the dispatch, or a cleanup chain ahead of it.
     BasicBlock *Unwind = Dispatch;
@@ -259,7 +286,8 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
           "eh.catchswitch", Dispatch);
       for (const EHHandler *H : Handlers) {
         BasicBlock *HandlerBB = BasicBlock::Create(C, "", &Fn, Normal);
-        ir::nameBlock(*HandlerBB);
+        nameAtIdx(*HandlerBB, NormalIdx++);
+        ++TotalBlocks;
         SW->addHandler(HandlerBB);
         CatchPadInst *PadI = nullptr;
         Value *NullPtr =
@@ -327,7 +355,8 @@ unsigned liftEH(Function &Fn, const FunctionEH &EH) {
         }
         for (const EHCleanup *Cl : llvm::reverse(Chain)) {
           BasicBlock *PadBB = BasicBlock::Create(C, "", &Fn, Normal);
-          ir::nameBlock(*PadBB);
+          nameAtIdx(*PadBB, NormalIdx++);
+          ++TotalBlocks;
           auto *PadI = CleanupPadInst::Create(ConstantTokenNone::get(C), {},
                                               "eh.cleanup", PadBB);
           auto *Ret = CleanupReturnInst::Create(PadI, Unwind, PadBB);

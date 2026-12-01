@@ -113,10 +113,11 @@ static bool isGuardDispatch(const LiftState &LS, const Instr &I,
 /// is a nop here: `call [check]` is dropped outright and `jmp [check]`
 /// becomes this return.
 static void emitGuardReturn(LiftState &LS, Va At) {
-  const Signature *Sig = LS.Sigs ? LS.Sigs->of(LS.F.Start) : nullptr;
+  const Signature *Sig = LS.sigOf(LS.F.Start);
   if (!Sig || !Sig->Ret) {
     llvm::ReturnInst *RI = LS.B.CreateRetVoid();
-    ir::setInstructionVA(*RI, At.Value);
+    if (LS.EmitInsnVA)
+      ir::setInstructionVA(*RI, At.Value);
     return;
   }
   llvm::Value *Ret;
@@ -133,7 +134,8 @@ static void emitGuardReturn(LiftState &LS, Va At) {
     Ret = LS.extTo(LS.regRead(llvm::X86::RAX), Bits);
   }
   llvm::ReturnInst *RI = LS.B.CreateRet(Ret);
-  ir::setInstructionVA(*RI, At.Value);
+  if (LS.EmitInsnVA)
+    ir::setInstructionVA(*RI, At.Value);
 }
 
 /// `ret` of a tail call's result in the caller's own shape. The function's
@@ -183,7 +185,7 @@ static void emitIndirectTail(LiftState &LS, llvm::Value *TV, Va At) {
   // signature only says which slots carry arguments: its narrow integer
   // widths (an `i8` flag parameter) and source types would truncate or
   // retype the callee's argument, so every integer slot passes 64 bits.
-  const Signature *Own = LS.Sigs ? LS.Sigs->of(LS.F.Start) : nullptr;
+  const Signature *Own = LS.sigOf(LS.F.Start);
   Signature Shape;
   if (Own) {
     Shape = *Own;
@@ -222,7 +224,8 @@ static void emitIndirectTail(LiftState &LS, llvm::Value *TV, Va At) {
       LS.B.CreateIntToPtr(TV, llvm::PointerType::getUnqual(FT), "fp");
   llvm::CallInst *Call = LS.B.CreateCall(
       FT, FP, Args, FT->getReturnType()->isVoidTy() ? "" : "itc");
-  ir::setInstructionVA(*Call, At.Value);
+  if (LS.EmitCallVA)
+    ir::setInstructionVA(*Call, At.Value);
   retTailResult(LS, Call);
 }
 
@@ -238,11 +241,13 @@ llvm::Function *LiftState::calleeFn(Va Target, const Signature *S) {
   if (llvm::Function *Old = Mod.getFunction(Name))
     return Old;
   const Signature *Sig = S;
-  if (!Sig && Sigs)
-    Sig = Sigs->of(Target);
+  if (!Sig)
+    Sig = sigOf(Target);
   auto *Callee = llvm::cast<llvm::Function>(
       Mod.getOrInsertFunction(Name, fnType(Sig)).getCallee());
   markCalleeFacts(*Callee, Target, Sig, P, Sigs);
+  if (Sig && Sig->NoReturn)
+    Callee->addFnAttr(llvm::Attribute::NoReturn);
   return Callee;
 }
 
@@ -442,7 +447,8 @@ void LiftState::emitCall(const Instr &I) {
         B.CreateIntToPtr(Ptr, llvm::PointerType::getUnqual(FT), "fp");
     std::vector<llvm::Value *> Args = callArgs(&S, Prefix);
     llvm::CallInst *Call = B.CreateCall(FT, FP, Args, "ic");
-    ir::setInstructionVA(*Call, I.Addr.Value);
+    if (EmitCallVA)
+      ir::setInstructionVA(*Call, I.Addr.Value);
     clobberVolatile();
     regWrite(llvm::X86::RAX, extTo(Call, 64));
     Prod.reset();
@@ -461,7 +467,8 @@ void LiftState::emitCall(const Instr &I) {
     llvm::CallInst *Call =
         B.CreateCall(Callee, Args,
                      Callee->getReturnType()->isVoidTy() ? "" : "c");
-    ir::setInstructionVA(*Call, I.Addr.Value);
+    if (EmitCallVA)
+      ir::setInstructionVA(*Call, I.Addr.Value);
     if (llvm::StringRef(Callee->getName()) == "__security_check_cookie")
       clobberFlags();
     else
@@ -475,8 +482,7 @@ void LiftState::emitCall(const Instr &I) {
     Va T = I.Target;
     const Signature *Sig = nullptr;
     Signature Default;
-    if (Sigs)
-      Sig = Sigs->of(T);
+    Sig = sigOf(T);
     if (!Sig && P.Functions.count(T)) {
       Default = defaultCalleeSignature();
       Sig = &Default;
@@ -511,13 +517,14 @@ void LiftState::emitCall(const Instr &I) {
       NoSig.Ret = RetLoc{false, 64};
       Sig = &NoSig;
     }
-    llvm::Function *Callee = calleeFn(T, Sigs ? Sigs->of(T) : nullptr);
+    llvm::Function *Callee = calleeFn(T, sigOf(T));
     std::vector<llvm::Value *> Args = callArgs(Sig, std::nullopt);
     coerceArgs(Callee, Args);
     llvm::CallInst *Call =
         B.CreateCall(Callee, Args,
                      Callee->getReturnType()->isVoidTy() ? "" : "c");
-    ir::setInstructionVA(*Call, I.Addr.Value);
+    if (EmitCallVA)
+      ir::setInstructionVA(*Call, I.Addr.Value);
     clobberCallee(Callee, I.Target, I.nextVa());
     writeCallResult(Call);
     Prod.reset();
@@ -640,7 +647,8 @@ void LiftState::emitCall(const Instr &I) {
       B.CreateIntToPtr(Ptr, llvm::PointerType::getUnqual(FT), "fp");
   std::vector<llvm::Value *> Args = callArgs(&S, Prefix);
   llvm::CallInst *Call = B.CreateCall(FT, FP, Args, "ic");
-  ir::setInstructionVA(*Call, I.Addr.Value);
+  if (EmitCallVA)
+    ir::setInstructionVA(*Call, I.Addr.Value);
   clobberVolatile();
   if (S.Ret->Pair)
     writeCallResult(Call);
@@ -666,7 +674,7 @@ void LiftState::emitTailCall(Va Target) {
     emitGuardReturn(*this, CurVa);
     return;
   }
-  const Signature *Sig = Sigs ? Sigs->of(Target) : nullptr;
+  const Signature *Sig = sigOf(Target);
   llvm::Function *Callee = calleeFn(Target, Sig);
   Signature Empty;
   Empty.Ret.reset();
@@ -676,8 +684,9 @@ void LiftState::emitTailCall(Va Target) {
   llvm::CallInst *Call =
       B.CreateCall(Callee, Args,
                    Callee->getReturnType()->isVoidTy() ? "" : "tc");
-  ir::setInstructionVA(*Call, CurVa.Value);
-  const Signature *Caller = Sigs ? Sigs->of(F.Start) : nullptr;
+  if (EmitCallVA)
+    ir::setInstructionVA(*Call, CurVa.Value);
+  const Signature *Caller = sigOf(F.Start);
   if (Caller && Caller->Ret) {
     llvm::Type *ReturnTy = Fn.getReturnType();
     llvm::Value *RV = Call;
@@ -740,7 +749,8 @@ void LiftState::emitIndirectTailCall(const Instr &I) {
     coerceArgs(Callee, Args);
     llvm::CallInst *Call = B.CreateCall(
         Callee, Args, Callee->getReturnType()->isVoidTy() ? "" : "itc");
-    ir::setInstructionVA(*Call, I.Addr.Value);
+    if (EmitCallVA)
+      ir::setInstructionVA(*Call, I.Addr.Value);
     retTailResult(*this, Call);
     return;
   }

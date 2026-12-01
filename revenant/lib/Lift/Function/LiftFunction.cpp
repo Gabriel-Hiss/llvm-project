@@ -154,8 +154,8 @@ static unsigned repeatedWindowFactor(const std::vector<Instr> &Instrs) {
   return Best;
 }
 
-static void attachVa(llvm::Instruction *I, uint64_t VA) {
-  if (I)
+static void attachVa(const LiftState &LS, llvm::Instruction *I, uint64_t VA) {
+  if (I && LS.EmitInsnVA)
     ir::setInstructionVA(*I, VA);
 }
 
@@ -316,22 +316,23 @@ static llvm::Error liftTerminator(LiftState &LS, const FuncRecord &F,
   LS.B.SetInsertPoint(From);
   auto EmitUnreachable = [&] {
     auto *UI = LS.B.CreateUnreachable();
-    attachVa(UI, I.Addr.Value);
+    attachVa(LS, UI, I.Addr.Value);
   };
   auto EmitBranch = [&](size_t EdgeIdx) {
     if (llvm::BasicBlock *To = edgeBlock(LS, F, Img, EdgeIdx)) {
       llvm::BranchInst *BI = LS.B.CreateBr(To);
-      attachVa(BI, I.Addr.Value);
+      attachVa(LS, BI, I.Addr.Value);
     } else {
       EmitUnreachable();
     }
   };
 
   if (I.Flow == FlowKind::Return) {
-    const Signature *Sig = signatureFor(LS.Sigs, F.Start);
+    const Signature *Sig =
+        LS.SelfSig ? LS.SelfSig : signatureFor(LS.Sigs, F.Start);
     if (!Sig || !Sig->Ret) {
       llvm::ReturnInst *RI = LS.B.CreateRetVoid();
-      attachVa(RI, I.Addr.Value);
+      attachVa(LS, RI, I.Addr.Value);
     } else {
       llvm::Value *Ret = nullptr;
       unsigned Bits = std::max(1u, Sig->Ret->Bits);
@@ -353,7 +354,7 @@ static llvm::Error liftTerminator(LiftState &LS, const FuncRecord &F,
         Ret = LS.extTo(Ret, Bits);
       }
       llvm::ReturnInst *RI = LS.B.CreateRet(Ret);
-      attachVa(RI, I.Addr.Value);
+      attachVa(LS, RI, I.Addr.Value);
     }
     return llvm::Error::success();
   }
@@ -398,7 +399,7 @@ static llvm::Error liftTerminator(LiftState &LS, const FuncRecord &F,
     llvm::BasicBlock *O = ArmFor(Other);
     if (T && O) {
       auto *BI = LS.B.CreateCondBr(Cond, T, O);
-      attachVa(BI, I.Addr.Value);
+      attachVa(LS, BI, I.Addr.Value);
     } else if (T) {
       EmitBranch(*Taken);
     } else if (O) {
@@ -485,7 +486,7 @@ static llvm::Error emitSwitch(LiftState &LS, const FuncRecord &F,
     ir::nameBlock(*Default);
     LS.B.SetInsertPoint(Default);
     auto *UI = LS.B.CreateUnreachable();
-    attachVa(UI, Last.Addr.Value);
+    attachVa(LS, UI, Last.Addr.Value);
     LS.B.SetInsertPoint(Cur);
   }
   llvm::SwitchInst *SI =
@@ -503,14 +504,16 @@ static llvm::Error emitSwitch(LiftState &LS, const FuncRecord &F,
         SI->addCase(LS.ci((uint32_t)V, 32), To);
     }
   }
-  attachVa(SI, Last.Addr.Value);
+  attachVa(LS, SI, Last.Addr.Value);
   return llvm::Error::success();
 }
 
 llvm::Expected<LiftedFunction>
 liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
              const Disasm &D, const Signatures *Sigs, llvm::TargetMachine *TM,
-             bool RunPasses, const FunctionEH *EH) {
+             bool RunPasses, const FunctionEH *EH, bool Verify,
+             bool EmitInsnVA, bool EmitCallVA, bool DirectSSA,
+             const Signature *SelfSigOverride) {
   if (TM) {
     if (M.getTargetTriple().empty())
       M.setTargetTriple(TM->getTargetTriple());
@@ -541,7 +544,8 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
   if (!StackOrErr)
     return StackOrErr.takeError();
 
-  const Signature *Sig = signatureFor(Sigs, F.Start);
+  const Signature *Sig =
+      SelfSigOverride ? SelfSigOverride : signatureFor(Sigs, F.Start);
   std::string Name = definitionName(F);
   llvm::Function *Fn = claimDefinition(M, Name, Sig);
   if (!Fn)
@@ -675,6 +679,9 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
   else
     ir::nameBlock(*Entry, F.Start.Value);
   LiftState LS(M, *Fn, P, F, D, Sigs, std::move(*StackOrErr), Instrs);
+  LS.SelfSig = Sig;
+  LS.EmitInsnVA = EmitInsnVA;
+  LS.EmitCallVA = EmitInsnVA || EmitCallVA;
   if (!EntryIsTarget)
     LS.Blocks.emplace(F.Start, Entry);
   LS.B.SetInsertPoint(Entry);
@@ -685,15 +692,19 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
       llvm::X86::RSI, llvm::X86::RDI, llvm::X86::RBP, llvm::X86::R8,
       llvm::X86::R9, llvm::X86::R10, llvm::X86::R11, llvm::X86::R12,
       llvm::X86::R13, llvm::X86::R14, llvm::X86::R15};
-  for (llvm::MCRegister R : Gprs) {
-    std::string N = std::string(LS.MC.MRI->getName(R));
-    llvm::transform(N, N.begin(), ::tolower);
-    LS.Gpr[R] = LS.entryAlloca(LS.i64(), N);
+  if (DirectSSA) {
+    LS.initEntrySSA(Entry);
+  } else {
+    for (llvm::MCRegister R : Gprs) {
+      std::string N = std::string(LS.MC.MRI->getName(R));
+      llvm::transform(N, N.begin(), ::tolower);
+      LS.Gpr[R] = LS.entryAlloca(LS.i64(), N);
+    }
+    for (unsigned K = 0; K < 16; ++K)
+      LS.Xmm[K] = LS.entryAlloca(LS.iN(128), "xmm" + std::to_string(K));
+    for (llvm::StringRef Fl : {"zf", "sf", "cf", "of", "pf"})
+      LS.Flags[Fl] = LS.entryAlloca(LS.iN(1), Fl);
   }
-  for (unsigned K = 0; K < 16; ++K)
-    LS.Xmm[K] = LS.entryAlloca(LS.iN(128), "xmm" + std::to_string(K));
-  for (llvm::StringRef Fl : {"zf", "sf", "cf", "of", "pf"})
-    LS.Flags[Fl] = LS.entryAlloca(LS.iN(1), Fl);
 
   // Frame: [max rsp depth low .. sp0 .. args high]. sp0 is 8 past a
   // 16-byte boundary (the call pushed the return address), so with Low
@@ -728,35 +739,46 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
         LS.B.CreateAlignedStore(&A, LS.framePtrOff(Pm.Loc.StackOff),
                                 llvm::Align(1));
       } else if (Pm.Float) {
-        auto It = LS.Xmm.find(Pm.Loc.Reg == llvm::X86::XMM0   ? 0u
-                              : Pm.Loc.Reg == llvm::X86::XMM1 ? 1u
-                              : Pm.Loc.Reg == llvm::X86::XMM2 ? 2u
-                              : Pm.Loc.Reg == llvm::X86::XMM3 ? 3u
-                                                              : 0u);
-        if (It != LS.Xmm.end()) {
-          llvm::Type *AT = A.getType();
-          llvm::Value *Vec;
-          if (AT->isFloatTy()) {
-            auto *VT = llvm::FixedVectorType::get(AT, 4);
-            Vec = LS.B.CreateInsertElement(llvm::Constant::getNullValue(VT),
-                                           &A, LS.ci(0, 32), "i");
-          } else {
-            auto *VT = llvm::FixedVectorType::get(AT, 2);
-            Vec = LS.B.CreateInsertElement(llvm::Constant::getNullValue(VT),
-                                           &A, LS.ci(0, 32), "i");
-          }
-          LS.B.CreateStore(LS.B.CreateBitCast(Vec, LS.iN(128), "bc"),
-                           It->second);
+        unsigned XIdx = Pm.Loc.Reg == llvm::X86::XMM0   ? 0u
+                        : Pm.Loc.Reg == llvm::X86::XMM1 ? 1u
+                        : Pm.Loc.Reg == llvm::X86::XMM2 ? 2u
+                        : Pm.Loc.Reg == llvm::X86::XMM3 ? 3u
+                                                        : 0u;
+        llvm::Type *AT = A.getType();
+        llvm::Value *Vec;
+        if (AT->isFloatTy()) {
+          auto *VT = llvm::FixedVectorType::get(AT, 4);
+          Vec = LS.B.CreateInsertElement(llvm::Constant::getNullValue(VT), &A,
+                                         LS.ci(0, 32), "i");
+        } else {
+          auto *VT = llvm::FixedVectorType::get(AT, 2);
+          Vec = LS.B.CreateInsertElement(llvm::Constant::getNullValue(VT), &A,
+                                         LS.ci(0, 32), "i");
+        }
+        llvm::Value *Bits = LS.B.CreateBitCast(Vec, LS.iN(128), "bc");
+        if (DirectSSA) {
+          LS.ssaWrite(15u + XIdx, Bits);
+        } else {
+          auto It = LS.Xmm.find(XIdx);
+          if (It != LS.Xmm.end())
+            LS.B.CreateStore(Bits, It->second);
         }
       } else {
-        auto It = LS.Gpr.find(rootRegOf(Pm.Loc.Reg, *LS.MC.MRI));
-        if (It != LS.Gpr.end())
-          LS.B.CreateStore(LS.extTo(&A, 64), It->second);
+        llvm::MCRegister Root = rootRegOf(Pm.Loc.Reg, *LS.MC.MRI);
+        if (DirectSSA) {
+          int Slot = LiftState::gprSlotIndex(Root);
+          if (Slot >= 0)
+            LS.ssaWrite(static_cast<unsigned>(Slot), LS.extTo(&A, 64));
+        } else {
+          auto It = LS.Gpr.find(Root);
+          if (It != LS.Gpr.end())
+            LS.B.CreateStore(LS.extTo(&A, 64), It->second);
+        }
       }
     }
   }
   // Non-parameter registers start undefined.
-  {
+  if (!DirectSSA) {
     bool IsParam[15] = {};
     if (Sig)
       for (const Param &Pm : Sig->Params) {
@@ -786,9 +808,9 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
   if (EntryIsTarget) {
     auto It = LS.Blocks.find(F.Start);
     if (It != LS.Blocks.end())
-      attachVa(LS.B.CreateBr(It->second), F.Start.Value);
+      attachVa(LS, LS.B.CreateBr(It->second), F.Start.Value);
     else
-      attachVa(LS.B.CreateUnreachable(), F.Start.Value);
+      attachVa(LS, LS.B.CreateUnreachable(), F.Start.Value);
   }
 
   for (const BlockRec &BR : F.Blocks) {
@@ -810,7 +832,7 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
     LS.Prod.reset();
     if (BR.InstrsBegin >= BR.InstrsEnd || BR.InstrsEnd > Instrs.size()) {
       auto *UI = LS.B.CreateUnreachable();
-      attachVa(UI, Start.Value);
+      attachVa(LS, UI, Start.Value);
       continue;
     }
     // Switch dispatch blocks: read the traced index now, at block entry.
@@ -862,10 +884,10 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
       if (!Prev || Prev->Flow != FlowKind::Call) {
         auto *T = LS.B.CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type *>{},
                                        llvm::ArrayRef<llvm::Value *>{});
-        attachVa(T, I.Addr.Value);
+        attachVa(LS, T, I.Addr.Value);
       }
       auto *UI = LS.B.CreateUnreachable();
-      attachVa(UI, I.Addr.Value);
+      attachVa(LS, UI, I.Addr.Value);
     };
     // Set when a trap instruction ended the block before its last
     // instruction; the rest of the block is dead code.
@@ -908,14 +930,14 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
       if (BR.EdgesBegin < BR.EdgesEnd) {
         if (llvm::BasicBlock *To = edgeBlock(LS, F, *P.Img, BR.EdgesBegin)) {
           llvm::BranchInst *BI = LS.B.CreateBr(To);
-          attachVa(BI, Last.Addr.Value);
+          attachVa(LS, BI, Last.Addr.Value);
         } else {
           auto *UI = LS.B.CreateUnreachable();
-          attachVa(UI, Last.Addr.Value);
+          attachVa(LS, UI, Last.Addr.Value);
         }
       } else {
         auto *UI = LS.B.CreateUnreachable();
-        attachVa(UI, Last.Addr.Value);
+        attachVa(LS, UI, Last.Addr.Value);
       }
     } else if (Last.Flow == FlowKind::Branch ||
                Last.Flow == FlowKind::IndirectBranch) {
@@ -971,14 +993,23 @@ liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
       }
     }
   }
-  LS.tagProvenance();
+  if (DirectSSA)
+    LS.finalizeSSA();
+  if (LS.EmitInsnVA) {
+    LS.tagProvenance();
+  } else if (auto *FrameI = llvm::dyn_cast_or_null<llvm::Instruction>(LS.Frame)) {
+    // Keep the frame alloca's VA so splitFrame still distinguishes frames
+    // after funclet inlining even when per-instruction VA metadata is omitted.
+    ir::setInstructionVA(*FrameI,
+                         LS.CurVa.Value ? LS.CurVa.Value : F.Start.Value);
+  }
   LS.coverStringReads();
   // Exception regions from the EH tables: calls inside try ranges become
   // invokes with native LLVM pads (owner: EH slice). Runs before verify
   // so malformed pads fail the lift instead of escaping downstream.
   if (EH)
     liftEH(*Fn, *EH);
-  if (llvm::verifyFunction(*Fn, &llvm::errs())) {
+  if (Verify && llvm::verifyFunction(*Fn, &llvm::errs())) {
     Fn->deleteBody();
     return llvm::createStringError(llvm::inconvertibleErrorCode(),
                                    "LLVM verification failed for %s",

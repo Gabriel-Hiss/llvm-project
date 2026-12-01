@@ -135,8 +135,12 @@ struct Signatures {
 Signature defaultCalleeSignature();
 
 /// Fill `S.CallClobbers` for every function of `P`: the registers each one
-/// writes, joined over its direct callees and tail-call targets.
-void computeCallClobbers(const Program &P, const Disasm &D, Signatures &S);
+/// writes, joined over its direct callees and tail-call targets. When
+/// `Prebuilt` is non-null, decoded instructions are read directly from it
+/// without re-disassembling the image.
+void computeCallClobbers(
+    const Program &P, const Disasm &D, Signatures &S,
+    const llvm::DenseMap<uint64_t, const Function *> *Prebuilt = nullptr);
 
 /// Result of lifting one function.
 struct LiftedFunction {
@@ -166,7 +170,10 @@ llvm::Expected<LiftedFunction>
 liftFunction(llvm::Module &M, const Program &P, const FuncRecord &F,
              const Disasm &D, const Signatures *Sigs = nullptr,
              llvm::TargetMachine *TM = nullptr, bool RunPasses = true,
-             const FunctionEH *EH = nullptr);
+             const FunctionEH *EH = nullptr, bool Verify = true,
+             bool EmitInsnVA = true, bool EmitCallVA = true,
+             bool DirectSSA = false,
+             const Signature *SelfSigOverride = nullptr);
 
 /// The cleanup pipeline string, mirroring crates/lift CLEANUP_PASSES. Runs
 /// via PassBuilder::parsePassPipeline; `sroa,mem2reg` dissolve the register
@@ -187,6 +194,11 @@ std::string definitionName(const FuncRecord &F);
 /// function the body goes into, or null when `Name` is already defined.
 llvm::Function *claimDefinition(llvm::Module &M, llvm::StringRef Name,
                                 const Signature *Sig);
+
+/// Attach known callee facts (`revenant.arg-copies`, `revenant.import-thunk`)
+/// from `Sigs`/`P` onto a function declaration or definition.
+void markCalleeFacts(llvm::Function &Fn, Va Start, const Signature *Sig,
+                     const Program &P, const Signatures *Sigs);
 
 } // namespace lift
 } // namespace revenant
